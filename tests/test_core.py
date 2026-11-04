@@ -322,13 +322,20 @@ def test_a_declared_family_skips_the_classifier():
         prompts.get = real
 
 
-def test_light_backend_is_sonnet_at_high_effort(monkeypatch):
-    monkeypatch.setenv("AGENT_BACKEND", "claude-cli")
-    monkeypatch.setenv("AGENT_MODEL_LIGHT", "sonnet")
-    monkeypatch.setenv("AGENT_EFFORT", "low")
-    engine = Engine()
-    assert engine.llm.candidates[0].effort == "low"
-    assert engine.light.candidates[0].model == "sonnet" and engine.light.candidates[0].effort == "high"
+def test_light_backend_is_sonnet_at_high_effort():
+    keys = ("AGENT_BACKEND", "AGENT_MODEL_LIGHT", "AGENT_EFFORT")
+    old = {k: os.environ.get(k) for k in keys}
+    os.environ.update(AGENT_BACKEND="claude-cli", AGENT_MODEL_LIGHT="sonnet", AGENT_EFFORT="low")
+    try:
+        engine = Engine()
+        assert engine.llm.candidates[0].effort == "low"
+        assert engine.light.candidates[0].model == "sonnet" and engine.light.candidates[0].effort == "high"
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def test_every_family_builds_a_plan():
