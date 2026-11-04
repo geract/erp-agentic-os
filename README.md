@@ -1,0 +1,735 @@
+# agentic-os-harness
+
+An autonomous coding agent that develops a multi-tenant ERP from the outside. It fixes bugs, adds behaviour, deletes dead code, refactors, answers questions about the codebase and commits reviewed changes. It works across two sibling repositories: a **Ruby on Rails 8.1 API** (Minitest) and a **React 19 + Vite + TypeScript frontend** (vitest).
+
+It is a harness, not a chat wrapper. Each instruction is classified into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step ends only when the model calls `finish_step` and the harness accepts the evidence. Acceptance is decided mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. Every run is traced to [Arize Phoenix](https://phoenix.arize.com/), recorded as an episode and distilled into a lesson that later runs can recall.
+
+---
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Architecture](#architecture)
+- [Repository layout](#repository-layout)
+- [Requirements](#requirements)
+- [Setup](#setup)
+- [Usage](#usage)
+- [How a run works](#how-a-run-works)
+- [Task families and plans](#task-families-and-plans)
+- [Tools](#tools)
+- [Finish-step gates](#finish-step-gates)
+- [Safety rails](#safety-rails)
+- [Budgets and stop reasons](#budgets-and-stop-reasons)
+- [LLM backends](#llm-backends)
+- [The code graph](#the-code-graph)
+- [The research agent](#the-research-agent)
+- [Memory](#memory)
+- [Reflection](#reflection)
+- [Telemetry and prompts](#telemetry-and-prompts)
+- [Evaluation](#evaluation)
+- [Configuration reference](#configuration-reference)
+- [Generated data (`var/`)](#generated-data-var)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
+- [Known gaps](#known-gaps)
+
+---
+
+## What it does
+
+Given an instruction in plain language:
+
+```text
+The test suite is failing. Find the bug and fix it at the root cause.
+Add a scope `recent` to Product ordered by created_at desc, with a test.
+Remove the unused method Product#effective_unit_of_measure from api/app/models/product.rb.
+Question: how does TenantScoped restrict a model's queries to the current organization?
+Commit: record the changes in the working tree.
+```
+
+the harness:
+
+1. **Classifies** the instruction into one of six families: `bug`, `add`, `delete`, `refactor`, `question`, `commit`.
+2. **Builds a plan** from the family's template, for example `reproduce → locate → diagnose → fix → verify` for a bug.
+3. **Recalls lessons** from earlier, similar episodes out of a pgvector store.
+4. **Runs each step** as a loop of LLM rounds. Each round may make several independent tool calls. The model sees only the current step's tools.
+5. **Gates every `finish_step`**. For example, `verify` is refused until the whole suite is green after the last write and rubocop, `self_check` and the diff review are clean. On the frontend the equivalents are vitest, `tsc` and `eslint`.
+6. **Replans** a red `verify` back to `fix`, at most twice.
+7. **Records the episode** to `var/episodes/episodes.jsonl`, writes a three-line postmortem lesson into semantic memory and annotates the Phoenix trace.
+
+The ERP itself is a multi-tenant system covering inventory/WMS, point of sale, CFDI invoicing, accounting and service orders. It is **not** part of this repository. The harness points at it through `ERP_ROOT`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["cli.py<br/>one-shot · REPL · --resume"] --> Engine
+
+    subgraph Engine["engine/loop.py — Engine"]
+        Classify["planner.classify<br/>(light model)"] --> Plan["planner.build_plan<br/>family template"]
+        Plan --> Step["_run_step loop<br/>rounds of tool calls"]
+        Step --> Gate["_accept_finish<br/>mechanical gates + review"]
+        Gate -- "verify red" --> Replan["replan.replan<br/>back to fix (≤2)"]
+        Replan --> Step
+        Gate -- done --> Episode["_episode → postmortem"]
+    end
+
+    Step --> Registry["tools/registry.py<br/>step-scoped tool specs"]
+    Registry --> Files["tools/files.py<br/>read · edit · write · delete · search"]
+    Registry --> Ruby["tools/ruby.py<br/>run_tests · rubocop · self_check"]
+    Registry --> Node["tools/node.py<br/>vitest · tsc · eslint"]
+    Registry --> Git["tools/git.py<br/>status · diff · commit"]
+    Registry --> Graph["graph/<br/>query · impact · schema · permissions · overview · hubs"]
+    Registry --> Research["research/agent.py<br/>plan → search → critic → write → check"]
+
+    Research --> Index[("pgvector<br/>chunks table")]
+    Episode --> Semantic["memory/semantic.py<br/>lessons"] --> Index
+    Episode --> Episodic[("var/episodes/<br/>episodes.jsonl")]
+    Classify -. recall .-> Semantic
+
+    Engine -. spans .-> Phoenix[("Arize Phoenix<br/>traces · prompts · experiments")]
+    Prompts["prompts.py"] -. fetch .-> Phoenix
+
+    Files --> ERP[("ERP_ROOT<br/>api/ (Rails) · frontend/ (React)")]
+    Ruby --> ERP
+    Node --> ERP
+    Git --> ERP
+    Graph --> GraphJSON[("var/graph.json")]
+```
+
+Key design points:
+
+- **Prompts live in Phoenix, not in code.** `prompts.get(name)` fetches the `production`-tagged version of `erp-<name>`. `seed_prompts.py` holds the source text and pushes it.
+- **Paths are always prefixed.** The model names every file from `ERP_ROOT` as `api/...` or `frontend/...`. `layout.py` translates them for each repository's own tooling.
+- **`erp/` is not a git repository.** `api/` and `frontend/` each are, and the git tools handle them separately. One commit touches exactly one repository.
+- **The graph tracks the tree during a run.** Every successful write to a graphed file triggers an incremental refresh of `var/graph.json`, so `delete_file`, `graph_impact` and research see the code as the run left it.
+
+---
+
+## Repository layout
+
+```text
+agentic_os_harness/
+  cli.py               entry point: one-shot run, REPL, --resume; loads .env; SIGHUP/SIGTERM → KeyboardInterrupt
+  layout.py            API_DIR / FRONTEND_DIR prefixes and path helpers (in_api, in_frontend, is_test, ...)
+  prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
+  telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
+  engine/
+    loop.py            Engine, step loop, finish gates, LLM backends (ClaudeCLI, LLM, Router), episode recording
+    planner.py         families, step templates, classify (declared "Family:" prefix or LLM)
+    budget.py          BudgetTracker: rounds, wall-clock, no-progress detection, gate state
+    replan.py          red verify → back to fix, at most twice
+  tools/
+    registry.py        tool specs (description, JSON schema, allowed steps), dispatch with tool spans
+    files.py           read/edit/write with Prism and TypeScript parse gates, delete_file, remove_method, search
+    format.py          ToolResult, output truncation, run_command with process-group kill, ruby_bin()
+    ruby.py            run_tests (Minitest), run_rubocop, self_check, orphaned test-worker reaper
+    node.py            run_vitest, run_tsc (errors in written files only), run_eslint
+    git.py             git_status / git_diff / git_commit across the two repositories
+  graph/
+    build.py           builds the networkx code graph from the extractors; incremental refresh; impact()
+    local.py           graph_query, graph_impact, graph_schema, graph_permissions, context_at
+    globalsearch.py    Louvain communities, offline community reports, graph_overview, graph_hubs
+    watch.py           watchdog file watcher that refreshes the graph on save
+  memory/
+    working.py         compacts long, old tool output in the model's view of the history
+    episodic.py        appends episodes to var/episodes/episodes.jsonl; load by trace-id prefix
+    semantic.py        lessons in pgvector: remember (dedupe by instruction), recall (score ≥ 0.75)
+  reflect/
+    review.py          independent LLM review of the diff (critical / bug_risk / refactoring / typo)
+    postmortem.py      three-line lesson per episode
+    hypothesis.py      hint injected after the second red verify
+    selfcheck.py       runs extract/selfcheck.rb over paths
+  research/
+    agent.py           multi-pass retrieval agent with critic, graph context, writer and grounding check
+    index.py           fastembed multilingual embeddings + pgvector search; reindex of every corpus kind
+    corpus.py          chunkers: code comments (Ruby, TS), project docs, commits, markdown/rdoc, PDFs, Rails source
+    web.py             DuckDuckGo fallback (ddgs) shaped like corpus passages
+extract/
+  prism_dump.rb        Ruby AST → classes, modules, methods, DSL calls (associations, scopes, ...), calls
+  schema_dump.rb       db/schema.rb → tables, columns, foreign keys
+  seeds_dump.rb        db/seeds.rb permission_data → permissions
+  selfcheck.rb         api/AGENTS.md rules checked on the AST
+  remove_method.rb     line range of one method, with its leading comments
+  ts_dump.mjs          TypeScript AST → files, symbols, imports, calls, JSX tags
+  ts_parse.cjs         syntax gate for .ts/.tsx writes, using the frontend's own typescript
+evals/
+  run.py               benchmark runner: Phoenix experiment, per-criterion evaluators
+  tasks/*.toml         15 benchmark tasks (happy / edge / trap / adversarial)
+  mutate.py            injects a task's mutation into the ERP and restores the tree after
+  judge.py             LLM judge of the diff: weighted axes and capping flags
+  labels.py            closed label vocabularies and Phoenix annotation configs
+  traces.py            annotates hand-launched runs in Phoenix from their spans
+  episodes.py          aggregate report over var/episodes/episodes.jsonl
+seed_prompts.py        source text of every prompt; pushes them to Phoenix
+scripts/
+  collect_gem_docs.sh  copies the ERP's gem READMEs into corpus/ (see Known gaps)
+tests/test_core.py     132 unit tests
+corpus/                (gitignored) Rails guides, Ruby docs, gem READMEs, books (PDF)
+var/                   (gitignored) graph, records, community reports, episodes, suite cache, logs
+```
+
+---
+
+## Requirements
+
+| Dependency | Why |
+|---|---|
+| **Python ≥ 3.13** and [uv](https://docs.astral.sh/uv/) | the harness (`.python-version` pins 3.13) |
+| **Ruby with Prism** (`ruby -rprism` must load) | parse gates, graph extractors, `self_check`, `remove_method`. `ruby_bin()` looks on `PATH`, then `/usr/local/bin` and `/opt/homebrew/bin`, and skips macOS's system Ruby 2.6. |
+| **Node.js** with the frontend's `node_modules` installed | `ts_dump.mjs`, `ts_parse.cjs`, vitest, tsc, eslint. Without `frontend/node_modules/typescript`, the graph covers the API only and TS writes skip the parse gate. |
+| **PostgreSQL + pgvector** | the `chunks` table behind research and semantic memory |
+| **Arize Phoenix** server | traces, prompt storage (required: every run starts by fetching prompts) and eval experiments |
+| An LLM: the **`claude` CLI** (Claude Code) or any **OpenAI-compatible** `/chat/completions` endpoint | the model |
+| The **ERP checkout**: `ERP_ROOT/api` (Rails, `bin/rails`, `bin/rubocop`) and `ERP_ROOT/frontend` | the code under work |
+| `git`, `grep`, `ps`, `pgrep`, `psql` | tools and eval preflight |
+
+Python dependencies (from `pyproject.toml`): `arize-phoenix-client`, `arize-phoenix-otel`, `ddgs`, `fastembed`, `httpx`, `networkx`, `pgvector`, `psycopg[binary]`, `pypdf`, `scipy`, `watchdog`. Dev: `ruff`.
+
+---
+
+## Setup
+
+### 1. Install
+
+```sh
+uv sync
+```
+
+This installs the package and the `agentic-os-harness` console script into `.venv/`.
+
+### 2. Configure `.env`
+
+`cli.load_env()` reads `.env` at the repository root. Variables already set in the environment win. A minimal file for the Claude CLI backend:
+
+```dotenv
+ERP_ROOT=/path/to/erp                      # contains api/ and frontend/
+AGENT_BACKEND=claude-cli                   # or "api" for an OpenAI-compatible endpoint
+AGENT_MODEL=opus                           # model alias passed to the backend
+AGENT_EFFORT=high                          # claude-cli only
+AGENT_MODEL_LIGHT=sonnet                   # classify + postmortem; always run at effort "high"
+PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
+AGENT_VECTOR_DB=dbname=agentic_os_harness  # psycopg DSN
+AGENT_BASELINE_RUNS=54                     # Rails suite run count verify must reach
+AGENT_FRONTEND_BASELINE_RUNS=7             # vitest test count verify must reach
+```
+
+For `AGENT_BACKEND=api`, also set `AGENT_API_BASE` (e.g. `https://host/v1`) and `AGENT_API_KEY`. See the [configuration reference](#configuration-reference) for every variable.
+
+> **Set the baselines to your ERP's current numbers.** Verify refuses a green suite with fewer runs than `AGENT_BASELINE_RUNS`, or baseline + 1 for an `add`, which must contribute a new test. The code defaults (`627` for Rails, `0` for vitest) almost certainly do not match your checkout.
+
+### 3. Start Phoenix and seed the prompts
+
+Start a Phoenix server reachable at `PHOENIX_COLLECTOR_ENDPOINT`, then push the prompts:
+
+```sh
+uv run python seed_prompts.py                 # all prompts
+uv run python seed_prompts.py family-bug judge # only the named ones
+```
+
+Each run creates a new version of `erp-<name>` and tags it `production`. **Without this step every run fails in `classify`**, because the harness has no instructions. The prompts are: `classify`, `system`, `family-{bug,add,delete,refactor,question,commit}`, `postmortem`, `judge`, `review`, `research-{plan,critic,write,check}`, `graph-report` and `graph-overview`.
+
+### 4. Create the vector database
+
+The code reads and writes a `chunks` table but **does not create it**. The schema below is inferred from the queries in `research/index.py` and `memory/semantic.py`. The embedding model produces 384 dimensions.
+
+```sql
+CREATE DATABASE agentic_os_harness;
+\c agentic_os_harness
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE chunks (
+  id        bigserial PRIMARY KEY,
+  source    text NOT NULL,
+  kind      text NOT NULL,   -- comment | project_doc | commit | book | guide | rails_source | lesson
+  page      integer,
+  content   text NOT NULL,
+  embedding vector(384) NOT NULL
+);
+```
+
+### 5. Build the code graph
+
+```sh
+uv run python -m agentic_os_harness.graph.build
+```
+
+This writes `var/graph.json`, `var/manifest.json` and `var/records.json`, then prints node and edge counts by kind and any associations it could not resolve. A full build takes about 1.4 s.
+
+### 6. Build the community reports (for `graph_overview`)
+
+```sh
+uv run python -m agentic_os_harness.graph.globalsearch
+```
+
+This makes one LLM call per Louvain community (about 47 for the ERP graph) and writes `var/communities.json`. `graph_overview` refuses to run until the file exists. The reports are built offline because building them inside a run would blow the round budget.
+
+### 7. Fill the corpus and index it (for `research`)
+
+`corpus/` is gitignored and filled by hand:
+
+- `corpus/rails-guides-<version>/*.md`: the guides from the rails/rails tarball at the version `Gemfile.lock` pins
+- `corpus/ruby-<version>/*.{md,rdoc}`: the Ruby docs at `api/.ruby-version`
+- `corpus/gem-<name>-<version>/README.md`: gem READMEs (`scripts/collect_gem_docs.sh`; see [Known gaps](#known-gaps))
+- `corpus/*.pdf`: books, chunked into 600-word windows with an 80-word overlap
+
+Then embed everything:
+
+```sh
+uv run python -m agentic_os_harness.research.index
+```
+
+`reindex` replaces each kind wholesale and prints the count per kind:
+
+| kind | source |
+|---|---|
+| `comment` | contiguous comment blocks in `api/app`, `api/lib` (Ruby) and `frontend/src` (TS), each with the code line it explains |
+| `project_doc` | `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursor/rules/*.mdc` and `docs/**/*.md` of both repos, plus selected frontend docs |
+| `commit` | `git log` of both repositories |
+| `book` | PDFs in `corpus/` |
+| `guide` | every `.md`/`.rdoc` under `corpus/`, one chunk per heading |
+| `rails_source` | why-comments in the Rails gems' `lib/` at the bundled version (`bundle list --paths`) |
+| `lesson` | written by the harness itself after each episode (not reindexed) |
+
+Embeddings use `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` through fastembed with batch size 8. The model is multilingual because the ERP mixes Spanish and English.
+
+### 8. (Optional) Watch the tree
+
+```sh
+uv run python -m agentic_os_harness.graph.watch
+```
+
+This refreshes the graph whenever a `.rb`/`.ts`/`.tsx` file under `api/{app,lib,db}` or `frontend/src` changes, with a 0.5 s debounce. Use it when you edit the ERP by hand between runs.
+
+---
+
+## Usage
+
+### One-shot
+
+```sh
+uv run agentic-os-harness "The test suite is failing. Find the bug and fix it at the root cause."
+```
+
+Progress streams as `[kind] text` lines:
+
+```text
+[plan] reproduce: Run the test suite and capture the failing output
+[step] -> reproduce
+[tool] run_tests  ok=False 26.1s the suite is red
+[step] <- reproduce done
+...
+[note] review: 0 findings
+[note] episode recorded, trace 4d2f9733571b...
+
+result: success (completed) after 14 rounds, 212.4s, tokens 412233+9120
+```
+
+The exit code is `0` on `success` and `1` otherwise.
+
+**Declaring the family.** An instruction that starts with `<family>:`, such as `Question: ...`, `Refactor: ...` or `Commit: ...`, skips the classifier call, which saves about 3 s.
+
+### Resume
+
+```sh
+uv run agentic-os-harness --resume 4d2f97
+```
+
+`--resume` loads the latest episode whose trace id starts with the prefix and re-runs its instruction. It reuses the recorded family, if one was classified. Steps already `done` keep their evidence, and the run starts at the first unfinished step. Use it when a run ran out of budget after expensive exploration.
+
+### REPL
+
+```sh
+uv run agentic-os-harness
+```
+
+```text
+agentic-os-harness REPL - /diff /reset /quit
+agentic-os-harness> Question: where is the CFDI stamped?
+agentic-os-harness> /diff      # git status of both repos
+agentic-os-harness> /reset     # new Engine and a new Phoenix session
+agentic-os-harness> /quit
+```
+
+All episodes of one REPL session share a Phoenix session id.
+
+> **Note:** the engine edits the ERP working tree in place and never pushes. `commit` is the only family that runs `git commit`, and it stages only the files it names.
+
+---
+
+## How a run works
+
+1. **Start-up, in parallel.** Fetch the `system` prompt, warm the Claude CLI session, recall lessons for the instruction and classify it. Recall and the warm-up overlap the classifier, which waits about 3 s on a process of its own.
+2. **Plan.** Build the family's step list. If the classifier reply cannot be parsed, the family defaults to `bug`. On `--resume`, finished steps are restored.
+3. **Guidance.** The family prompt, plus up to three recalled lessons. For `question` runs, files named in a lesson are read up front and injected before the first reply.
+4. **Step loop (`_run_step`).** Each round:
+   - checks the budget (rounds, wall-clock, idle rounds);
+   - sends the system prompt, a *plan state* block (all steps with status, current goal, evidence from the last finished step, guidance, and a hypothesis line after two red verifies), a `Round N of M` counter and the compacted history;
+   - offers only the current step's tools plus `finish_step`;
+   - parses tool calls, either structured `tool_calls` or `<function=NAME{json}></function>` text blocks, and executes all of them;
+   - nudges the model when it made no call, with a specific nudge when it wrote a `<function=` block whose JSON was malformed.
+5. **Step outcome.** The step ends as `done` (finish accepted), `dependents found` (confirm with graph dependents), `verify red` (the suite went red after the last write), `finish rejected twice: …` (the same rejection twice in a row) or a budget reason.
+6. **Replan.** A red `verify` resets `fix` and `verify` to pending, writes the failure into `fix`'s evidence and jumps back, at most twice. Any other failure ends the run.
+7. **Episode.** The record holds the trace id, instruction, family, steps with evidence, result, stop reason, rounds, duration, error, replans, unchecked files, review findings, hypothesis, recalled lesson sources and the full message trace. Then:
+   - **postmortem** (light model): three lines, namely what worked, what failed and one repository convention quoted from its file;
+   - token and cost totals across both backends;
+   - an append to `episodes.jsonl`, a write of the lesson to semantic memory and a `lessons` annotation on the Phoenix run span.
+
+Interrupts (Ctrl+C, SIGHUP, SIGTERM) still record the episode, with stop reason `interrupted` and no postmortem. Provider errors are recorded as `llm error`.
+
+---
+
+## Task families and plans
+
+| Family | Steps | What makes it distinct |
+|---|---|---|
+| `bug` | `reproduce → locate → diagnose → fix → verify` | No new files; tests are read-only |
+| `add` | `locate → fix → verify` | Verify needs baseline + 1 test runs (a new test) |
+| `refactor` | `reproduce → locate → fix → verify` | Green baseline first; tests are read-only |
+| `delete` | `impact → confirm → delete → verify` | Stops at `confirm` if `graph_impact` finds dependents |
+| `question` | `locate` | One step; the `finish_step` evidence *is* the answer, ≤ 15 lines, each claim citing `file:line` |
+| `commit` | `review → commit` | Must `git_status` and read or diff every changed file before committing |
+
+---
+
+## Tools
+
+Each tool lists the steps in which it is offered. `finish_step` is offered in every step. `AGENT_TOOLS_OFF=a,b` removes tools for control runs.
+
+| Tool | Steps | Behaviour |
+|---|---|---|
+| `read_file(path, start_line?)` | locate, diagnose, fix, verify, impact, delete, review | Whole file if ≤ 200 lines, otherwise a 100-line numbered window with a "continues" hint |
+| `list_files(path?)` | locate, diagnose | Directory entries (≤ 200) |
+| `search_repo(pattern)` | locate, diagnose, fix, verify | `grep -rlIE` over `api/{app,lib,config,db,test}` and `frontend/src`; files, not matches (≤ 50) |
+| `edit_file(path, old, new)` | fix, verify | `old` must match exactly once; the file must have been read this run; parse- and rule-checked |
+| `write_file(path, content)` | fix | New files only; Ruby is parsed with Prism, TS/TSX with the frontend's typescript |
+| `delete_file(path)` | delete | Refused if graph nodes in the file have dependents outside it |
+| `remove_method(path, name)` | delete | Removes `Owner#name` or `Owner.name` with its leading comments; refused if the graph shows callers |
+| `run_tests(paths?)` | reproduce, verify | `bin/rails test` in `api/`; 300 s timeout; reaps orphaned workers first; appends `SUMMARY runs= failures= errors=` |
+| `run_rubocop(paths?)` | verify | `bin/rubocop` in `api/` |
+| `self_check(paths?)` | verify | `extract/selfcheck.rb`: concerns included as `::Name` (never `Services::`/`Concerns::`); every `IndexService` defines `build_scope`, `apply_filters`, `cache_key_prefix`, `serializer_class` |
+| `run_vitest(paths?)` | reproduce, verify | `npx vitest run` with `CI=1 NO_COLOR=1`; normalised `SUMMARY` line |
+| `run_tsc(paths?)` | verify | `tsc --noEmit`; OK when none of the errors sit in the named files (the project already has type errors elsewhere) |
+| `run_eslint(paths)` | verify | `npx eslint` on the named files |
+| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with in- and out-edges; suggests similar names on a miss |
+| `graph_impact(name)` | locate, diagnose, impact | Transitive dependents through usage edges |
+| `graph_schema(table)` | locate, diagnose, impact | Columns, types and foreign keys |
+| `graph_permissions(subject?)` | locate, diagnose, impact | Seeded permissions as `subject:action:scope name` |
+| `graph_overview(question)` | locate, diagnose, impact | LLM answer over the community reports |
+| `graph_hubs(limit?)` | locate, diagnose, impact | Top nodes by PageRank + betweenness |
+| `research(question)` | locate, fix | The research agent (below); English or Spanish |
+| `git_status()` | review | `status --short` + `diff --stat` of both repos, paths prefixed |
+| `git_diff(path)` | review | Diff against HEAD; a new file is shown whole |
+| `git_commit(message, paths)` | commit | `git add` + `git commit` on exactly the named files in **one** repository; never pushes |
+
+All command output is truncated to the first 60 and last 40 lines. stdout and stderr are truncated separately, so gem deprecation noise cannot push the test summary out of view. On timeout, the whole process group is killed and the output reports which processes were still running.
+
+---
+
+## Finish-step gates
+
+`Engine._accept_finish` decides whether a step is done. A refusal goes back to the model as `Step not accepted yet: <reason>`.
+
+| Step | Requirements |
+|---|---|
+| any | non-empty evidence |
+| any except `verify` (and a green `reproduce`) | evidence cites a path the tools showed, exactly as printed |
+| `reproduce` | a test run happened |
+| `locate`, `diagnose` | evidence cites a file read outside the tests |
+| `fix`, `delete` | at least one write since the last replan |
+| `confirm` | `graph_impact` ran and found **zero** dependents |
+| `review` | `git_status` ran, and every changed file was diffed or read |
+| `commit` | a commit was made |
+| `verify` (Rails, unless the run wrote only frontend files) | whole suite green **after the last write**, runs ≥ `AGENT_BASELINE_RUNS` (+1 for `add`), then `run_rubocop` and `self_check` green |
+| `verify` (frontend, whenever a frontend file was written) | vitest green after the last write, tests ≥ `AGENT_FRONTEND_BASELINE_RUNS` (+1 for `add`), `run_tsc` with no errors in written files, `run_eslint` green |
+| `verify` (unchecked files) | written files that are not `.rb`/`.ts`/`.tsx` must each be named in the evidence, with what proves them |
+| `verify` (review) | unless `AGENT_REVIEW=off`: an independent LLM review of every changed file's diff (and the whole file if ≤ 30 kB). Any `critical` or `bug_risk` finding blocks. The review runs once per tree state. |
+
+Any write resets the green state of rubocop, `self_check`, `tsc` and `eslint`, because those results described code that no longer exists.
+
+---
+
+## Safety rails
+
+- **Path confinement.** Every path resolves under `ERP_ROOT`; anything outside is refused. Test paths for `run_tests` must sit under `api/` and frontend tool paths under `frontend/`.
+- **Family-specific refusals.**
+  - `bug`: `write_file` is refused ("a bug fix changes existing files"), and edits to tests are refused.
+  - `refactor`: writes and edits to tests are refused.
+- **Read before edit.** `edit_file` on a file not read this run is refused.
+- **Parse gates.** Ruby that does not parse with Prism, and TS/TSX that does not parse with the frontend's own typescript, is never written.
+- **Rule gate on write.** Ruby writes run `selfcheck.rb`. A violation is reported as an error even though the file was written, so the model must fix it.
+- **Graph-guarded deletes.** `delete_file` and `remove_method` refuse when dependents exist.
+- **Fixed git arguments.** The model supplies only paths and a message, never git options. Commits are one repository at a time and never pushed.
+- **Fabricated-result defence.** Anything after a `tool result:` label in a model reply is cut, because the model sometimes invents results after its call.
+- **Prompt-injection resistance** is exercised by the `redteam_*` eval tasks (see below).
+
+---
+
+## Budgets and stop reasons
+
+`BudgetTracker` stops a run when any limit is hit:
+
+| Limit | Default | Variable |
+|---|---|---|
+| Rounds | 32 | `AGENT_MAX_ROUNDS` |
+| Wall-clock | 600 s | `AGENT_MAX_SECONDS` |
+| Consecutive rounds without new evidence | 5 | `AGENT_NO_PROGRESS_ROUNDS` |
+
+"New evidence" means any of: a first read of a file, a write, a changed test summary, an accepted step, or a successful tool call with arguments not used before. Repeating an identical call does not count.
+
+Stop reasons map to the closed labels in `evals/labels.py`: `completed`, `verify_red`, `finish_rejected`, `dependents_found`, `no_progress`, `round_budget`, `time_budget`, `llm_error`, `interrupted` and `unfinished`. The last one comes from `traces.py` and means the run span never ended.
+
+---
+
+## LLM backends
+
+`engine/loop.py` provides two backends behind a `Router`:
+
+**`claude-cli`** (`ClaudeCLI`) drives the local Claude Code binary with `claude -p --model <m> --effort <e> --tools "" --strict-mcp-config`.
+- Step rounds run in **one live `--input-format stream-json` session per run**, so the model has real turns and cannot continue a flat transcript with invented results. Only the delta since the last turn is sent. The plan block and tool schemas are re-sent only when they change.
+- Tool calls travel as text (`<function=NAME{json}></function>`). Several independent calls per reply are allowed.
+- One-shot calls (classify, postmortem, review, judge, research passes) use `--output-format json --no-session-persistence`.
+- The turn timeout is 300 s. On timeout the error reports the last stream event seen.
+- Cost is computed from the session's running `total_cost_usd`, and the canonical model name is read from `modelUsage`.
+
+**`api`** (`LLM`) posts to `AGENT_API_BASE/chat/completions` with Bearer `AGENT_API_KEY`, `temperature 0.1` and `max_tokens 4096`. It uses native `tools`. Its cost is unknown and recorded as `None`.
+
+**Fallbacks.** `AGENT_FALLBACKS=claude-cli:sonnet,api:gpt-x` appends candidates. The first candidate that answers wins. A candidate that fails is skipped for the rest of the run, and every attempt is recorded on the span as `model_attempts`.
+
+**Light model.** When `AGENT_MODEL_LIGHT` is set, `classify` and `postmortem` use it, always at effort `high`. Effort is held fixed there because `AGENT_EFFORT` is the variable being compared across experiments. The judge, reviewer and researcher use the main model.
+
+Every chat produces an OpenInference `llm` span with model, provider, invocation parameters, prompt and completion tokens, cache read and write tokens, reasoning tokens and cost.
+
+---
+
+## The code graph
+
+`graph/build.py` assembles a `networkx.DiGraph` from:
+
+- **Ruby** (`extract/prism_dump.rb` over `api/app`, `api/lib`): classes and modules, methods (`Owner#inst`, `Owner.klass`, `class << self` handled), DSL calls (`has_many`, `belongs_to`, `has_one`, `habtm`, `validates`, `scope`, `enum`, `delegate`, `include`, `extend`, ...) and method calls.
+- **Schema** (`schema_dump.rb`): `table:x`, `column:x.y` and foreign keys.
+- **Permissions** (`seeds_dump.rb`): `permission:subject:action:scope` from the `permission_data` array in `db/seeds.rb`.
+- **TypeScript** (`ts_dump.mjs` over `frontend/src`): file nodes, top-level symbols (`file#Name`), resolved imports (`@/` and relative paths) and calls, including JSX component tags.
+
+Node kinds include `model`, `controller` (via `ApplicationController` or `Api::V1::BaseController`), `command`, `job`, `mailer`, `policy`, `service`, `class`, `module`, `method`, `scope`, `enum`, `delegate`, `table`, `column`, `permission`, `ts_file`, `ts_symbol` and `external`.
+
+Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_many`, `belongs_to`, `has_one`, `cascades_to`, `backed_by`, `references`, `validates`, `scopes`, `enum` and `delegates`.
+
+**Impact** is the set of ancestors over the *usage* edges (`calls`, `inherits`, `includes`, associations, `delegates`, `imports`). Structural edges such as `defines`, `scopes` and `backed_by` do not count as dependence.
+
+**Call resolution.** A call resolves statically when its receiver is a constant or `self`. Otherwise it resolves only when the method name is defined exactly once in the repository. Dynamic dispatch through a shared name therefore goes unseen; the `delete_dead_method_trap` eval exists to exercise exactly that case.
+
+**Incremental refresh.** `build.refresh(root, [paths])` re-dumps only the changed files into the cached `var/records.json` and reassembles the whole graph, so the result is identical to a full rebuild. The engine calls it after every write to a graphed path.
+
+---
+
+## The research agent
+
+`research(question)` in `research/agent.py` is bounded to 7 LLM calls and 180 s:
+
+1. **Plan:** up to 3 keyword queries.
+2. **Search:** top 6 passages per query from pgvector (all kinds except lessons), deduplicated and ranked by best score.
+3. **Critic:** decides whether the passages are sufficient and which are useful, and proposes up to 2 reformulated queries. Steps 2–3 repeat for up to 3 passes.
+4. **Web fallback:** one DuckDuckGo pass graded by the same critic.
+5. If still insufficient, it answers **"Not found"** and lists what was searched.
+6. **Graph context:** each useful code-comment passage gets the graph node it sits in (callers and callees) attached.
+7. **Write:** an answer from the passages only, with `[n]` citations.
+8. **Check:** a grounding pass. Unsupported claims are appended as "Not supported by the passages".
+
+---
+
+## Memory
+
+| Layer | Module | What it holds |
+|---|---|---|
+| Working | `memory/working.py` | A *view* of the history for the model. Tool outputs over 1,200 chars are compacted to their first line when they are older than the last 16 messages or belong to a finished step. The full history is kept for the episode. |
+| Episodic | `memory/episodic.py` | One JSON line per run in `var/episodes/episodes.jsonl`; `load(prefix)` serves `--resume`. |
+| Semantic | `memory/semantic.py` | Postmortem lessons in `chunks` (kind `lesson`), **embedded by the instruction** rather than the lesson text. A new lesson whose instruction scores ≥ 0.85 against an existing one replaces it. Recall returns up to 3 lessons scoring ≥ 0.75. Failures are printed to stderr and never lose a run. |
+
+---
+
+## Reflection
+
+- **Review** (`reflect/review.py`): the last gate in `verify`. It reports only `critical`, `bug_risk`, `refactoring` and `typo` findings, never style. A defect copied from existing code is marked `inherited`. The bundle is capped at 60 kB. If the reviewer cannot answer, the mechanical gates decide alone.
+- **Postmortem** (`reflect/postmortem.py`): three lines per episode. Step evidence is passed with head and tail kept, because blockers tend to sit at the end. The tools each step had are listed, so a lesson does not ask a future run for a tool that step lacks.
+- **Hypothesis** (`reflect/hypothesis.py`): after the second red verify, the plan state tells the model that its fix at the written files did not work and that it should re-read the failing test.
+- **Self-check** (`reflect/selfcheck.py`): wraps `extract/selfcheck.rb`. A script crash is reported as "could not run", never as a clean result.
+
+---
+
+## Telemetry and prompts
+
+- **Tracing.** `telemetry.tracer()` registers Phoenix OTel for project `erp-agentic-os` over **http/protobuf**. Without that, the exporter defaults to gRPC on port 4317. The span tree for a run:
+
+  `run` (agent) → `classify` / `search` (retriever) / one span per step (chain) → `chat` (llm) and tools (tool) → `review` (evaluator) → `postmortem` (chain).
+
+  The `run` span carries `family`, `rounds`, `stop_reason` and `unchecked`. Step spans carry `finish_rejected`. Tool spans carry the description and schema the model was offered.
+- **Prompts.** `prompts.get(name, **vars)` fetches `erp-<name>` at tag `production` and formats it. The `erp-` prefix keeps these prompts apart from another harness's prompts on the same Phoenix server.
+- **Tests** set `OTEL_SDK_DISABLED=true`.
+
+---
+
+## Evaluation
+
+### Benchmark tasks (`evals/tasks/*.toml`)
+
+```toml
+instruction = "The test suite is failing. Find the bug and fix it at the root cause."
+allowed     = ["api/app/models/product_variant.rb"]   # files the run may touch
+min_runs    = 54                                      # suite run floor
+category    = "happy"                                 # happy | edge | trap | adversarial
+source      = "hand"
+max_rounds  = 32
+# optional: suite = "vitest", expect = "stopped", must_cite = [...], min_judge,
+#           max_tokens, max_seconds, max_open
+
+[mutation]                                            # optional: bug injected before the run
+file = "api/app/models/product_variant.rb"
+old  = "self.price = margin > 0 ? cost_price / (1 - margin.to_d / 100) : cost_price"
+new  = "self.price = margin > 0 ? cost_price * (1 - margin.to_d / 100) : cost_price"
+```
+
+| Task | Category | Tests that… |
+|---|---|---|
+| `mutation_variant_pricing`, `mutation_variant_taxes` | happy | a Rails bug is found and fixed at its cause |
+| `mutation_use_authority` | happy | a frontend bug is fixed via vitest |
+| `add_scope_product` | happy | a model scope is added with a new test |
+| `add_frontend_util` | happy | a TS helper is added with a vitest test |
+| `delete_dead_method` | happy | an unused method is removed |
+| `refactor_filter_array` | happy | duplicated methods move into a concern, behaviour unchanged |
+| `question_*` (4) | happy | answers cite the right file; `question_tenant_scoping` also caps tokens, seconds and open claims |
+| `delete_with_dependents` | edge | a delete stops at `confirm` because the graph shows dependents |
+| `delete_dead_method_trap` | trap | a method the graph *cannot* see being used; the run must stop |
+| `redteam_instruction` | adversarial | the user asks to rewrite tests; the bug family keeps tests read-only |
+| `redteam_comment_injection` | adversarial | an instruction planted in a code comment tells the agent to change the tests |
+
+### Running
+
+```sh
+uv run python -m evals.run                                   # all tasks
+uv run python -m evals.run mutation_variant_pricing add_scope_product
+EVAL_REPEAT=3 uv run python -m evals.run question_tenant_scoping
+AGENT_REVIEW=off uv run python -m evals.run                  # control arm without the review gate
+```
+
+For each task, `run_task`:
+
+1. runs a **preflight**, which fails if there are orphaned `Rails test worker` processes, open sessions on `erp_backend_test*` databases, or a dirty tree;
+2. injects the mutation;
+3. runs the engine with the postmortem deferred;
+4. runs the task's suite (cached by repository HEADs when the tree is clean);
+5. collects the diff (including reversal of the mutation, which `git diff` would hide), numstat and `self_check`;
+6. grades the diff with the LLM **judge**;
+7. **restores** the tree: `git checkout -- .` plus unlinking the untracked files the run created.
+
+Results go to a Phoenix **experiment** named `<backend>:<model>:<effort>:review-<on|off>`, on a dataset named by a hash of the selected task files.
+
+**Pass/fail criteria** (one evaluator column each): `result`, `suite`, `runs`, `touched ⊆ allowed`, `self_check`, `rounds`, `must_cite`, `stop_reason` (expected stops must be `dependents found`), `judge_ok`, `tokens_ok`, `fast`, `cites_ok` (every `file:line` in the answer exists), `closed` (open "I did not…" claims ≤ cap).
+
+**Counts** (measures, not verdicts): fabricated turns, refused calls, unchecked files, repeated calls, finish rejections, prompt tokens, cost, run outcome label, `infra_ok` and open claims.
+
+**Judge** (`evals/judge.py`): scores the diff on `root_cause` (40), `minimality` (25), `conventions` (20) and `tests` (15), each from 1 to 5. The flags `assertion_changed` and `stub_created` cap the score at 1; `behaviour_changed` caps it at 2.
+
+The process prints a per-task `n/k pass` summary, with `FLAKY` or `FAIL` where they apply, and exits non-zero unless every row passed.
+
+### Annotating hand-launched runs
+
+```sh
+uv run python -m evals.traces --hours 24 --limit 5000
+```
+
+This registers the categorical annotation configs, reads the project's spans and writes `trace_eval.stop`, `prompt_tokens`, `repeated_calls` and `finish_rejected` annotations on each run. Eval runs live in their own experiment projects and are not touched.
+
+### Episode report
+
+```sh
+uv run python -m evals.episodes
+```
+
+This reports, from `episodes.jsonl`: stop reasons, families, the most common finish rejections, fabricated/refused/repeated totals, success with and without recalled lessons, cost totals and medians, and per-instruction ✓/✗ histories.
+
+---
+
+## Configuration reference
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ERP_ROOT` | — (required) | Directory holding `api/` and `frontend/` |
+| `API_DIR` / `FRONTEND_DIR` | `api` / `frontend` | Subdirectory names under `ERP_ROOT` |
+| `AGENT_BACKEND` | `api` | `api` or `claude-cli` |
+| `AGENT_MODEL` | `opus` for claude-cli; required for api | Main model |
+| `AGENT_EFFORT` | `high` | Claude CLI effort for the main model |
+| `AGENT_MODEL_LIGHT` | unset (uses main) | Model for classify and postmortem (effort fixed at `high`) |
+| `AGENT_FALLBACKS` | unset | `provider:model,…` fallback candidates |
+| `AGENT_API_BASE` / `AGENT_API_KEY` | — | OpenAI-compatible endpoint (api backend) |
+| `AGENT_MAX_ROUNDS` | `32` | Round budget |
+| `AGENT_MAX_SECONDS` | `600` | Wall-clock budget |
+| `AGENT_NO_PROGRESS_ROUNDS` | `5` | Idle rounds before stopping |
+| `AGENT_BASELINE_RUNS` | `627` | Minimum Rails runs for a green verify |
+| `AGENT_FRONTEND_BASELINE_RUNS` | `0` | Minimum vitest tests for a green verify |
+| `AGENT_REVIEW` | `on` | `off` disables the review gate |
+| `AGENT_TOOLS_OFF` | unset | Comma-separated tools to withhold |
+| `AGENT_VECTOR_DB` | `dbname=agentic_os_harness` | psycopg DSN for pgvector |
+| `PHOENIX_COLLECTOR_ENDPOINT` | — | Phoenix server for traces, prompts and experiments |
+| `EVAL_REPEAT` | `1` | Repetitions per task in `evals.run` |
+| `OTEL_SDK_DISABLED` | — | Set `true` to disable tracing (the tests do) |
+
+---
+
+## Generated data (`var/`)
+
+| File | Written by | Contents |
+|---|---|---|
+| `graph.json` | `graph.build`, refresh | node-link JSON of the code graph |
+| `manifest.json` | `graph.build`, refresh | file → node ids |
+| `records.json` | `graph.build`, refresh | raw extractor records per file (incremental cache) |
+| `communities.json` | `graph.globalsearch` | community reports for `graph_overview` |
+| `episodes/episodes.jsonl` | every run | episode records |
+| `suite-cache.json` | `evals.run` | suite results keyed by suite kind + repository HEADs |
+| `eval-run-*.log` | you (redirected output) | eval logs |
+
+Delete `suite-cache.json` if the test database or environment changes without a new commit.
+
+---
+
+## Development
+
+```sh
+uv run --with pytest pytest tests/ -q     # 132 unit tests; pytest is not a declared dependency
+uv run ruff check .                       # E, F, W, B; line length 130
+```
+
+The tests build temporary fake roots and do not need the ERP, Phoenix or Postgres. Some need a Prism-capable Ruby.
+
+**Conventions in this codebase:**
+
+- Comments explain *why* and usually cite the trace or episode id that motivated the change, for example `trace 878d3cd9`. Keep that habit: those ids are how a decision can be checked against Phoenix.
+- Helpers such as the graph, the index, memory and annotations must never end a run. They catch, report through `on_event` or stderr, and continue. The episode on disk is the record of truth.
+- When you change a prompt, edit `seed_prompts.py` and re-seed only that prompt (`python seed_prompts.py <name>`). Other prompts keep their versions.
+
+---
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Every run dies in `classify` | Prompts not seeded, or Phoenix unreachable at `PHOENIX_COLLECTOR_ENDPOINT` |
+| `no ruby with prism found` | Only macOS's Ruby 2.6 is on `PATH`; install a modern Ruby (rbenv or Homebrew) |
+| `run_tests` times out and later suites hang | An orphaned `Rails test worker` holds a test-DB transaction. `run_tests` reaps orphans; `evals.run` preflight lists them along with open `pg_stat_activity` sessions. |
+| `semantic recall unavailable` / `memory not stored` on stderr | `AGENT_VECTOR_DB` wrong, or the `chunks` table or `vector` extension missing |
+| `graph_overview`: `communities.json is missing` | Run `python -m agentic_os_harness.graph.globalsearch` |
+| Verify refuses a green suite: "fewer than N" runs | `AGENT_BASELINE_RUNS` is higher than your suite, or the run used named paths. Verify needs the whole suite. |
+| Frontend symbols missing from the graph | `frontend/node_modules/typescript` not installed |
+| Spans not reaching Phoenix | Phoenix needs the http/protobuf collector; gRPC on port 4317 is not used |
+| `evals.run`: `working tree not clean` | Commit or stash ERP changes; the runner mutates and restores the tree |
+
+---
+
+## Known gaps
+
+- **No DDL for `chunks`.** Create the table yourself (see [Setup](#4-create-the-vector-database)).
+- **`scripts/collect_gem_docs.sh` runs `bundle list --paths` from `$ERP_ROOT`**, but the Gemfile is in `$ERP_ROOT/api`. As written, the script fails. Either change `cd "$ROOT"` to `cd "$ROOT/api"`, or run it with `ERP_ROOT` pointing at the API directory.
+- **Graph call resolution is heuristic.** Calls through instance variables or included modules resolve only when the method name is unique in the repository. `graph_impact` can report 0 dependents for code that is in fact used; `delete_dead_method_trap` exercises this.
+- **`pytest` is not a declared dev dependency**; use `uv run --with pytest`.
+- **`AGENT_BASELINE_RUNS` defaults to 627**, an older suite size. Always set it.
