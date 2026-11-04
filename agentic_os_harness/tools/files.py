@@ -1,0 +1,189 @@
+import os
+import subprocess
+from pathlib import Path
+
+from agentic_os_harness import layout
+from agentic_os_harness.reflect.selfcheck import check_paths
+from agentic_os_harness.tools.format import ToolResult, VIEW_WINDOW, ruby_bin
+
+SEARCH_DIRS = tuple(f"{layout.API_DIR}/{d}" for d in ("app", "lib", "config", "db", "test")) + (f"{layout.FRONTEND_DIR}/src",)
+MAX_LISTED = 50
+TS_PARSE = Path(__file__).resolve().parents[2] / "extract" / "ts_parse.cjs"
+
+PARSE_CHECK = (
+    'r = Prism.parse($stdin.read); '
+    'if r.success? then exit 0 '
+    'else r.errors.each { |e| puts "#{e.location.start_line}: #{e.message}" }; exit 1 end'
+)
+
+
+def root() -> Path:
+    return Path(os.environ["ERP_ROOT"]).resolve()
+
+
+def api_root() -> Path:
+    return root() / layout.API_DIR
+
+
+def frontend_root() -> Path:
+    return root() / layout.FRONTEND_DIR
+
+
+def repos() -> list[tuple[str, Path]]:
+    """The git repositories under the root, by the prefix their files carry."""
+    return [(prefix, root() / prefix) for prefix in (layout.API_DIR, layout.FRONTEND_DIR) if (root() / prefix / ".git").exists()]
+
+
+def resolve(path: str) -> Path | None:
+    candidate = (root() / path).resolve()
+    return candidate if candidate.is_relative_to(root()) else None
+
+
+def read_file(path: str, start_line: int = 1) -> ToolResult:
+    target = resolve(path)
+    if target is None:
+        return ToolResult(False, error=f"{path} is outside the repository")
+    if not target.is_file():
+        return _not_a_file(path, target)
+    lines = target.read_text(errors="replace").splitlines()
+    start = max(int(start_line), 1)
+    # A file that fits in two windows comes whole: the second window costs a round (trace 2d99a287:
+    # 6.8k tokens and 1.5 s for lines 101-180 of application_policy.rb), more than the lines themselves.
+    size = len(lines) if start == 1 and len(lines) <= 2 * VIEW_WINDOW else VIEW_WINDOW
+    window = lines[start - 1:start - 1 + size]
+    if not window:
+        return ToolResult(False, error=f"{path} has {len(lines)} lines; start_line {start} is past the end")
+    body = "\n".join(f"{start + i:5d}\t{line}" for i, line in enumerate(window))
+    remaining = len(lines) - (start - 1 + len(window))
+    if remaining > 0:
+        body += f"\n(file continues: {remaining} more lines - call read_file with start_line={start + len(window)})"
+    return ToolResult(True, body, size=len(body))
+
+
+def write_file(path: str, content: str) -> ToolResult:
+    target = resolve(path)
+    if target is None:
+        return ToolResult(False, error=f"{path} is outside the repository")
+    if target.exists():
+        return ToolResult(False, error=f"{path} exists - change it with edit_file")
+    return _write_checked(target, path, content)
+
+
+def edit_file(path: str, old: str, new: str) -> ToolResult:
+    target = resolve(path)
+    if target is None:
+        return ToolResult(False, error=f"{path} is outside the repository")
+    if not target.is_file():
+        return _not_a_file(path, target)
+    text = target.read_text()
+    count = text.count(old)
+    if count != 1:
+        return ToolResult(False, error=f"old matches {count} times in {path}; it must match exactly once - "
+                                       "copy the text as it appears in the file, without line numbers")
+    return _write_checked(target, path, text.replace(old, new, 1))
+
+
+def _not_a_file(path: str, target: Path) -> ToolResult:
+    # Three runs guessed the right file name in the wrong directory and then created a stub.
+    same_name = sorted(str(p.relative_to(root())) for d in SEARCH_DIRS if (root() / d).is_dir()
+                       for p in (root() / d).rglob(target.name))
+    hint = f"; files named {target.name}: {', '.join(same_name)}" if same_name else ""
+    return ToolResult(False, error=f"{path} is not a file{hint}")
+
+
+def _write_checked(target: Path, path: str, content: str) -> ToolResult:
+    if target.suffix == ".rb":
+        check = subprocess.run([ruby_bin(), "-rprism", "-e", PARSE_CHECK],
+                               input=content, capture_output=True, text=True)
+        if check.returncode != 0:
+            return ToolResult(False, error="edit rejected: the Ruby does not parse",
+                              content=check.stdout.strip())
+    # Without the frontend's own typescript (node_modules) there is nothing to parse with: the write goes through unchecked.
+    if target.suffix in (".ts", ".tsx") and (frontend_root() / "node_modules" / "typescript").is_dir():
+        check = subprocess.run(["node", str(TS_PARSE), str(frontend_root() / "node_modules" / "typescript"), path],
+                               input=content, capture_output=True, text=True)
+        if check.returncode != 0:
+            return ToolResult(False, error="edit rejected: the TypeScript does not parse",
+                              content=(check.stdout or check.stderr).strip())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    written = f"wrote {len(content)} bytes to {path}"
+    if target.suffix == ".rb":
+        findings = check_paths([str(target)])
+        if findings:
+            return ToolResult(False, error="file written, but it violates repository rules - fix it",
+                              content="\n".join(findings), size=len(content))
+    return ToolResult(True, written, size=len(content))
+
+
+def _dependents(node_ids: list[str]) -> list[str]:
+    from agentic_os_harness.graph import build, local
+    graph = local.graph()
+    inside = set(node_ids)
+    found = set()
+    for node in node_ids:
+        found.update(d for d in build.impact(graph, node) if d not in inside)
+    return sorted(found)
+
+
+def delete_file(path: str) -> ToolResult:
+    from agentic_os_harness.graph import local
+    target = resolve(path)
+    if target is None or not target.is_file():
+        return ToolResult(False, error=f"{path} is not a file")
+    nodes = [n for n, d in local.graph().nodes(data=True) if d.get("file") == path]
+    dependents = _dependents(nodes)
+    if dependents:
+        return ToolResult(False, error=f"{path} has {len(dependents)} dependents; a delete stops here",
+                          content="\n".join(dependents[:MAX_LISTED]))
+    target.unlink()
+    return ToolResult(True, f"deleted {path} ({len(nodes)} graph nodes, no dependents)", size=len(path))
+
+
+def remove_method(path: str, name: str) -> ToolResult:
+    target = resolve(path)
+    if target is None or not target.is_file():
+        return ToolResult(False, error=f"{path} is not a file")
+    dependents = _dependents([name])
+    if dependents:
+        return ToolResult(False, error=f"{name} has {len(dependents)} dependents; a delete stops here",
+                          content="\n".join(dependents[:MAX_LISTED]))
+    span = subprocess.run([ruby_bin(), str(Path(__file__).resolve().parents[2] / "extract" / "remove_method.rb"),
+                           str(target), name], capture_output=True, text=True)
+    if span.returncode != 0:
+        return ToolResult(False, error=span.stderr.strip() or f"{name} not found in {path}")
+    start, end = (int(n) for n in span.stdout.split())
+    lines = target.read_text().splitlines(keepends=True)
+    kept = lines[:start - 1] + lines[end:]
+    # The blank line that separated the method from what precedes it goes with the method.
+    if start >= 2 and kept[start - 2].strip() == "":
+        del kept[start - 2]
+    return _write_checked(target, path, "".join(kept))
+
+
+def list_files(path: str = ".") -> ToolResult:
+    target = resolve(path)
+    if target is None:
+        return ToolResult(False, error=f"{path} is outside the repository")
+    if not target.is_dir():
+        return ToolResult(False, error=f"{path} is not a directory")
+    entries = sorted(target.iterdir(), key=lambda e: (e.is_file(), e.name))
+    names = [e.name + ("/" if e.is_dir() else "") for e in entries][:200]
+    return ToolResult(True, "\n".join(names))
+
+
+def search_repo(pattern: str) -> ToolResult:
+    dirs = [d for d in SEARCH_DIRS if (root() / d).is_dir()]
+    # -E: without it grep read the pipe in "a|b" as a literal and answered "No files match." (trace 878d3cd9, round 9).
+    proc = subprocess.run(["grep", "-rlIE", "-e", pattern, "--", *dirs],
+                          cwd=root(), capture_output=True, text=True)
+    if proc.returncode > 1:
+        return ToolResult(False, error=proc.stderr.strip() or "grep failed")
+    matches = proc.stdout.splitlines()
+    if not matches:
+        return ToolResult(True, "No files match.")
+    listed = matches[:MAX_LISTED]
+    body = "\n".join(listed)
+    if len(matches) > MAX_LISTED:
+        body += f"\n({len(matches) - MAX_LISTED} more files matched - narrow the pattern)"
+    return ToolResult(True, body)

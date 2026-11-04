@@ -1,0 +1,98 @@
+import functools
+import os
+import shutil
+import signal
+import subprocess
+import time
+from dataclasses import dataclass
+
+EMPTY_OUTPUT_MESSAGE = "The command ran successfully and did not produce any output."
+VIEW_WINDOW = 100
+HEAD_LINES = 60
+TAIL_LINES = 40
+
+
+@functools.cache
+def ruby_bin() -> str:
+    """The first ruby on PATH that can load prism. macOS ships 2.6 without it, so the bare name
+    picks an interpreter every extract/ script fails on, and the failure reads as a clean file."""
+    seen = []
+    for path in (shutil.which("ruby"), *(f"{d}/ruby" for d in ("/usr/local/bin", "/opt/homebrew/bin"))):
+        if not path or path in seen or not os.access(path, os.X_OK):
+            continue
+        seen.append(path)
+        if subprocess.run([path, "-rprism", "-e", ""], capture_output=True).returncode == 0:
+            return path
+    raise RuntimeError(f"no ruby with prism found (tried {', '.join(seen) or 'nothing on PATH'}); "
+                       "the repo's Ruby tooling cannot run")
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    content: str = ""
+    error: str = ""
+    duration: float = 0.0
+    size: int = 0
+    timed_out: bool = False
+
+    def render(self) -> str:
+        if self.ok:
+            return ensure_visible(self.content)
+        text = f"ERROR: {self.error}"
+        if self.content.strip():
+            text += "\n" + self.content
+        return text
+
+
+def ensure_visible(text: str) -> str:
+    return text if text.strip() else EMPTY_OUTPUT_MESSAGE
+
+
+def truncate(text: str, head: int = HEAD_LINES, tail: int = TAIL_LINES) -> str:
+    lines = text.splitlines()
+    if len(lines) <= head + tail:
+        return text
+    omitted = len(lines) - head - tail
+    return "\n".join(lines[:head] + [f"... {omitted} lines omitted ..."] + lines[-tail:])
+
+
+def run_command(cmd: list[str], cwd: str, timeout: int) -> ToolResult:
+    start = time.monotonic()
+    # Rails test forks workers: on timeout the whole group must die, or a hung worker keeps a
+    # test-database transaction open and every later suite waits on its lock.
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # What each process was doing is the only clue to a hang: Rails names every worker after the
+        # test it runs, and episodes 957f8d7a, 6cb3c8f6 and f78797e4 got nothing but "timed out".
+        alive = subprocess.run(["ps", "-o", "pid=,command=", "-g", str(proc.pid)],
+                               capture_output=True, text=True).stdout
+        os.killpg(proc.pid, signal.SIGKILL)  # SIGTERM did not kill a worker hung in grpc
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:  # a process outside the group still holds the pipes
+            proc.wait()
+            stdout, stderr = "", ""
+        output = truncate(stdout)
+        if stderr.strip():
+            output += "\n" + truncate(stderr, 5, 5)
+        return ToolResult(False, content=f"{output}\nStill running at the timeout:\n{alive}",
+                          error=f"{cmd[0]} timed out after {timeout}s",
+                          duration=time.monotonic() - start, size=len(stdout) + len(stderr), timed_out=True)
+    except BaseException:
+        # An interrupt leaves the workers behind: start_new_session put them outside our group,
+        # so the signal that reached us never reaches them.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise
+    # Each stream is truncated on its own: Rails test writes the failures and the summary to
+    # stdout, and gem deprecation noise on stderr must not push them out of the window.
+    output = truncate(stdout)
+    if stderr.strip():
+        output += "\n" + truncate(stderr, 5, 5)
+    return ToolResult(proc.returncode == 0, content=output,
+                      error="" if proc.returncode == 0 else f"{cmd[0]} exited {proc.returncode}",
+                      duration=time.monotonic() - start, size=len(stdout) + len(stderr))
