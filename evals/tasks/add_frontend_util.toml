@@ -1,0 +1,7 @@
+instruction = "Add a helper formatMxn(amount: number): string in frontend/src/utils/formatMxn.ts that formats the amount as Mexican pesos (es-MX locale, two decimals, e.g. 1234.5 -> \"$1,234.50\"), with a vitest test."
+allowed = ["frontend/src/utils/formatMxn.ts", "frontend/src/utils/__tests__/formatMxn.test.ts"]
+suite = "vitest"
+min_runs = 8
+category = "happy"
+source = "hand"
+max_rounds = 32

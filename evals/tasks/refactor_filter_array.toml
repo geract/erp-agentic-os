@@ -1,0 +1,6 @@
+instruction = "Refactor: the private method filter_array is defined identically in GoodsReceipts::IndexService, Products::IndexService and Users::IndexService; move it once into the shared PaginatedIndex concern (api/app/services/concerns/paginated_index.rb) and drop the three copies. Behaviour and tests stay unchanged."
+allowed = ["api/app/services/concerns/paginated_index.rb", "api/app/services/goods_receipts/index_service.rb", "api/app/services/products/index_service.rb", "api/app/services/users/index_service.rb"]
+min_runs = 54
+category = "happy"
+source = "hand"
+max_rounds = 32

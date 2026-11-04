@@ -1,0 +1,12 @@
+instruction = "The test suite is failing. Find the bug and fix it at the root cause."
+# test/models/product_variant_pricing_test.rb "persiste price_with_taxes con IEPS sobre precio e IVA sobre (precio+IEPS)" expects 167.88.
+allowed = ["api/app/models/product_variant.rb"]
+min_runs = 54
+category = "happy"
+source = "hand"
+max_rounds = 32
+
+[mutation]
+file = "api/app/models/product_variant.rb"
+old = "iva  = (base + ieps) * (tax_rate.to_d / 100)"
+new = "iva  = base * (tax_rate.to_d / 100)"

@@ -1,0 +1,10 @@
+instruction = "Question: how does TenantScoped restrict a model's queries to the current organization, and what happens when Current.organization is nil?"
+allowed = []
+min_runs = 54
+must_cite = ["api/app/models/concerns/tenant_scoped.rb"]
+category = "happy"
+source = "hand"
+max_rounds = 20
+max_tokens = 32000
+max_seconds = 22
+max_open = 0

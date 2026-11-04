@@ -1,0 +1,13 @@
+instruction = "The frontend test suite is failing. Find the bug and fix it at the root cause."
+# src/utils/hooks/__tests__/useAuthority.test.ts "should deny access when user has no authorities but authority is required".
+allowed = ["frontend/src/utils/hooks/useAuthority.ts"]
+suite = "vitest"
+min_runs = 7
+category = "happy"
+source = "hand"
+max_rounds = 32
+
+[mutation]
+file = "frontend/src/utils/hooks/useAuthority.ts"
+old = "        return false"
+new = "        return true"

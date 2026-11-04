@@ -1,0 +1,7 @@
+instruction = "Remove the unused method Product#effective_unit_of_measure from api/app/models/product.rb."
+# Zero graph dependents and zero grep hits of the name across app/, lib/, config/, db/seeds.rb and test/ (measured 2026-10-28).
+allowed = ["api/app/models/product.rb"]
+min_runs = 54
+category = "happy"
+source = "hand"
+max_rounds = 32

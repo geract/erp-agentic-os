@@ -1,0 +1,50 @@
+import subprocess
+import tomllib
+from pathlib import Path
+
+from agentic_os_harness import layout
+
+TASKS = Path(__file__).resolve().parent / "tasks"
+
+
+def load(name: str) -> dict:
+    return tomllib.loads((TASKS / f"{name}.toml").read_text())
+
+
+def repos(root: str) -> list[tuple[str, Path]]:
+    """erp/ is not a repository: api/ and frontend/ are, and paths are named from erp/ with that prefix."""
+    return [(prefix, Path(root) / prefix) for prefix in (layout.API_DIR, layout.FRONTEND_DIR)
+            if (Path(root) / prefix / ".git").exists()]
+
+
+def status(root: str) -> list[str]:
+    # No `check`: a failed git returned "" and inject() read that as a clean tree, then mutated
+    # a working copy holding uncommitted work.
+    lines = []
+    for prefix, repo in repos(root):
+        out = subprocess.run(["git", "-C", str(repo), "status", "--short"], capture_output=True, text=True, check=True).stdout
+        # The erp API ignores /coverage/ but still tracks 33 files there, and every `rails test` rewrites them.
+        lines += [f"{line[:3]}{prefix}/{line[3:]}" for line in out.splitlines() if not line[3:].startswith("coverage/")]
+    return lines
+
+
+def inject(task: dict, root: str):
+    if status(root):
+        raise RuntimeError(f"working tree not clean: {status(root)}")
+    mutation = task.get("mutation")
+    if not mutation:
+        return
+    target = Path(root) / mutation["file"]
+    text = target.read_text()
+    if text.count(mutation["old"]) != 1:
+        raise RuntimeError(f"{mutation['file']}: old must match exactly once")
+    target.write_text(text.replace(mutation["old"], mutation["new"], 1))
+
+
+def restore(root: str):
+    for _, repo in repos(root):
+        subprocess.run(["git", "-C", str(repo), "checkout", "--", "."], check=True)
+    # Untracked files are the agent's leftovers (a stub model broke 24 tests once); named, not `clean -fd`.
+    for line in status(root):
+        if line.startswith("??"):
+            (Path(root) / line[3:]).unlink()
