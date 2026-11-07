@@ -4,7 +4,10 @@ require "prism"
 # Rails declares associations, validations and scopes as receiver-less calls at class level;
 # the graph reads them from the AST because the repo has no dynamic dispatch to hide them.
 DSL = %w[has_many belongs_to has_one has_and_belongs_to_many validates validate scope enum delegate
-         before_action queue_as limits_concurrency include extend].freeze
+         before_action queue_as limits_concurrency include extend
+         before_validation after_validation before_save after_save before_create after_create
+         before_update after_update before_destroy after_destroy after_commit after_rollback
+         after_initialize after_find around_save around_create around_update].freeze
 
 target = ARGV[0] or abort("usage: prism_dump.rb <file-or-dir>")
 files = File.directory?(target) ? Dir.glob("#{target}/**/*.rb").sort : [ target ]

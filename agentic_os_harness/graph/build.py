@@ -6,11 +6,20 @@ from pathlib import Path
 import networkx as nx
 
 from agentic_os_harness import layout
-from agentic_os_harness.tools.format import ruby_bin
+from agentic_os_harness.tools.format import node_bin, ruby_bin
 
 EXTRACT = Path(__file__).resolve().parents[2] / "extract"
 VAR = Path(__file__).resolve().parents[2] / "var"
 ASSOCIATIONS = ("has_many", "belongs_to", "has_one", "has_and_belongs_to_many")
+# before_validation :calculate_prices is a call the class makes on every save; without the edge the
+# method had 0 callers (ProductVariant#calculate_prices, ProductVariant#tax_breakdown on 2026-11-04).
+CALLBACKS = ("before_validation", "after_validation", "before_save", "after_save", "before_create", "after_create",
+             "before_update", "after_update", "before_destroy", "after_destroy", "after_commit", "after_rollback",
+             "after_initialize", "after_find", "around_save", "around_create", "around_update")
+# Files on disk that are graphed: a change to any of them after the last build leaves the graph describing
+# an older tree (96 files on 2026-11-04, the graph from Oct 28). Above this many, a full build is cheaper
+# than one Ruby start-up per file.
+FULL_BUILD_OVER = 20
 BASES = {"ApplicationRecord": "model", "ApplicationJob": "job", "ApplicationController": "controller",
          "ApplicationMailer": "mailer", "ApplicationPolicy": "policy",
          # The erp API: every controller inherits from Api::V1::BaseController, and app/commands from ApplicationCommand.
@@ -31,7 +40,7 @@ def dump(script: str, target: str, root: str) -> list[dict]:
 
 def dump_ts(root: str, target: str) -> list[dict]:
     """Records of the TypeScript extractor over target, relative to frontend/."""
-    proc = subprocess.run(["node", str(EXTRACT / "ts_dump.mjs"), root, target, f"{layout.FRONTEND_DIR}/"],
+    proc = subprocess.run([node_bin(), str(EXTRACT / "ts_dump.mjs"), root, target, f"{layout.FRONTEND_DIR}/"],
                            capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ts_dump.mjs failed: {proc.stderr.strip()[:300]}")
@@ -96,6 +105,47 @@ def build(root: str) -> tuple[nx.DiGraph, dict]:
     return assemble(source)
 
 
+def graphed_files(root: str) -> list[str]:
+    """Every file on disk the graph is built from, named the way the model names them."""
+    base = Path(root)
+    out = [f"{layout.API_DIR}/db/schema.rb", f"{layout.API_DIR}/db/seeds.rb"]
+    for d in ("app", "lib"):
+        out += [str(p.relative_to(base)) for p in sorted((base / layout.API_DIR / d).rglob("*.rb"))]
+    if (base / layout.FRONTEND_DIR / "node_modules" / "typescript").is_dir():
+        out += [str(p.relative_to(base)) for p in sorted((base / layout.FRONTEND_DIR / "src").rglob("*"))
+                if p.suffix in (".ts", ".tsx")]
+    return [p for p in out if (base / p).is_file()]
+
+
+def stale(root: str) -> list[str]:
+    """The graphed files changed, added or deleted since the graph was saved. Everything when there is no graph."""
+    saved = VAR / "graph.json"
+    manifest = VAR / "manifest.json"
+    if not saved.exists() or not manifest.exists():
+        return graphed_files(root)
+    since = saved.stat().st_mtime
+    on_disk = graphed_files(root)
+    known = {f for f in json.loads(manifest.read_text()) if f.endswith((".rb", ".ts", ".tsx"))}
+    changed = [p for p in on_disk if (Path(root) / p).stat().st_mtime > since or p not in known]
+    deleted = sorted(known - set(on_disk))
+    return changed + deleted
+
+
+def refresh_stale(root: str) -> list[str]:
+    """Bring var/graph.json up to the tree before a run reads it; the paths refreshed, or [] when it was current."""
+    from agentic_os_harness.graph import local
+    changed = stale(root)
+    if not changed:
+        return []
+    if len(changed) > FULL_BUILD_OVER:
+        graph, manifest = build(root)
+        save(graph, manifest)
+        local.reload()
+    else:
+        refresh(root, changed)
+    return changed
+
+
 def refresh(root: str, changed: list[str]) -> nx.DiGraph:
     """Re-read only the changed files, then assemble the whole graph again: a full rebuild (1.4 s
     measured) is mostly Ruby start-up per dump (0.33 s), and assembling from cached records is what
@@ -134,6 +184,10 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
         manifest.setdefault(attrs.get("file", ""), []).append(node_id)
 
     schema, seeds = f"{layout.API_DIR}/db/schema.rb", f"{layout.API_DIR}/db/seeds.rb"
+    # Every file read is in the manifest, nodes or not: stale() otherwise re-dumps a seeds.rb without
+    # permissions, or a Ruby file without classes, before every run.
+    for path in (schema, seeds, *source["files"]):
+        manifest.setdefault(path, [])
     for r in tables:
         if r["kind"] == "table":
             add(f"table:{r['name']}", kind="table", file=schema)
@@ -160,10 +214,12 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
             add(r["name"], kind="ts_symbol", file=r["file"], line=r["line"], exported=r["exported"])
             graph.add_edge(r["file"], r["name"], kind="defines")
     unresolved = []
-    by_name: dict[str, list[str]] = {}
+    # One name index per language: with a single one, every Ruby `.map` on a dynamic receiver resolved
+    # to frontend/src/components/ui/utils/mapCloneElement.ts#map (67 edges on 2026-11-04).
+    by_name: dict[bool, dict[str, list[str]]] = {True: {}, False: {}}
     for node, data in graph.nodes(data=True):
         if data.get("kind") in ("method", "scope", "enum", "delegate", "ts_symbol"):
-            by_name.setdefault(node.split("#")[-1].split(".")[-1], []).append(node)
+            by_name[layout.in_frontend(data.get("file", ""))].setdefault(node.split("#")[-1].split(".")[-1], []).append(node)
     for r in records:
         if r["kind"] == "class" and r.get("superclass"):
             graph.add_edge(r["name"], r["superclass"], kind="inherits")
@@ -198,28 +254,58 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
                     column = f"column:{table_name(owner)}.{name}"
                     if column in graph:
                         graph.add_edge(owner, column, kind="validates")
+                    elif call == "validate" and f"{owner}#{name}" in graph:
+                        graph.add_edge(owner, f"{owner}#{name}", kind="calls")  # validate :a_method
+            elif call in CALLBACKS:
+                # The method named, plus the ones its if:/unless: options name.
+                for name in [a for a in args if isinstance(a, str)] + [options[k] for k in ("if", "unless")
+                                                                       if isinstance(options.get(k), str)]:
+                    if f"{owner}#{name}" in graph:
+                        graph.add_edge(owner, f"{owner}#{name}", kind="calls")
         elif r["kind"] == "import":
             graph.add_edge(r["from"], r["to"], kind="imports")
         elif r["kind"] == "call":
             owner = r["from"].split("#")[0].split(".")[0]
+            frontend = layout.in_frontend(r["from"])
+            names = by_name[frontend]
             candidates = []
             if r.get("receiver") or r.get("bare"):
                 base = r.get("receiver") or owner
                 candidates = [c for c in (f"{base}#{r['name']}", f"{base}.{r['name']}") if c in graph]
             # @quota.charge! or a TS member call: the receiver's class is not static, so a name defined once in
             # the repo resolves it; for TS the receiver itself (ApiService.fetchDataWithAxios) is that name.
-            if not candidates and (layout.in_frontend(r["from"]) or not (r.get("receiver") or r.get("bare"))):
+            if not candidates and (frontend or not (r.get("receiver") or r.get("bare"))):
                 for key in (r["name"], r.get("receiver")):
-                    if key and len(by_name.get(key, [])) == 1:
-                        candidates = by_name[key]
+                    if key and len(names.get(key, [])) == 1:
+                        candidates = names[key]
                         break
             if candidates and candidates[0] != r["from"]:
                 graph.add_edge(r["from"], candidates[0], kind="calls")
+            elif not candidates and r.get("bare") and not frontend:
+                # A bare `price_cents`, `price` (money-rails reader of price_cents) or `price=` inside a model
+                # method is the column: which methods read or write a column was not in the graph before.
+                column = column_of(graph, owner, r["name"])
+                # A method that both reads and writes a column is a writer: the stronger dependence stays.
+                if column and not (graph.has_edge(r["from"], column) and graph.edges[r["from"], column]["kind"] == "writes"):
+                    graph.add_edge(r["from"], column, kind="writes" if r["name"].endswith("=") else "reads")
     # Superclasses and mixins outside the repo (ActiveRecord::Base, RubyLLM::...) arrive only as edge ends.
     for node, data in graph.nodes(data=True):
         data.setdefault("kind", "external")
     graph.graph["unresolved"] = unresolved
     return graph, manifest
+
+
+def column_of(graph: nx.DiGraph, owner: str, name: str) -> str | None:
+    """The column node a bare attribute call on owner's table names, if the class is backed by a table."""
+    backed = [v for _, v, d in graph.out_edges(owner, data=True) if d["kind"] == "backed_by"] if owner in graph else []
+    if not backed:
+        return None
+    table = backed[0][len("table:"):]
+    attribute = name.rstrip("=")
+    for column in (f"column:{table}.{attribute}", f"column:{table}.{attribute}_cents"):
+        if column in graph:
+            return column
+    return None
 
 
 def save(graph: nx.DiGraph, manifest: dict):
@@ -228,13 +314,23 @@ def save(graph: nx.DiGraph, manifest: dict):
     (VAR / "manifest.json").write_text(json.dumps(manifest))
 
 
-USAGE_EDGES = ("calls", "inherits", "includes", "has_many", "belongs_to", "has_one", "delegates", "imports")
+CODE_EDGES = ("calls", "inherits", "includes", "delegates", "imports", "reads", "writes")
+ASSOCIATION_EDGES = ("has_many", "belongs_to", "has_one", "has_and_belongs_to_many")
+USAGE_EDGES = CODE_EDGES + ASSOCIATION_EDGES
 
 
 def impact(graph: nx.DiGraph, node: str) -> list[str]:
-    """Who depends on node through usage edges; structural edges (defines, scopes, backed_by) are not dependence."""
-    usage = graph.edge_subgraph(e for e in graph.edges if graph.edges[e]["kind"] in USAGE_EDGES)
-    return sorted(nx.ancestors(usage, node)) if node in usage else []
+    """Who depends on node: transitively through code edges (calls, inherits, includes, delegates, imports, a
+    column's reads and writes), plus the models associated (has_many, belongs_to, has_one) to the node or to any
+    of those dependents, as a last hop. Walking on from an association made every model a dependent of every
+    other (TenantScoped belongs_to Organization, Organization's methods call Product, Product has_many
+    ProductVariant: 75 dependents for ProductVariant, Invoice and ServiceOrder alike, 79 for a price column).
+    Structural edges (defines, scopes, backed_by) are not dependence."""
+    code = graph.edge_subgraph(e for e in graph.edges if graph.edges[e]["kind"] in CODE_EDGES)
+    found = set(nx.ancestors(code, node)) if node in code else set()
+    found |= {u for n in found | {node} for u, _, d in graph.in_edges(n, data=True) if d["kind"] in ASSOCIATION_EDGES}
+    found.discard(node)
+    return sorted(found)
 
 
 def load() -> nx.DiGraph:
