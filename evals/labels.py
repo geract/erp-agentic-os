@@ -11,18 +11,21 @@ OUTCOMES = (
     ("verify red", "verify_red"),
     ("finish rejected twice", "finish_rejected"),
     ("dependents found", "dependents_found"),
+    ("test runner could not start", "runner_down"),
     ("no new evidence", "no_progress"),
     ("round budget", "round_budget"),
     ("wall-clock budget", "time_budget"),
     ("llm error", "llm_error"),
     ("interrupted", "interrupted"),
     ("unfinished", "unfinished"),
+    ("awaiting approval", "planned"),  # the plan step of a writing family is done; --resume builds on
 )
 # Which finish_step gate refused, by the start of Engine._accept_finish's verdict.
 GATES = (
     ("evidence must not be empty", "empty_evidence"),
     ("run the test suite first", "suite_not_run"),
     ("no file has been written yet", "no_write"),
+    ("no_change", "no_change_refused"),
     ("call git_status first", "status_not_run"),
     ("git_diff or read_file", "diff_not_read"),
     ("no commit has been made yet", "no_commit"),
@@ -30,6 +33,8 @@ GATES = (
     ("graph_impact found dependents", "dependents_found"),
     ("cite a file you read outside test/", "cite_missing"),  # the wording until 2026-10, still in recorded episodes
     ("cite a file you read outside the tests", "cite_missing"),
+    ("search_repo listed files", "surfaced_not_read"),  # the wording until 2026-11, still in recorded episodes
+    ("search_repo or the graph listed files", "surfaced_not_read"),
     ("evidence must cite a file", "cite_missing"),
     ("run the test suite after the last write", "suite_stale"),
     ("the last test run is red", "suite_red"),
@@ -45,6 +50,7 @@ GATES = (
     ("the Ruby gates cannot see", "unchecked_files"),  # the wording until 2026-10
     ("the Ruby and TypeScript gates cannot see", "unchecked_files"),
     ("review found", "review_blocked"),
+    ("this step's evidence is what the user reads", "report_shape"),
 )
 OTHER = "other"
 ACCEPTED = "accepted"

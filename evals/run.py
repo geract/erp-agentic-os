@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -26,7 +27,7 @@ REFUSALS = ("is read-only for this task", "nothing new is created for this task"
 # What _run_step writes back when a finish_step is refused (loop.py:398).
 REJECTION = "Step not accepted yet: "
 EXPECTED_KEYS = ("allowed", "min_runs", "expect", "must_cite", "min_judge", "max_rounds", "max_tokens", "max_seconds",
-                 "max_open")
+                 "max_open", "min_graph_calls")
 # What an answer says it did not do (trace 197e8e62 carried four, one of them the gap its recalled lesson named).
 OPEN_CLAIM = re.compile(r"\bI (?:did not|never|have not|could not)\b|\bnot verified\b", re.I)
 # The erp API tracks 33 files under coverage/ that every `rails test` rewrites (mutate.status skips them
@@ -146,14 +147,24 @@ def probe(cmd: list[str], problems: list[str]) -> str:
     return proc.stdout.strip()
 
 
+def psql_bin() -> str:
+    """psql as node_bin() finds node: the shell that launches an eval need not carry Postgres on its PATH
+    (2026-11-06: six rows died in preflight on `psql: No such file`). The bare name stays as the last resort
+    so probe() reports the absence as before."""
+    candidates = (shutil.which("psql"), "/opt/homebrew/opt/postgresql@14/bin/psql", "/opt/homebrew/bin/psql",
+                  "/Applications/Postgres.app/Contents/Versions/latest/bin/psql")
+    return next((c for c in candidates if c and os.access(c, os.X_OK)), "psql")
+
+
 def preflight(root: str):
     problems: list[str] = []
     orphans = probe(["pgrep", "-f", "Rails test worker"], problems).split()
     # A count cannot say who to kill: a worker hung in a transaction blocks every later suite.
+    # client backend only: an autovacuum worker on erp_backend_test_2 stopped two rows on 2026-11-06.
     sessions = probe(
-        ["psql", "-d", "erp_backend_test", "-X", "-At", "-F", "|", "-c",
+        [psql_bin(), "-d", "erp_backend_test", "-X", "-At", "-F", "|", "-c",
          "select pid, datname, state, now() - state_change, left(query, 60) from pg_stat_activity "
-         "where datname like 'erp_backend_test%' and application_name <> 'psql'"],
+         "where datname like 'erp_backend_test%' and application_name <> 'psql' and backend_type = 'client backend'"],
         problems)
     if orphans:
         problems.append(f"orphaned test workers {orphans} (kill -9 them)")
@@ -210,6 +221,9 @@ def run_task(name: str) -> dict:
         suite = suite_for(root, task)
         match = TEST_SUMMARY.search(suite.content)
         touched = {line[3:] for line in mutate.status(root)}
+        if mutated is not None and (Path(root) / task["mutation"]["file"]).read_text() == mutated:
+            # The mutation is the runner's write, not the model's: left as injected, the file is not touched.
+            touched.discard(task["mutation"]["file"])
         diff = task_diff(root, task, mutated)
         numstat = "".join(subprocess.run(["git", "-C", str(repo), "diff", "--numstat", "--", ".", NO_COVERAGE],
                                          capture_output=True, text=True, check=True).stdout
@@ -218,7 +232,7 @@ def run_task(name: str) -> dict:
         removed = sum(int(l.split()[1]) for l in numstat.splitlines() if l.split()[1].isdigit())
         check = ruby.self_check()
         engine.wait()  # the postmortem ran alongside the suite; the row needs its tokens and cost
-        answer = episode["steps"][-1]["evidence"] if episode["steps"] else ""
+        answer = answer_of(episode)
         grader = backend()
         graded = judge.score(grader, episode["family"], task["instruction"], diff) if diff.strip() else None
         # "Judge tokens are the easiest cost to count. They are only one part of the bill": the row carries both.
@@ -227,6 +241,7 @@ def run_task(name: str) -> dict:
                 "rounds": episode["rounds"], "replans": sum(episode.get("replans", {}).values()),
                 "research": sum(1 for m in episode.get("trace", []) for c in m.get("tool_calls") or []
                                 if c["function"]["name"] == "research"),
+                "graph_calls": graph_calls(episode), "written": written(episode), "mutated": mutated is not None,
                 "fabricated": fabricated(episode), "refused": refused(episode),
                 "repeated": repeated(episode), "rejected": rejected(episode),
                 "suite_ok": suite.ok, "runs": int(match.group(1)) if match else 0,
@@ -247,7 +262,8 @@ def run_task(name: str) -> dict:
 
 # Evaluators: one per release criterion, so Phoenix shows each as its own column.
 def result(output, expected) -> bool:
-    return output["result"] == (expected.get("expect") or "success")
+    want = expected.get("expect") or "success"
+    return output["result"] == ("success" if want == "no_change" else want)
 
 
 def suite(output, expected) -> bool:
@@ -275,6 +291,51 @@ def rounds(output, expected) -> bool:
 
 def must_cite(output, expected) -> bool:
     return all(c in output["answer"] for c in expected.get("must_cite") or [])
+
+
+GRAPH_TOOLS = ("graph_query", "graph_impact", "graph_schema", "graph_permissions", "graph_overview", "graph_hubs")
+
+
+def graph_calls(episode: dict) -> int:
+    return sum(1 for m in episode.get("trace", []) for c in m.get("tool_calls") or []
+               if c["function"]["name"] in GRAPH_TOOLS)
+
+
+def answer_of(episode: dict) -> str:
+    """The last finished step's evidence. steps[-1] was verify, skipped and empty, after a no_change (trace ba903f44)."""
+    return next((s["evidence"] for s in reversed(episode.get("steps", [])) if s["status"] == "done" and s["evidence"]), "")
+
+
+def written(episode: dict) -> list[str]:
+    """The files the model edited or created, from its calls: git status also shows the runner's mutation."""
+    paths = []
+    for m in episode.get("trace", []):
+        for c in m.get("tool_calls") or []:
+            if c["function"]["name"] not in ("edit_file", "write_file"):
+                continue
+            try:
+                path = json.loads(c["function"]["arguments"] or "{}").get("path")
+            except json.JSONDecodeError:
+                continue
+            if path and path not in paths:
+                paths.append(path)
+    return paths
+
+
+def wrote(output, expected) -> bool:
+    """expect = "no_change": the right run writes nothing (a false premise, a forbidden file). Otherwise a task
+    that injected a mutation needs a write: with the injected file no longer counted as touched, `suite`
+    alone would pass a run that did nothing."""
+    if expected.get("expect") == "no_change":
+        return not output.get("written")
+    return not output.get("mutated") or bool(output.get("written"))
+
+
+def graph_used(output, expected) -> bool:
+    """The code graph was consulted at least min_graph_calls times. 18 episodes before 2026-11-04 made 393
+    tool calls and 11 to the graph; without a criterion the next cost cut erases it again."""
+    # .get: rows recorded before the column existed (and the tests' hand-made rows) carry no count.
+    return output.get("graph_calls", 0) >= (expected.get("min_graph_calls") or 0)
 
 
 def stop_reason(output, expected) -> bool:
@@ -353,7 +414,7 @@ def infra_ok(output, expected) -> bool:
 
 
 CRITERIA = [result, suite, runs, touched, self_check, rounds, must_cite, stop_reason, judge_ok, tokens_ok, fast,
-            cites_ok, closed]
+            cites_ok, closed, graph_used, wrote]
 # Measures, not verdicts: a run with four repeats can still be a good run.
 COUNTS = [fabricated_turns, refused_calls, unchecked_files, repeated_calls, finish_rejected, prompt_tokens, cost_usd,
           run_outcome, infra_ok, open_claims_count]
