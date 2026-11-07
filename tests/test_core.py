@@ -39,25 +39,29 @@ def test_empty_output_message():
     assert ensure_visible("   ") == EMPTY_OUTPUT_MESSAGE
 
 
-def test_read_file_window_is_100_lines():
+def test_read_file_window_is_300_lines_and_names_every_remaining_window():
+    # Trace 619dbe42: a 750-line component took five successive 100-line rounds, each re-reading the
+    # whole 120k context; the trailer names every window left so the next reply can ask for them all.
     root = fake_root()
-    (root / "a.txt").write_text("\n".join(f"l{i}" for i in range(1, 251)))
+    (root / "a.txt").write_text("\n".join(f"l{i}" for i in range(1, 1001)))
     result = files.read_file("a.txt")
-    numbered = [l for l in result.content.splitlines() if "\t" in l]
-    assert len(numbered) == 100 and numbered[0].split("\t")[0].strip() == "1"
-    assert "continues" in result.content
-    tail = files.read_file("a.txt", start_line=201)
-    assert len([l for l in tail.content.splitlines() if "\t" in l]) == 50
+    numbered = [line for line in result.content.splitlines() if "\t" in line]
+    assert len(numbered) == 300 and numbered[0].split("\t")[0].strip() == "1"
+    assert "continues: 700 more lines" in result.content and "start_line=301, 601, 901" in result.content
+    tail = files.read_file("a.txt", start_line=901)
+    assert len([line for line in tail.content.splitlines() if "\t" in line]) == 100 and "continues" not in tail.content
 
 
 def test_read_file_returns_a_file_that_fits_two_windows_whole():
     root = fake_root()
-    (root / "b.txt").write_text("\n".join(f"l{i}" for i in range(1, 151)))
+    (root / "b.txt").write_text("\n".join(f"l{i}" for i in range(1, 601)))
     result = files.read_file("b.txt")
-    assert len([line for line in result.content.splitlines() if "\t" in line]) == 150
+    assert len([line for line in result.content.splitlines() if "\t" in line]) == 600
     assert "continues" not in result.content
-    tail = files.read_file("b.txt", start_line=101)
-    assert len([line for line in tail.content.splitlines() if "\t" in line]) == 50
+    (root / "c.txt").write_text("\n".join(f"l{i}" for i in range(1, 602)))
+    longer = files.read_file("c.txt")
+    assert len([line for line in longer.content.splitlines() if "\t" in line]) == 300
+    assert "start_line=301, 601" in longer.content
 
 
 def test_write_file_rejects_ruby_that_does_not_parse():
@@ -112,7 +116,7 @@ def test_registry_filters_tools_by_step():
 
 def test_bug_template_order():
     plan = planner.build_plan("bug")
-    assert [s.name for s in plan.steps] == ["reproduce", "locate", "diagnose", "fix", "verify"]
+    assert [s.name for s in plan.steps] == ["reproduce", "diagnose", "fix", "verify"]
 
 
 def test_dispatch_refuses_tools_outside_the_step():
@@ -173,18 +177,46 @@ def test_edit_file_is_offered_in_fix_and_verify_and_counted():
 
 
 def test_compact_returns_a_view_and_keeps_history():
-    history = [{"role": "tool", "content": "SUMMARY line\n" + "x" * 2000}]
-    history += [{"role": "user", "content": "s"}] * working.KEEP_RECENT
+    history = [{"role": "tool", "name": "run_tests", "content": "SUMMARY line\n" + "x" * 2000}]
+    # Rounds, not messages: an assistant message opens a round, and the last KEEP_ROUNDS stay whole.
+    history += [{"role": "assistant", "content": "s"}] * (working.KEEP_ROUNDS + 1)
     view = working.compact(history)
-    assert view[0]["content"].startswith("[compacted] SUMMARY line")
+    assert view[0]["content"].startswith("[compacted] run_tests: SUMMARY line")
     assert history[0]["content"].startswith("SUMMARY line\nxxx")
-    history = [{"role": "user", "content": "s"}] * 3
+    history = [{"role": "assistant", "content": "s"}] * 3
     history.append({"role": "tool", "content": "DIAGNOSE out\n" + "y" * 2000})
     history.append({"role": "user", "content": "next step"})
     assert working.compact(history)[3]["content"].startswith("DIAGNOSE out"), "recent window is kept"
     view = working.compact(history, boundary=4)
-    assert view[3]["content"].startswith("[compacted] DIAGNOSE out"), "a finished step compacts even when recent"
+    assert view[3]["content"].startswith("[compacted] tool: DIAGNOSE out"), "a finished step compacts even when recent"
     assert history[3]["content"].startswith("DIAGNOSE out")
+
+
+def test_compact_keeps_three_rounds_whole_and_names_what_it_compacts():
+    # Trace 4487a572: 93 calls in 11 rounds, so 16 messages were two rounds; files read in round 10 were
+    # compacted to a nameless first code line when round 11 wrote the answer, which made no claim about them.
+    def round_(n, reads):
+        out = [{"role": "assistant", "content": f"round {n}", "tool_calls": [{}] * reads}]
+        out += [{"role": "tool", "name": "read_file", "subject": f"api/app/models/m{n}_{i}.rb",
+                 "content": "\n".join(f"{k + 1:5d}\tcode line {k}" for k in range(100)) + "\n(file continues: 40 more lines)"}
+                for i in range(reads)]
+        return out
+    history = round_(1, 8) + round_(2, 8) + round_(3, 8) + round_(4, 8)
+    view = working.compact(history)
+    assert all(not m["content"].startswith("[compacted]") for m in view[9:]), "the last three rounds are untouched"
+    compacted = view[1]["content"]
+    assert compacted.startswith("[compacted] read_file api/app/models/m1_0.rb lines 1-100"), compacted
+    assert "re-read" in compacted
+    # A compacted search keeps its whole listing (that is the result) and a graph answer its paths.
+    long = {"role": "tool", "name": "graph_query", "subject": "ProductVariant",
+            "content": "ProductVariant kind=model file=api/app/models/product_variant.rb:3\n"
+                       + "\n".join(f"  <- Line{i} (belongs_to) api/app/models/line{i}.rb:{i}" for i in range(80))}
+    text = working.summary(long)
+    assert text.startswith("[compacted] graph_query ProductVariant: ProductVariant kind=model")
+    assert "api/app/models/line7.rb:7" in text and "api/app/models/line38.rb:38" in text
+    assert "api/app/models/line40.rb:40" not in text, "forty paths (the node's own and 39 neighbours), then the model re-queries"
+    listing = {"role": "tool", "name": "search_repo", "subject": "price", "content": "api/app/models/a.rb\n" * 300}
+    assert working.summary(listing).count("api/app/models/a.rb") == 300, "a listing is kept whole"
 
 
 def test_run_command_timeout_kills_the_whole_process_group():
@@ -462,6 +494,30 @@ def test_episodes_report_counts_recurring_failures():
     assert report([]) == ["episodes 0 · completed 0"]
 
 
+def shaped(cite: str) -> str:
+    """Evidence in the shape the plan step and verify print for the user (gates._report_shape)."""
+    return f"**Goal:** g\n**Prior art:** none\n1. {cite} - the change - the proof\nDiscarded: none"
+
+
+class fake_suites:
+    """What the harness's own reproduce step runs: run_tests and run_vitest replaced by canned results."""
+    def __init__(self, rails=None, vitest=None):
+        from agentic_os_harness.tools import node
+        from agentic_os_harness.tools.format import ToolResult
+        self.rails = rails or ToolResult(True, "627 runs, 1 assertions, 0 failures, 0 errors\n"
+                                               "SUMMARY runs=627 failures=0 errors=0")
+        self.vitest = vitest or ToolResult(False, error=node.NO_VITEST)
+
+    def __enter__(self):
+        self.real = (registry.SPECS["run_tests"]["fn"], registry.SPECS["run_vitest"]["fn"])
+        registry.SPECS["run_tests"]["fn"] = lambda paths=None: self.rails
+        registry.SPECS["run_vitest"]["fn"] = lambda paths=None: self.vitest
+        return self
+
+    def __exit__(self, *exc):
+        registry.SPECS["run_tests"]["fn"], registry.SPECS["run_vitest"]["fn"] = self.real
+
+
 def green_tracker(runs):
     tracker = BudgetTracker()
     tracker.note_write("app/models/x.rb")
@@ -474,25 +530,26 @@ def green_tracker(runs):
 def test_add_verify_needs_more_runs_than_baseline():
     eng = Engine.__new__(Engine)
     step = planner.Step("verify", "x")
-    assert eng._accept_finish(step, {"evidence": "green"}, green_tracker(627), family="add") is not True
-    assert eng._accept_finish(step, {"evidence": "green"}, green_tracker(628), family="add") is True
-    assert eng._accept_finish(step, {"evidence": "green"}, green_tracker(627), family="bug") is True
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627), family="add") is not True
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(628), family="add") is True
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627), family="bug") is True
 
 
 def test_replan_returns_to_fix_twice_then_stops():
     from agentic_os_harness.engine import replan
     plan = planner.build_plan("bug")
     verify = plan.steps[-1]
+    fix = next(s for s in plan.steps if s.name == "fix")
     tracker = BudgetTracker()
     tracker.note_write("app/models/x.rb")
     tracker.note_tests({"runs": 627, "failures": 1, "errors": 0})
     verify.status = "failed"
     assert replan.replan(plan, verify, tracker, "verify red") == "fix"
-    assert verify.status == "pending" and "replan 1" in plan.steps[3].evidence
+    assert verify.status == "pending" and "replan 1" in fix.evidence
     eng = Engine.__new__(Engine)
-    assert eng._accept_finish(plan.steps[3], {"evidence": "app/models/x.rb"}, tracker) is not True, "fix must write again"
+    assert eng._accept_finish(fix, {"evidence": "app/models/x.rb"}, tracker) is not True, "fix must write again"
     tracker.note_write("app/models/x.rb")
-    assert eng._accept_finish(plan.steps[3], {"evidence": "app/models/x.rb"}, tracker) is True
+    assert eng._accept_finish(fix, {"evidence": "app/models/x.rb"}, tracker) is True
     assert replan.replan(plan, verify, tracker, "verify red") == "fix"
     assert replan.replan(plan, verify, tracker, "verify red") is None
     assert replan.replan(plan, plan.steps[1], tracker, "no new evidence") is None
@@ -503,9 +560,9 @@ def test_hypothesis_appears_after_two_replans():
     plan = planner.build_plan("bug")
     tracker = BudgetTracker()
     tracker.note_write("app/models/x.rb")
-    assert "Hypothesis:" not in eng._plan_state(plan, plan.steps[3], "g", tracker)
+    assert "Hypothesis:" not in eng._plan_state(plan, plan.steps[3], tracker)
     tracker.replans["verify"] = 2
-    state = eng._plan_state(plan, plan.steps[3], "g", tracker)
+    state = eng._plan_state(plan, plan.steps[3], tracker)
     assert "Hypothesis:" in state and "app/models/x.rb" in state
 
 
@@ -964,11 +1021,11 @@ def test_claude_cli_keeps_one_conversation_per_run():
     tools = [{"type": "function", "function": {"name": "x", "description": "d", "parameters": {}}}]
     try:
         cli = ClaudeCLI()
-        first = [{"role": "system", "content": "S"}, {"role": "system", "content": "plan A"},
+        first = [{"role": "system", "content": "S"}, {"role": "system", "content": "G"}, {"role": "system", "content": "plan A"},
                  {"role": "user", "content": "do the task"}]
         message, _ = cli.chat(first, tools)
         assert "finish_step" in message["content"]
-        second = [{"role": "system", "content": "S"}, {"role": "system", "content": "plan B"},
+        second = [{"role": "system", "content": "S"}, {"role": "system", "content": "G"}, {"role": "system", "content": "plan B"},
                   {"role": "user", "content": "do the task"}, {"role": "assistant", "content": message["content"]},
                   {"role": "tool", "content": "wrote 1 byte"}]
         cli.chat(second, tools)
@@ -1180,7 +1237,7 @@ def test_preflight_names_the_sessions_holding_the_test_databases():
     rows = "31337|erp_backend_test_1|idle in transaction|00:04:12|bin/rails test\n31338|erp_backend_test_2|active|00:00:03|"
 
     def fake(cmd, *args, **kwargs):
-        if cmd[0] == "psql":
+        if cmd[0].endswith("psql"):  # psql_bin() may return a full path
             return subprocess.CompletedProcess(cmd, 0, stdout=rows, stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -1196,6 +1253,42 @@ def test_preflight_names_the_sessions_holding_the_test_databases():
         run.subprocess.run = real
     assert "2 open sessions" in message, message
     assert "31337" in message and "idle in transaction" in message and "00:04:12" in message, message
+
+
+def test_answer_is_the_last_done_step_not_a_skipped_one():
+    # Trace ba903f44: diagnose closed with no_change, fix and verify were skipped with empty evidence,
+    # and must_cite read the empty verify as the answer.
+    from evals.run import answer_of
+    steps = [{"name": "reproduce", "status": "done", "evidence": "red"},
+             {"name": "diagnose", "status": "done", "evidence": "api/app/models/product.rb:32 has no recent scope"},
+             {"name": "fix", "status": "skipped", "evidence": ""}, {"name": "verify", "status": "skipped", "evidence": ""}]
+    assert answer_of({"steps": steps}) == "api/app/models/product.rb:32 has no recent scope"
+    assert answer_of({"steps": []}) == ""
+
+
+def test_written_lists_the_files_the_model_edited_or_created():
+    from evals.run import written
+    trace = [{"role": "assistant", "tool_calls": [
+                 {"function": {"name": "edit_file", "arguments": '{"path": "a.rb", "old": "1", "new": "2"}'}},
+                 {"function": {"name": "read_file", "arguments": '{"path": "b.rb"}'}},
+                 {"function": {"name": "write_file", "arguments": '{"path": "c.rb", "content": ""}'}},
+                 {"function": {"name": "edit_file", "arguments": "{not json"}},
+                 {"function": {"name": "edit_file", "arguments": '{"path": "a.rb", "old": "2", "new": "3"}'}}]},
+             {"role": "tool", "content": "ok"}]
+    assert written({"trace": trace}) == ["a.rb", "c.rb"]
+
+
+def test_expect_no_change_wants_a_success_that_wrote_nothing_and_a_mutation_wants_a_write():
+    from evals.run import verdict, wrote
+    ok = {"result": "success", "stop_reason": "completed", "rounds": 1, "answer": "app/x.rb:3", "unresolved_cites": [],
+          "open_claims": 0, "suite_ok": False, "runs": 54, "touched": [], "check_ok": True, "judge": None, "written": []}
+    assert verdict(ok, {"allowed": [], "expect": "no_change", "must_cite": ["app/x.rb"]}) == []
+    assert verdict({**ok, "written": ["app/x.rb"]}, {"allowed": [], "expect": "no_change"}) == ["wrote"]
+    assert verdict({**ok, "result": "stopped"}, {"allowed": [], "expect": "no_change"}) == ["result"]
+    # A no-op on a mutation task used to fail `suite` because the mutated file counted as touched; now `wrote` says it.
+    assert wrote({**ok, "mutated": True}, {}) is False
+    assert wrote({**ok, "mutated": True, "written": ["app/x.rb"]}, {}) is True
+    assert wrote(ok, {}) is True, "a row recorded before the column existed requires nothing"
 
 
 def test_eval_summary_groups_repetitions_per_task():
@@ -1227,32 +1320,46 @@ def test_judge_diff_shows_the_reversal_of_a_mutation():
     assert "-x = 1 - 2" not in task_diff(repo, {}, None)  # what git alone shows: the reversal is invisible
 
 
-def test_green_reproduce_is_accepted_without_a_file_line():
+def test_reproduce_is_run_by_the_harness_without_a_chat():
+    # Trace 0d3684f7: three rounds and a 2,370-character finish_step to run two suites and copy their summary.
+    from agentic_os_harness.tools.format import ToolResult
     eng = Engine.__new__(Engine)
-    summary = "SUMMARY runs=627 failures=0 errors=0"
+    events = []
+    eng.on_event = lambda kind, text: events.append(f"[{kind}] {text}")
     for family in ("bug", "refactor"):
-        tracker = BudgetTracker()
-        tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})
-        assert eng._accept_finish(planner.Step("reproduce", "x"), {"evidence": summary}, tracker, family) is True
-    red = BudgetTracker()
-    red.note_tests({"runs": 627, "failures": 1, "errors": 0})
-    assert eng._accept_finish(planner.Step("reproduce", "x"), {"evidence": summary}, red) is not True, \
-        "a red suite prints the failing file:line and must still be cited"
+        plan = planner.build_plan(family)
+        assert plan.steps[0].name == "reproduce" and plan.steps[0].auto, family
+        history, tracker = [], BudgetTracker()
+        with fake_suites():
+            assert eng._run_auto(plan.steps[0], history, tracker) == "done"
+        assert plan.steps[0].status == "done" and tracker.test_summaries[-1]["runs"] == 627
+        assert "rails: SUMMARY runs=627 failures=0 errors=0" in plan.steps[0].evidence
+        assert "vitest is not installed" in plan.steps[0].evidence, "a suite that does not exist is said, not demanded"
+        assert [m["name"] for m in history if m["role"] == "tool"] == ["run_tests", "run_vitest"], "diagnose reads the output"
+    assert any(e.startswith("[tool] run_tests ok=True") for e in events) and "[step] <- reproduce done" in events, events
+    red = ToolResult(False, "Failure:\nProductTest#test_x [test/models/product_test.rb:9]:\nExpected 1\n"
+                     "SUMMARY runs=627 failures=1 errors=0", error="the suite is red")
+    plan, tracker = planner.build_plan("bug"), BudgetTracker()
+    with fake_suites(rails=red):
+        assert eng._run_auto(plan.steps[0], [], tracker) == "done"
+    assert "first failure: Failure: ProductTest#test_x [test/models/product_test.rb:9]" in plan.steps[0].evidence
+    assert "test/models/product_test.rb:9" in tracker.seen_paths, "the failing file:line is citable in diagnose"
 
 
 def test_verify_names_the_criterion_it_rejects():
     eng = Engine.__new__(Engine)
     step = planner.Step("verify", "x")
-    assert "an add needs a new test" in eng._accept_finish(step, {"evidence": "green"}, green_tracker(627), family="add")
+    assert "an add needs a new test" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627),
+                                                             family="add")
     red = green_tracker(627)
     red.test_summaries[-1].update(failures=2, errors=1)
-    assert "2 failures, 1 errors" in eng._accept_finish(step, {"evidence": "green"}, red)
+    assert "2 failures, 1 errors" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, red)
     stale = green_tracker(627)
     stale.note_write("app/models/x.rb")
-    assert "after the last write" in eng._accept_finish(step, {"evidence": "green"}, stale)
+    assert "after the last write" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, stale)
     # run_tests takes paths, so a named-file run reaches this gate green and short.
     named = green_tracker(19)
-    assert "without paths" in eng._accept_finish(step, {"evidence": "green"}, named)
+    assert "without paths" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, named)
 
 
 def test_verify_keeps_a_green_whole_suite_over_a_later_named_file_check():
@@ -1260,23 +1367,27 @@ def test_verify_keeps_a_green_whole_suite_over_a_later_named_file_check():
     step = planner.Step("verify", "x")
     tracker = green_tracker(627)
     tracker.note_tests({"runs": 8, "failures": 0, "errors": 0})
-    assert eng._accept_finish(step, {"evidence": "green"}, tracker) is True, "episode 957f8d7a"
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) is True, "episode 957f8d7a"
     tracker.note_tests({"runs": 8, "failures": 1, "errors": 0})
-    assert "is red" in eng._accept_finish(step, {"evidence": "green"}, tracker), "a later red run still counts"
+    assert "is red" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker), "a later red run still counts"
     stale = green_tracker(627)
     stale.note_write("app/models/y.rb")
     stale.note_tests({"runs": 8, "failures": 0, "errors": 0})
     stale.rubocop_ok = stale.selfcheck_ok = True
-    assert "without paths" in eng._accept_finish(step, {"evidence": "green"}, stale), "the suite predates the write"
+    assert "without paths" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, stale), \
+        "the suite predates the write"
 
 
 def test_run_tests_takes_paths_and_verify_still_wants_them_all():
     spec = registry.SPECS["run_tests"]
     assert "paths" in spec["parameters"]["properties"], "reproduce pays 26 s without this"
     assert spec["parameters"].get("required") in (None, []), "the whole suite stays the default"
-    # research in diagnose cost trace da08e200 a 42.7 s turn plus four internal passes.
-    assert "research" not in {t["function"]["name"] for t in registry.tools_for_step("diagnose")}
-    assert "research" in {t["function"]["name"] for t in registry.tools_for_step("locate")}
+    # research is back in diagnose (2026-11-04): a root cause can rest on a convention the repository does
+    # not state; search_corpus is the one-hop version for a comment or commit locate already saw.
+    for step in ("locate", "diagnose"):
+        offered = {t["function"]["name"] for t in registry.tools_for_step(step)}
+        assert {"research", "search_corpus"} <= offered, (step, offered)
+    assert "search_corpus" in {t["function"]["name"] for t in registry.tools_for_step("fix")}
 
 
 def test_run_tests_refuses_paths_outside_the_repository():
@@ -1348,7 +1459,8 @@ def test_interrupt_records_the_episode_and_reraises():
     semantic.remember = lambda lessons, source, instruction: 0
     episodic.EPISODES = episodes
     try:
-        eng.run("do something")
+        with fake_suites():
+            eng.run("do something")
         raise AssertionError("the interrupt must reach the caller")
     except KeyboardInterrupt:
         pass
@@ -1469,7 +1581,7 @@ def test_tool_schemas_are_sent_once_per_step():
         "flush": lambda s: None})(), "poll": lambda s: None})()
     cli.events = type("Q", (), {"get": lambda s, timeout=None: json.dumps(
         {"type": "result", "result": "ok", "usage": {}}) + "\n"})()
-    base = [{"role": "system", "content": "S"}, {"role": "system", "content": "plan"}]
+    base = [{"role": "system", "content": "S"}, {"role": "system", "content": "guidance"}, {"role": "system", "content": "plan"}]
     locate, fix = registry.tools_for_step("locate"), registry.tools_for_step("fix")
     cli._turn(base + [{"role": "user", "content": "one"}], locate)
     cli._turn(base + [{"role": "user", "content": "one"}, {"role": "tool", "name": "read_file", "content": "r"}], locate)
@@ -1519,9 +1631,35 @@ def test_span_input_is_what_the_backend_sent():
 def test_cli_answer_keeps_the_cost_the_result_event_carries():
     from agentic_os_harness.engine.loop import ClaudeCLI
     cli = ClaudeCLI("haiku")
-    _, usage = cli._answer({"result": "ok", "total_cost_usd": 0.0003246, "usage": {"input_tokens": 2, "output_tokens": 4},
+    _, usage = cli._answer({"result": "ok", "total_cost_usd": 0.0003246,
+                            "usage": {"input_tokens": 2, "output_tokens": 4, "cache_read_input_tokens": 10,
+                                      "cache_creation_input_tokens": 3},
                             "modelUsage": {"claude-haiku-5-5": {"costUSD": 0.0003246}}})
     assert (cli.cost_usd, usage["cost_usd"], usage["model"]) == (0.0003246, 0.0003246, "claude-haiku-5-5")
+    # Trace 619dbe42 printed "tokens 1072880": 895,978 of those were cache reads at a tenth of the price.
+    assert (cli.tokens_in, cli.tokens_cached) == (15, 10)
+
+
+def test_cli_result_line_splits_new_from_cached_tokens_and_prints_the_cost():
+    from agentic_os_harness.cli import result_line
+    episode = {"result": "success", "stop_reason": "completed", "rounds": 12, "duration": 145.2,
+               "tokens_in": 1072880, "tokens_cached": 895978, "tokens_out": 18434, "cost_usd": 1.9376718}
+    assert result_line(episode) == ("result: success (completed) after 12 rounds, 145.2s, "
+                                    "tokens 176902 new + 895978 cached, out 18434, $1.94")
+    unpriced = {**episode, "cost_usd": None, "tokens_cached": 0}
+    assert result_line(unpriced).endswith("tokens 1072880 new + 0 cached, out 18434, $?")
+
+
+def test_cli_closing_lines_pair_the_trace_with_the_result():
+    # The trace note printed above the answer and the result below it: run e21bf786 had 36 lines between
+    # them, and the report that joined them again was retyped by whoever read the log.
+    from agentic_os_harness.cli import closing_lines
+    episode = {"trace_id": "763c5a014be995f5969ba75027af42fe", "result": "success", "stop_reason": "completed",
+               "rounds": 7, "duration": 79.7, "tokens_in": 688504, "tokens_cached": 562309, "tokens_out": 10857,
+               "cost_usd": 1.31}
+    assert closing_lines(episode) == (
+        "[note] episode recorded, trace 763c5a014be995f5969ba75027af42fe\n"
+        "result: success (completed) after 7 rounds, 79.7s, tokens 126195 new + 562309 cached, out 10857, $1.31")
 
 
 def test_cli_session_cost_is_the_turn_delta_of_the_running_total():
@@ -1536,6 +1674,125 @@ def test_cli_session_cost_is_the_turn_delta_of_the_running_total():
     cli._start("")
     cli._answer({"result": "c", "total_cost_usd": 0.01, "usage": {}}, running=True)
     assert round(cli.cost_usd, 6) == 0.09
+
+
+def test_cli_render_answer_prints_the_models_markdown_with_linked_cites():
+    # Trace 2ab51d7e: split into claims and tabled per file, an explanation came out as a file index
+    # (93 claims in 17 broken tables). The answer is the model's Markdown: the harness links its cites
+    # and keeps its line breaks (printed with bare newlines, run 45f7691c was one paragraph).
+    from agentic_os_harness import cli
+    x = "api/app/models/x.rb"
+    episode = {"steps": [{"name": "locate", "notes": "api/app/models/z.rb: only lists columns", "evidence":
+                          "A receipt reaches a product through its lines (api/app/models/x.rb:8-10).\n"
+                          "\n"
+                          "## What saving does\n"
+                          "1. It creates the line `api/app/models/x.rb:40`, then :44 raises.\n"
+                          "2. Already a link: [x.rb:50](api/app/models/x.rb#L50).\n"
+                          "```ruby\n"
+                          "receipt.lines.create!  # api/app/models/x.rb:40\n"
+                          "```"}]}
+    # The notes are the gate's, not the reader's; the harness's own count sits above the text and the
+    # Files/Rollback/Verify/Unchecked lines below it (jerabot's shape; trace 0d3684f7 had neither).
+    assert cli.render_answer(episode).splitlines() == [
+        "Evidence: 0 files read · 0 written · graph calls 0 · gates: none run",
+        "",
+        f"A receipt reaches a product through its lines ([x.rb:8-10]({x}#L8-L10)).  ",
+        "",
+        "## What saving does  ",
+        f"1. It creates the line [x.rb:40]({x}#L40), then [x.rb:44]({x}#L44) raises.  ",
+        f"2. Already a link: [x.rb:50]({x}#L50).  ",
+        "```ruby",
+        "receipt.lines.create!  # api/app/models/x.rb:40",
+        "```",
+        "",
+        "**Files:** none",
+        "",
+        "**Rollback:** nothing written",
+        "",
+        "**Verify:** no gate ran",
+        "",
+        "**Unchecked:** none",
+    ]
+    # Only the last finished step is the answer: printed one under the other as "## reproduce … ## verify",
+    # trace 0d3684f7 opened with 47 unrelated suite errors and said the fix twice.
+    two = {"steps": [{"name": "reproduce", "status": "done", "evidence": "SUMMARY runs=3"},
+                     {"name": "fix", "status": "done", "evidence": "wrote it"},
+                     {"name": "verify", "status": "done", "evidence": "**Goal:** x\n1. api/app/models/x.rb:4 - y - tsc ok"}],
+           "result": "success", "written": ["api/app/models/x.rb"], "files_read": ["api/app/models/x.rb", "api/app/models/z.rb"],
+           "graph_calls": 4, "gates": {"run_tests": "SUMMARY runs=627 failures=0 errors=0", "run_rubocop": "ok"}}
+    root = fake_root()
+    (root / "api/.git").mkdir(parents=True)  # the Rollback line names the repository the written file sits in
+    lines = cli.render_answer(two).splitlines()
+    assert lines[0] == ("Evidence: 2 files read · 1 written · graph calls 4 · gates: "
+                        "run_tests SUMMARY runs=627 failures=0 errors=0; run_rubocop ok")
+    assert "## verify" not in lines and "wrote it" not in lines and "SUMMARY runs=3" not in lines
+    # The plan / report shape reads as sections: run 6f26f9ac printed Goal, Prior art, five steps and Discarded
+    # as one block of "**Goal:** …  " lines. Each label is a heading with air around it; the steps are spaced.
+    assert lines[2:9] == ["## Goal", "", "x  ", "", "## Steps", "", "1. [x.rb:4](api/app/models/x.rb#L4) - y - tsc ok  "]
+    assert lines[-7] == "**Files:** written: api/app/models/x.rb · read: api/app/models/z.rb"
+    assert lines[-5] == f"**Rollback:** `git -C {root.resolve()}/api checkout -- app/models/x.rb`", lines[-5]
+    only = {**two, "files_read": ["api/app/models/x.rb"], "created": ["api/app/models/x.rb"]}
+    assert "**Files:** written: api/app/models/x.rb" in cli.render_answer(only), "run e7adf0ab printed '…x.tsnone'"
+    assert "**Rollback:** `rm api/app/models/x.rb`" in cli.render_answer(only), "a created file is deleted, not checked out"
+    assert lines[-3] == "**Verify:** run_tests: SUMMARY runs=627 failures=0 errors=0; run_rubocop: ok"
+    assert lines[-1] == "**Unchecked:** none" and lines[-2] == lines[-4] == lines[-6] == lines[-8] == ""
+    planned = {**two, "result": "planned", "stop_reason": "awaiting approval", "trace_id": "0d3684f705973428", "written": [],
+               "gates": {}, "steps": two["steps"][:1] + [{"name": "diagnose", "status": "done", "evidence": "**Goal:** p"},
+                                                          {"name": "fix", "status": "pending", "evidence": ""}]}
+    lines = cli.render_answer(planned).splitlines()
+    assert lines[2:5] == ["## Goal", "", "p  "] and "**Rollback:** nothing written yet" in lines
+    assert lines[-1] == "**Unchecked:** nothing built yet: approve with --resume 0d3684f7", lines[-1]
+    # Both spellings of Discarded the models wrote (4dff51e8 inline after the label, 6f26f9ac as bullets below it);
+    # a plan's "Prior art" and the Discarded bullets keep their text, and a paragraph between steps stays one.
+    shaped = {**planned, "steps": planned["steps"][:1] + [{"name": "diagnose", "status": "done", "evidence":
+              "**Goal:** g\n**Prior art:** none\n1. a\n2. b\nno suite ran.\n**Discarded:**\n- c\nDiscarded: d; e"}]}
+    assert cli.render_answer(shaped).splitlines()[2:-8] == [
+        "## Goal", "", "g  ", "", "## Prior art", "", "none  ", "", "## Steps", "", "1. a  ", "", "2. b  ", "no suite ran.  ",
+        "", "## Discarded", "", "- c  ", "", "## Discarded", "", "d; e  "]
+
+
+def test_cli_render_answer_resolves_short_cites_against_the_files_the_run_read():
+    # Trace 03895bd5: the model shortened its cites (":17", "ProductList.tsx:157"). A link needs the
+    # file the run read; a name the run never saw, or a ":NN" with no file on its line, gets none.
+    from agentic_os_harness import cli
+    read = ("frontend/src/views/products/ProductList.tsx", "api/app/models/package_item.rb",
+            "frontend/src/views/products/ProductForm/components/PackageItemsCard.tsx")
+    episode = {"steps": [{"name": "locate", "evidence":
+                          "The price lives on the variant (api/app/models/product_variant.rb:8-10, :17).\n"
+                          "- The list shows the first variant's price (ProductList.tsx:157-160).\n"
+                          "- The form adds IEPS (PackageItemsCard.tsx:83) and Unknown.tsx:9 does not.\n"
+                          "- Totals (PackageItemsCard.tsx:202, 514-520) cover PackageItemsCard.tsx:83, 2 rows.\n"
+                          "Later line: :12 names no file."}],
+               "trace": [{"role": "assistant", "tool_calls": [
+                   {"function": {"name": "read_file", "arguments": json.dumps({"path": path})}} for path in read]}]}
+    variant = "api/app/models/product_variant.rb"
+    card = "frontend/src/views/products/ProductForm/components/PackageItemsCard.tsx"
+    assert cli.render_answer(episode).splitlines()[2:-8] == [
+        f"The price lives on the variant ([product_variant.rb:8-10]({variant}#L8-L10), "
+        f"[product_variant.rb:17]({variant}#L17)).  ",
+        "- The list shows the first variant's price "
+        "([ProductList.tsx:157-160](frontend/src/views/products/ProductList.tsx#L157-L160)).  ",
+        f"- The form adds IEPS ([PackageItemsCard.tsx:83]({card}#L83)) and Unknown.tsx:9 does not.  ",
+        # Trace f10e206a: "(receive_goods.rb:156-162, 323-349)" left its second span unlinked, seven times.
+        f"- Totals ([PackageItemsCard.tsx:202]({card}#L202), [PackageItemsCard.tsx:514-520]({card}#L514-L520)) "
+        f"cover [PackageItemsCard.tsx:83]({card}#L83), 2 rows.  ",
+        "Later line: :12 names no file.  ",
+    ]
+    assert cli.render_answer(episode).splitlines()[0] == "Evidence: 3 files read · 0 written · graph calls 0 · gates: none run"
+
+
+def test_the_question_prompt_and_finish_step_agree_on_notes():
+    # The reader gets the explanation and the gate gets the dismissed files. A reseed that sent them
+    # back into the evidence, or a schema without the field the prompt names, undoes trace 2ab51d7e's fix.
+    import re
+    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    question = " ".join(re.search(r'"question": """(.*?)"""', src, re.S).group(1).split())
+    parameters = registry.FINISH_STEP["function"]["parameters"]
+    assert "notes" in parameters["properties"] and parameters["required"] == ["evidence"]
+    assert "notes" in question and "language of the question" in question and "no headings" not in question
+    # "says nothing about what you did not read" was read as "claims nothing": run e21bf786 closed its
+    # answer with a "## Lo que no se leyó" section.
+    assert "no section, sentence or caveat about what you did not read, run or check" in question
 
 
 def test_warm_starts_the_cli_session_once_and_the_api_backend_ignores_it():
@@ -1612,7 +1869,7 @@ def test_the_step_just_finished_hands_its_evidence_over():
     plan = planner.build_plan("add")
     plan.steps[0].status = "done"
     plan.steps[0].evidence = "MARKER conversations_controller.rb:20"
-    state = object.__new__(Engine)._plan_state(plan, plan.steps[1], "guidance", BudgetTracker())
+    state = object.__new__(Engine)._plan_state(plan, plan.steps[1], BudgetTracker())
     assert "MARKER" in state, "fix cannot see what locate found"
 
 
@@ -1634,6 +1891,73 @@ def test_graph_overview_will_not_build_its_reports_inside_a_round():
     finally:
         globalsearch.REPORTS = real
     assert calls == [], "one report per community is not a tool call's work"
+
+
+def test_graph_overview_runs_on_the_light_backend_and_research_on_the_main_one():
+    # Span 22:13:52 of trace 619dbe42: graph_overview was one fresh opus process with all 93 community
+    # reports, 39,232 tokens and $0.350 of a $1.94 run, for an eight-sentence answer.
+    eng = Engine.__new__(Engine)
+    eng.llm, eng.light = object(), object()
+    assert eng._backend_for("graph_overview") is eng.light
+    assert eng._backend_for("research") is eng.llm, "the researcher and its critic keep the main model"
+
+
+def test_graph_overview_sends_only_the_communities_near_the_question():
+    from agentic_os_harness.graph import globalsearch
+    reports = [{"id": 0, "size": 3, "members": ["PosOrder", "PosOrderLine"], "members_hash": "a", "report": "pos tickets"},
+               {"id": 1, "size": 3, "members": ["Invoice", "InvoiceLine"], "members_hash": "b", "report": "cfdi invoices"},
+               {"id": 2, "size": 3, "members": ["Warehouse"], "members_hash": "c", "report": "stock moves"}]
+    vectors = {"pos": [1.0, 0.0], "invoice": [0.0, 1.0]}
+
+    def fake_embed(texts):
+        return [vectors["pos"] if "pos" in t.lower() else vectors["invoice"] if "invoice" in t.lower() else [0.5, 0.5]
+                for t in texts]
+    sent = []
+
+    class Capturing:
+        def chat(self, messages, tools=None):
+            sent.append(messages[-1]["content"])
+            return {"role": "assistant", "content": "overview"}, {}
+    real = (globalsearch.REPORTS, globalsearch.index.embed, globalsearch.stale_reports, globalsearch.OVERVIEW_K)
+    globalsearch.REPORTS = Path(tempfile.mkdtemp()) / "communities.json"
+    globalsearch.REPORTS.write_text(json.dumps(reports))
+    globalsearch.index.embed, globalsearch.stale_reports, globalsearch.OVERVIEW_K = fake_embed, lambda graph=None: False, 2
+    try:
+        result = globalsearch.graph_overview("how does the POS price a ticket?", llm=Capturing())
+    finally:
+        globalsearch.REPORTS, globalsearch.index.embed, globalsearch.stale_reports, globalsearch.OVERVIEW_K = real
+    assert result.ok and len(sent) == 1
+    body = sent[0]
+    assert body.index("community 0") < body.index("community 2") and "community 1" not in body, body
+
+
+def test_reports_rebuild_only_the_communities_whose_members_changed():
+    import networkx as nx
+    from agentic_os_harness.graph import globalsearch
+    calls = []
+
+    class Counting:
+        def chat(self, messages, tools=None):
+            calls.append(messages[-1]["content"])
+            return {"role": "assistant", "content": "report"}, {}
+    groups = [["A", "B"], ["C", "D"]]
+    real = (globalsearch.REPORTS, globalsearch.communities, globalsearch.members_text)
+    globalsearch.REPORTS = Path(tempfile.mkdtemp()) / "communities.json"
+    globalsearch.REPORTS.write_text(json.dumps([{"id": 7, "size": 2, "members": ["A", "B"],
+                                                 "members_hash": globalsearch.members_hash(["A", "B"]), "report": "kept"}]))
+    globalsearch.communities, globalsearch.members_text = lambda graph: groups, lambda graph, members: ",".join(members)
+    try:
+        assert globalsearch.stale_reports(nx.DiGraph()), "a community without a report is stale"
+        built = globalsearch.reports(Counting(), nx.DiGraph(), build_missing=True)
+        assert calls == ["C,D"], "only the new community is summarised"
+        assert [(r["id"], r["report"]) for r in built] == [(0, "kept"), (1, "report")], built
+        assert not globalsearch.stale_reports(nx.DiGraph())
+        again = globalsearch.reports(Counting(), nx.DiGraph(), build_missing=True)
+        assert calls == ["C,D"] and again == built, "nothing changed: no call"
+        globalsearch.reports(Counting(), nx.DiGraph(), force=True)
+        assert calls == ["C,D", "A,B", "C,D"], "--force rewrites every report"
+    finally:
+        globalsearch.REPORTS, globalsearch.communities, globalsearch.members_text = real
 
 
 def test_the_run_backend_reaches_the_tools_that_run_their_own_passes():
@@ -1734,10 +2058,10 @@ def test_verify_names_files_the_ruby_gates_cannot_see():
     tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})  # green again after that write
     tracker.rubocop_ok = tracker.selfcheck_ok = True  # note_write clears both
     tracker.review_at = tracker.writes  # and the review would be re-read: this engine has no llm
-    verdict = eng._accept_finish(step, {"evidence": "green"}, tracker)
+    verdict = eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker)
     assert verdict is not True, "verify accepted a file no gate can read"
     assert "session_controller.js" in verdict, verdict
-    named = "green; app/javascript/controllers/session_controller.js has no automated test"
+    named = shaped("app/models/x.rb") + "; app/javascript/controllers/session_controller.js has no automated test"
     assert eng._accept_finish(step, {"evidence": named}, tracker) is True
 
 
@@ -1775,8 +2099,10 @@ def test_the_round_counter_travels_apart_from_the_plan_block():
         eng._run_step(plan.steps[0], plan, [], BudgetTracker(), "sys", "guidance")
     finally:
         del os.environ["AGENT_MAX_ROUNDS"]
-    assert seen[0][2] == {"role": "system", "content": "Round 1 of 1."}, seen[0]
-    assert "Round" not in seen[0][1]["content"], seen[0][1]
+    assert seen[0][3] == {"role": "system", "content": "Round 1 of 1."}, seen[0]
+    assert "Round" not in seen[0][2]["content"], seen[0][2]
+    # The guidance never changes in a run; apart from the status it is sent once (trace 0d3684f7: four times).
+    assert seen[0][1] == {"role": "system", "content": "guidance"} and "guidance" not in seen[0][2]["content"], seen[0]
 
 
 def test_the_plan_block_is_sent_once_until_it_changes():
@@ -1793,8 +2119,9 @@ def test_the_plan_block_is_sent_once_until_it_changes():
     two = one + [{"role": "tool", "name": "read_file", "content": "r"}]
 
     def turn(plan, round_no, history):
-        cli._turn([{"role": "system", "content": "S"}, {"role": "system", "content": plan},
-                   {"role": "system", "content": f"Round {round_no} of 32."}] + history, locate)
+        cli._turn([{"role": "system", "content": "S"}, {"role": "system", "content": "guidance"},
+                   {"role": "system", "content": plan}, {"role": "system", "content": f"Round {round_no} of 32."}] + history,
+                  locate)
 
     turn("plan A", 1, one)
     turn("plan A", 2, two)
@@ -1804,6 +2131,7 @@ def test_the_plan_block_is_sent_once_until_it_changes():
     assert "plan A" not in sent[1], "the live session already holds it"
     assert "Round 2" in sent[1]
     assert "plan B" in sent[2] and "Round 3" in sent[2]
+    assert "guidance" in sent[0] and "guidance" not in sent[1] and "guidance" not in sent[2], "sent once, apart from the status"
 
 
 def test_episode_tokens_include_the_postmortem_call():
@@ -1834,6 +2162,7 @@ def test_episode_tokens_include_the_postmortem_call():
         prompts.get, semantic.remember, episodic.EPISODES = real
     assert (episode["tokens_in"], episode["tokens_out"]) == (2972, 277), (episode["tokens_in"], episode["tokens_out"])
     assert episode["cost_usd"] == 0.5
+    assert episode["tokens_cached"] == 0, "a backend without cache buckets counts as uncached"
 
 
 def test_resume_starts_at_the_first_pending_step_without_classifying():
@@ -1849,7 +2178,7 @@ def test_resume_starts_at_the_first_pending_step_without_classifying():
             if tools is None:
                 Fake.one_shots += 1
                 return {"role": "assistant", "content": '{"family": "add"}'}, {}
-            seen.append(messages[1]["content"])
+            seen.append(messages[2]["content"])
             raise KeyboardInterrupt
 
     fake_root()
@@ -2148,7 +2477,9 @@ def test_review_collects_the_diff_and_the_whole_changed_file():
     (root / "api/a.rb").write_text("class A\n  def x\n    1\n  end\nend\n")
     (root / "api/b.rb").write_text("class B\nend\n")
     (root / "api/big.rb").write_text("# " + "x" * 40000 + "\n")
-    bundle = review.collect()
+    (root / "api/coverage.json").write_text("{}\n")  # changed by run_tests, not by the run: never reviewed
+    bundle = review.collect(["api/a.rb", "api/b.rb", "api/big.rb"])
+    assert "coverage.json" not in bundle, "the bundle is the run's writes, not git's changed files (trace 0d3684f7)"
     assert "+  def x" in bundle and "## file api/a.rb\nclass A\n  def x" in bundle
     assert "+class B" in bundle and "## file api/b.rb\nclass B" in bundle, "a new file is diffed whole and read whole"
     assert "## file api/big.rb: 40003 chars, diff only" in bundle, "jerareview exempts large files from the full read"
@@ -2200,7 +2531,7 @@ def test_verify_blocks_on_a_review_finding_and_passes_when_clean():
     eng.on_event = lambda kind, text: notes.append(text)
     step = planner.Step("verify", "x")
     real_collect, real_get = review.collect, review.prompts.get
-    review.collect = lambda: "diff"
+    review.collect = lambda paths: "diff"
     review.prompts.get = lambda name, **variables: name
     os.environ.pop("AGENT_REVIEW", None)
 
@@ -2213,22 +2544,22 @@ def test_verify_blocks_on_a_review_finding_and_passes_when_clean():
                        '"description": "nil when empty"}, '
                        '{"category": "typo", "file": "app/models/x.rb", "line": 3, "description": "recieve"}]}')
         tracker = unreviewed()
-        verdict = eng._accept_finish(step, {"evidence": "green"}, tracker)
+        verdict = eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker)
         assert verdict.startswith("review found [bug_risk] app/models/x.rb:12 - nil when empty"), verdict
         assert "typo" not in verdict and tracker.review_at == tracker.writes and len(tracker.review) == 2
-        assert eng._accept_finish(step, {"evidence": "green"}, tracker) == verdict
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) == verdict
         assert eng.llm.calls == 1, "one review per write state"
         tracker.note_write("app/models/x.rb")
         tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})
         tracker.rubocop_ok = tracker.selfcheck_ok = True
         eng.llm = Fake('{"findings": []}')
-        assert eng._accept_finish(step, {"evidence": "green"}, tracker) is True and eng.llm.calls == 1
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) is True and eng.llm.calls == 1
         eng.llm = Fake("not json")  # the reviewer could not answer: the mechanical gates decide, as with the judge
-        assert eng._accept_finish(step, {"evidence": "green"}, unreviewed()) is True
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, unreviewed()) is True
         assert notes[-1] == "review unavailable", notes
         os.environ["AGENT_REVIEW"] = "off"
         eng.llm = Fake('{"findings": [{"category": "critical", "file": "a.rb", "line": 1, "description": "x"}]}')
-        assert eng._accept_finish(step, {"evidence": "green"}, unreviewed()) is True and eng.llm.calls == 0
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, unreviewed()) is True and eng.llm.calls == 0
     finally:
         review.collect, review.prompts.get = real_collect, real_get
         os.environ.pop("AGENT_REVIEW", None)
@@ -2271,6 +2602,8 @@ def test_vitest_summary_is_read_like_minitests():
     from agentic_os_harness.tools.format import ToolResult
     root = fake_root()
     (root / "frontend/src").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin/vitest").write_text("")
     outputs = iter([" Test Files  1 passed (1)\n      Tests  7 passed (7)\n",
                     " Test Files  1 failed | 1 passed (2)\n      Tests  2 failed | 5 passed (7)\n",
                     " Test Files  6 failed | 1 passed (7)\n      Tests  7 passed | 6 skipped (13)\n",
@@ -2311,6 +2644,9 @@ def test_tsc_is_judged_on_the_files_the_run_wrote():
 
 def test_verify_runs_the_gates_of_the_code_base_the_run_wrote():
     from agentic_os_harness.tools.format import ToolResult
+    root = fake_root()
+    (root / "frontend/node_modules/.bin").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin/vitest").write_text("")
     eng = Engine.__new__(Engine)
     eng.on_event = lambda kind, text: None
     os.environ["AGENT_REVIEW"] = "off"
@@ -2327,11 +2663,11 @@ def test_verify_runs_the_gates_of_the_code_base_the_run_wrote():
         assert "fewer than 7" in eng._accept_finish(step, {"evidence": "e"}, tracker)
         eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=7 failures=0 errors=0"), tracker)
         assert eng._accept_finish(step, {"evidence": "e"}, tracker) == \
-            "run run_tsc on the files you wrote first; no type error may sit in them"
+            "run run_tsc on the files you wrote first; no new type error may sit in them"
         eng._track("run_tsc", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, "0 type errors"), tracker)
         assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run run_eslint on the files you wrote first"
         eng._track("run_eslint", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, ""), tracker)
-        assert eng._accept_finish(step, {"evidence": "e"}, tracker) is True
+        assert eng._accept_finish(step, {"evidence": shaped("frontend/src/utils/x.ts")}, tracker) is True
         # A run that also wrote Ruby owes the Ruby gates as well.
         tracker.note_write("api/app/models/product.rb")
         assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run the test suite after the last write"
@@ -2413,14 +2749,23 @@ def test_a_question_reads_the_files_its_lessons_name_before_the_first_round():
     root = fake_root()
     (root / "api/app/models").mkdir(parents=True)
     (root / "api/app/models/x.rb").write_text("# scope\n" * 200)  # over COMPACT_OVER
+    (root / "api/app/models/y.rb").write_text("# y\n" * 900)
+    (root / "frontend/src/locales/lang").mkdir(parents=True)
+    (root / "frontend/src/locales/lang/en.json").write_text("{}\n" * 900)
     eng = Engine.__new__(Engine)
     eng.llm = eng.light = Fake()
     eng.on_event = lambda kind, text: None
     eng.session = "test-session"
     real = (prompts.get, semantic.recall, semantic.remember, episodic.EPISODES)
     prompts.get = lambda name, **variables: "p"
-    semantic.recall = lambda instruction: [{"content": "What worked: reading api/app/models/x.rb; api/app/models/missing.rb "
-                                            "was not there", "source": "trace:abc", "score": 0.9}]
+    # Trace 619dbe42: lesson 4487a572 said en.json "was read only through line 100" and cited jsonApi.ts:676-681;
+    # the seeder read en.json 1-100 again and jsonApi.ts 1-100. A cited line seeds its window; locales are
+    # never seeded, as the coverage gate never demands them.
+    semantic.recall = lambda instruction: [
+        {"content": "What worked: reading api/app/models/x.rb; api/app/models/missing.rb was not there",
+         "source": "trace:abc", "score": 0.9},
+        {"content": "What failed: frontend/src/locales/lang/en.json was read only through line 100; the key sits at "
+                    "api/app/models/y.rb:650-660", "source": "trace:def", "score": 0.8}]
     semantic.remember = lambda lessons, source, instruction: 0
     episodic.EPISODES = Path(tempfile.mkdtemp())
     try:
@@ -2430,10 +2775,11 @@ def test_a_question_reads_the_files_its_lessons_name_before_the_first_round():
     assert (episode["stop_reason"], episode["rounds"]) == ("completed", 1), (episode["stop_reason"], episode["rounds"])
     reads = [c["function"]["arguments"] for m in episode["trace"] if m["role"] == "assistant"
              for c in m.get("tool_calls") or [] if c["function"]["name"] == "read_file"]
-    assert reads == ['{"path": "api/app/models/x.rb"}'], reads
+    assert reads == ['{"path": "api/app/models/x.rb"}', '{"path": "api/app/models/y.rb", "start_line": 650}'], reads
     first = Fake.seen[0]
     tool = [m for m in first if m["role"] == "tool"]
-    assert len(tool) == 1 and "# scope" in tool[0]["content"] and "[compacted]" not in tool[0]["content"], tool
+    assert len(tool) == 2 and "# scope" in tool[0]["content"] and "[compacted]" not in tool[0]["content"], tool
+    assert tool[1]["content"].startswith("  650\t# y"), tool[1]["content"][:40]
     assert "api/app/models/x.rb" in first[1]["content"], "the plan state names what was read"
 
 
@@ -2470,3 +2816,835 @@ def test_an_untouched_tree_reuses_the_suite_result_of_its_heads():
         assert run.suite_for(str(root), {}).ok and len(ran) == 3, "a result without a summary is not kept"
     finally:
         run.ruby.run_tests, run.SUITE_CACHE = real
+
+
+def test_search_repo_results_are_tracked_as_surfaced_code_files():
+    # Run 409cf53b: search_repo listed purchase_order_line.rb and invoice_line.rb, nothing recorded
+    # that the answer never read them.
+    from agentic_os_harness.tools.format import ToolResult
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    listing = "\n".join(["api/app/models/a.rb", "api/lib/b.rb", "api/test/models/a_test.rb", "api/db/schema.rb",
+                         "frontend/src/locales/lang/es.json", "frontend/src/views/X.tsx",
+                         "(3 more files matched - narrow the pattern)"])
+    eng._track("search_repo", {"pattern": "price"}, ToolResult(True, listing), tracker)
+    assert tracker.surfaced == {"api/app/models/a.rb", "api/lib/b.rb", "frontend/src/views/X.tsx"}
+    eng._track("search_repo", {"pattern": "x"}, ToolResult(True, "No files match."), tracker)
+    assert "No files match." not in tracker.surfaced
+
+
+def test_locate_and_diagnose_are_refused_once_for_surfaced_files_left_unread():
+    # The same shape as the review gate (loop._accept_finish: "git_diff or read_file each changed file
+    # first"), for every family: the search named the files, the step read something else.
+    eng = Engine.__new__(Engine)
+    for family in ("question", "bug", "add"):
+        tracker = BudgetTracker()
+        tracker.note_read("api/app/models/b.rb")
+        tracker.surfaced = {"api/app/models/a.rb", "api/app/models/b.rb"}
+        evidence = {"evidence": shaped("api/app/models/b.rb:3 b does x")}
+        for name in ("locate", "diagnose"):
+            step = planner.Step(name, "x")
+            first = eng._accept_finish(step, evidence, tracker, family=family)
+            assert first is not True and "api/app/models/a.rb" in first and "api/app/models/b.rb" not in first, (family, first)
+            assert eng._accept_finish(step, evidence, tracker, family=family) is True, "the nudge is given once per step"
+    tracker = BudgetTracker()
+    tracker.note_read("api/app/models/b.rb")
+    tracker.surfaced = {"api/app/models/a.rb"}
+    named = {"evidence": "b does x (api/app/models/b.rb:3); api/app/models/a.rb only lists columns"}
+    assert eng._accept_finish(planner.Step("locate", "x"), named, tracker, family="bug") is True
+    fix = eng._accept_finish(planner.Step("fix", "x"), {"evidence": "api/app/models/b.rb:3"}, tracker, family="bug")
+    assert "search_repo listed" not in str(fix)
+    # Trace 2ab51d7e: dismissed in the evidence, the owed files filled 45 of the answer's 167 lines.
+    tracker = BudgetTracker()
+    tracker.note_read("api/app/models/b.rb")
+    tracker.surfaced = {"api/app/models/a.rb"}
+    noted = {"evidence": "b does x (api/app/models/b.rb:3)", "notes": "api/app/models/a.rb: only lists columns"}
+    assert eng._accept_finish(planner.Step("locate", "x"), noted, tracker, family="question") is True
+
+
+def resumable_engine():
+    from agentic_os_harness import prompts
+    from agentic_os_harness.engine.loop import LLMError
+    from agentic_os_harness.memory import episodic, semantic
+
+    class Fake:
+        tokens_in = tokens_out = 0
+
+        def chat(self, messages, tools):
+            raise LLMError("provider unreachable")
+
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.llm = eng.light = Fake()
+    eng.on_event = lambda kind, text: None
+    eng.session = "test-session"
+    real = (prompts.get, semantic.recall, semantic.remember, episodic.EPISODES)
+    prompts.get = lambda name, **variables: "p"
+    semantic.recall = lambda instruction: []
+    semantic.remember = lambda lessons, source, instruction: 0
+    episodic.EPISODES = Path(tempfile.mkdtemp())
+
+    def restore():
+        prompts.get, semantic.recall, semantic.remember, episodic.EPISODES = real
+    return eng, restore
+
+
+def test_resume_with_a_new_instruction_continues_from_the_old_evidence():
+    # Trace 2be4e835: --resume on a completed question re-printed its evidence after 0 rounds, and
+    # the new instruction typed after the trace id was ignored (cli.py ran previous["instruction"]).
+    previous = {"trace_id": "cd25c683448606ae38368230de07dbd8", "instruction": "Question: where is the price?",
+                "family": "question", "steps": [{"name": "locate", "goal": "g", "status": "done",
+                                                 "evidence": "the variant owns it (api/app/models/product_variant.rb:8)"}]}
+    eng, restore = resumable_engine()
+    try:
+        same = eng.run(previous["instruction"], resume=previous)
+        new = eng.run("Question: and in purchase orders?", resume=previous)
+    finally:
+        restore()
+    assert same["rounds"] == 0 and same["steps"][0]["status"] == "done"
+    assert new["steps"][0]["status"] != "done" and new["stop_reason"] == "llm error", new["stop_reason"]
+    first = new["trace"][0]["content"]
+    assert first.startswith("Question: and in purchase orders?") and "cd25c683" in first \
+        and "api/app/models/product_variant.rb:8" in first, first
+    assert new["instruction"] == "Question: and in purchase orders?"
+
+
+def test_resume_of_the_same_instruction_continues_the_recorded_trace_and_bill():
+    # Run 4dff51e8 planned and run 6f26f9ac built: the user read two trace ids and two result lines for one
+    # task. The approval continues the recorded episode: its trace, and a bill that adds the plan's.
+    previous = {"trace_id": "4dff51e8a8df849c7a10833e81e8f013", "span_id": "a1b2c3d4e5f60718",
+                "instruction": "fix the price", "family": "bug", "rounds": 10, "duration": 64.1,
+                "tokens_in": 336705, "tokens_cached": 281258, "tokens_out": 6259, "cost_usd": 0.31,
+                "files_read": ["api/app/models/a.rb"], "graph_calls": 5, "written": [], "created": [],
+                "steps": [{"name": "reproduce", "goal": "g", "status": "done", "evidence": "SUMMARY runs=3"},
+                          {"name": "diagnose", "goal": "g", "status": "done", "evidence": "**Goal:** p"},
+                          {"name": "fix", "goal": "g", "status": "pending", "evidence": ""},
+                          {"name": "verify", "goal": "g", "status": "pending", "evidence": ""}]}
+    eng, restore = resumable_engine()
+    try:
+        same = eng.run(previous["instruction"], resume=previous)
+        new = eng.run("Question: and the cost?", resume=previous)
+    finally:
+        restore()
+    assert same["trace_id"] == previous["trace_id"], same["trace_id"]
+    assert same["span_id"], "the next --resume parents its span on this one"
+    assert (same["rounds"], same["graph_calls"], same["cost_usd"]) == (11, 5, 0.31), "the plan's 10 rounds plus this one"
+    assert same["duration"] >= 64.1 and same["files_read"] == ["api/app/models/a.rb"]
+    assert (same["tokens_in"], same["tokens_cached"], same["tokens_out"]) == (336705, 281258, 6259)
+    # A new instruction on an old trace is another task: its own trace and its own bill.
+    assert new["trace_id"] != previous["trace_id"] and new["rounds"] < 10 and new["cost_usd"] is None
+
+
+def test_cli_resume_of_a_completed_episode_without_a_new_instruction_says_so():
+    from agentic_os_harness import cli
+    from agentic_os_harness.memory import episodic
+    import pytest
+    done = {"trace_id": "cd25c683448606ae38368230de07dbd8", "instruction": "Question: where is the price?",
+            "family": "question", "steps": [{"name": "locate", "goal": "g", "status": "done", "evidence": "e"}]}
+    real = (sys.argv, episodic.load)
+    sys.argv, episodic.load = ["agentic-os-harness", "--resume", "cd25c683"], lambda trace: done
+    try:
+        with pytest.raises(SystemExit) as stop:
+            cli.main()
+    finally:
+        sys.argv, episodic.load = real
+    assert "already completed" in str(stop.value) and "cd25c683" in str(stop.value), stop.value
+
+
+# --- 2026-11-04: the graph and the corpus in every family, not only delete ------------------------------
+
+
+def test_every_locate_goal_starts_from_the_graph():
+    # 18 recorded question episodes: 393 tool calls, 11 to the graph, because the goal said "search and read".
+    for family in ("bug", "add", "refactor", "question"):
+        # A bug locates inside diagnose since 2026-11-06 (trace fcbf202c).
+        locate = next(s for s in planner.build_plan(family).steps if s.name == ("diagnose" if family == "bug" else "locate"))
+        for tool in ("graph_query", "graph_schema", "search_repo"):
+            assert tool in locate.goal, (family, tool, locate.goal)
+    assert "search_corpus" in planner.build_plan("question").steps[0].goal
+    assert "graph_impact" in next(s for s in planner.build_plan("bug").steps if s.name == "diagnose").goal
+
+
+def test_graph_tools_list_every_edge_with_its_file_and_no_cap():
+    from agentic_os_harness.graph import local
+    shown = local.graph_query("ProductVariant").content
+    assert "(50 more" not in shown and "narrow the query" not in shown
+    assert "<- PosOrderLine (belongs_to) api/app/models/pos_order_line.rb:" in shown, shown[:600]
+    impact = local.graph_impact("ProductVariant").content
+    assert 10 < int(impact.split()[0]) < 75, impact.splitlines()[0]
+    assert "PosOrderLine api/app/models/pos_order_line.rb:" in impact, "each dependent carries its file:line"
+    assert "Account " not in impact and "BankStatement " not in impact, "no dependence through two associations"
+    column = local.graph_impact("column:product_variants.price_cents").content
+    assert "ProductVariant#calculate_prices" in column and "Account " not in column
+    schema = local.graph_schema("product_variants").content
+    assert "backed by:" in schema and "ProductVariant api/app/models/product_variant.rb:" in schema
+    assert "ProductVariant#calculate_prices" in schema, "the methods that read or write the columns"
+
+
+def test_graph_query_surfaces_its_neighbours_like_search_repo():
+    # The gate that made search_repo's files owed (loop._accept_finish) now owes the graph's neighbours too:
+    # graph_query is the discovery, read_file the verification, and nothing mandates a ritual graph call.
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    eng._track("graph_query", {"name": "ProductVariant"}, local_result(
+        "ProductVariant kind=model file=api/app/models/product_variant.rb:3\n"
+        "  -> table:product_variants (backed_by)\n"
+        "  -> ApplicationRecord (inherits) api/app/models/application_record.rb:1\n"
+        "  -> BinStock (has_many) api/app/models/bin_stock.rb:3\n"
+        "  <- PosOrderLine (belongs_to) api/app/models/pos_order_line.rb:3\n"
+        "  <- api/test/models/x_test.rb (calls) api/test/models/x_test.rb:9\n"
+        "  <- frontend/src/views/pos/PosTerminal.tsx#PosTerminal (calls) frontend/src/views/pos/PosTerminal.tsx:12\n"
+        "  <- frontend/src/locales/lang/es.json (imports) frontend/src/locales/lang/es.json:1"), tracker)
+    assert tracker.surfaced == {"api/app/models/product_variant.rb", "api/app/models/pos_order_line.rb",
+                                "frontend/src/views/pos/PosTerminal.tsx"}, "the node and its dependents, not what it depends on"
+    assert "api/app/models/pos_order_line.rb:3" in tracker.seen_paths and tracker.graph_calls == 1
+    assert "api/app/models/bin_stock.rb:3" in tracker.seen_paths, "a -> neighbour is still citable"
+    eng._track("graph_impact", {"name": "ProductVariant"}, local_result(
+        "2 dependents of ProductVariant:\nA api/app/models/a.rb:1\nB api/app/models/b.rb:2"), tracker)
+    assert "api/app/models/a.rb" not in tracker.surfaced, "transitive impact is citable, not owed"
+    assert "api/app/models/a.rb:1" in tracker.seen_paths and tracker.graph_calls == 2
+    step = planner.Step("locate", "x")
+    tracker.note_read("api/app/models/product_variant.rb")
+    verdict = eng._accept_finish(step, {"evidence": "api/app/models/product_variant.rb:3"}, tracker, family="question")
+    assert verdict.startswith("search_repo or the graph listed files"), verdict
+    assert "pos_order_line.rb" in verdict and "PosTerminal.tsx" in verdict
+    from evals import labels
+    assert labels.gate(verdict) == "surfaced_not_read"
+
+
+def test_assemble_keeps_ruby_and_typescript_names_apart_and_sees_callbacks_and_columns():
+    from agentic_os_harness.graph import build
+    source = {"tables": [{"kind": "table", "name": "things"},
+                         {"kind": "column", "table": "things", "name": "price_cents", "type": "integer"},
+                         {"kind": "column", "table": "things", "name": "tax_rate", "type": "decimal"}],
+              "permissions": [],
+              "files": {}}
+    rb, ts = "api/app/models/thing.rb", "frontend/src/utils/map.ts"
+
+    def call(from_, name, bare, file, line):
+        return {"kind": "call", "from": from_, "name": name, "receiver": None, "bare": bare, "file": file, "line": line}
+    source["files"][rb] = [
+        {"kind": "class", "name": "Thing", "superclass": "ApplicationRecord", "file": rb, "line": 1},
+        {"kind": "dsl", "owner": "Thing", "call": "before_validation", "args": ["calculate"], "options": {"if": "dirty?"},
+         "file": rb, "line": 2},
+        {"kind": "dsl", "owner": "Thing", "call": "validate", "args": ["limits"], "options": {}, "file": rb, "line": 3},
+        {"kind": "method", "name": "Thing#calculate", "owner": "Thing", "file": rb, "line": 4},
+        {"kind": "method", "name": "Thing#dirty?", "owner": "Thing", "file": rb, "line": 8},
+        {"kind": "method", "name": "Thing#limits", "owner": "Thing", "file": rb, "line": 9},
+        # price is money-rails' reader of price_cents; price= its writer (a write wins over a read of the
+        # same column); tax_rate a plain column.
+        call("Thing#calculate", "price=", True, rb, 5),
+        call("Thing#calculate", "price", True, rb, 6),
+        call("Thing#calculate", "tax_rate", True, rb, 7),
+        # `items.map { }` on a dynamic receiver: the only `map` in the repo is a frontend symbol.
+        call("Thing#calculate", "map", False, rb, 7),
+    ]
+    source["files"][ts] = [
+        {"kind": "file", "file": ts},
+        {"kind": "ts_symbol", "name": f"{ts}#map", "file": ts, "line": 1, "exported": True},
+        {"kind": "ts_symbol", "name": f"{ts}#use", "file": ts, "line": 5, "exported": True},
+        # a TS call still resolves by unique name inside the frontend.
+        {"kind": "call", "from": f"{ts}#use", "name": "map", "receiver": None, "file": ts, "line": 6},
+    ]
+    graph, _ = build.assemble(source)
+    assert graph.has_edge("Thing", "Thing#calculate") and graph.edges["Thing", "Thing#calculate"]["kind"] == "calls"
+    assert graph.has_edge("Thing", "Thing#dirty?"), "the if: option names a method the callback calls"
+    assert graph.has_edge("Thing", "Thing#limits"), "validate :a_method"
+    assert graph.edges["Thing#calculate", "column:things.price_cents"]["kind"] == "writes"
+    assert graph.edges["Thing#calculate", "column:things.tax_rate"]["kind"] == "reads"
+    assert not graph.has_edge("Thing#calculate", f"{ts}#map"), "Ruby .map is not the frontend's map"
+    assert graph.has_edge(f"{ts}#use", f"{ts}#map")
+    assert "Thing#calculate" in build.impact(graph, "column:things.price_cents")
+    assert "Thing" in build.impact(graph, "column:things.price_cents"), "through the callback the model depends on it"
+
+
+def test_the_real_graph_has_no_ruby_calls_into_the_frontend_and_sees_pricing_callbacks():
+    from agentic_os_harness.graph import local
+    g = local.graph()
+    crossed = [(u, v) for u, v, d in g.edges(data=True) if d["kind"] == "calls"
+               and not u.startswith("frontend/") and v.startswith("frontend/")]
+    assert crossed == [], crossed[:5]
+    assert g.has_edge("ProductVariant", "ProductVariant#calculate_prices")
+    assert g.edges["ProductVariant#calculate_prices", "column:product_variants.price_cents"]["kind"] == "writes"
+    assert "ProductVariant#calculate_prices" in local.graph_impact("column:product_variants.cost_price_cents").content
+
+
+def test_stale_graph_is_refreshed_at_run_start():
+    import time
+    from agentic_os_harness.graph import build
+    root = Path(tempfile.mkdtemp())
+    (root / "api/app/models").mkdir(parents=True)
+    (root / "api/db").mkdir()
+    (root / "api/db/schema.rb").write_text('ActiveRecord::Schema[8.0].define(version: 1) do\n'
+                                           '  create_table "things", force: :cascade do |t|\n    t.string "name"\n  end\nend\n')
+    (root / "api/db/seeds.rb").write_text("permission_data = []\n")
+    (root / "api/app/models/thing.rb").write_text("class Thing < ApplicationRecord\n  def shout\n    name.upcase\n  end\nend\n")
+    real_var = build.VAR
+    build.VAR = Path(tempfile.mkdtemp())
+    try:
+        everything = {"api/db/schema.rb", "api/db/seeds.rb", "api/app/models/thing.rb"}
+        assert set(build.stale(str(root))) == everything, "no graph: everything"
+        assert len(build.refresh_stale(str(root))) == 3
+        assert build.stale(str(root)) == [] and build.refresh_stale(str(root)) == []
+        time.sleep(0.01)
+        (root / "api/app/models/other.rb").write_text("class Other\n  def loud\n    Thing.new.shout\n  end\nend\n")
+        (root / "api/app/models/thing.rb").write_text("class Thing < ApplicationRecord\n  def shout\n    name\n  end\nend\n")
+        assert set(build.stale(str(root))) == {"api/app/models/other.rb", "api/app/models/thing.rb"}
+        assert set(build.refresh_stale(str(root))) == {"api/app/models/other.rb", "api/app/models/thing.rb"}
+        assert build.load().has_edge("Other#loud", "Thing#shout")
+        (root / "api/app/models/other.rb").unlink()
+        assert build.stale(str(root)) == ["api/app/models/other.rb"], "a deleted file is stale until dropped"
+        build.refresh_stale(str(root))
+        assert "Other" not in build.load() and build.stale(str(root)) == []
+        notes = []
+        eng = Engine.__new__(Engine)
+        eng.on_event = lambda kind, text: notes.append(text)
+        saved = os.environ.get("ERP_ROOT")
+        os.environ["ERP_ROOT"] = str(root)
+        try:
+            assert eng._refresh_stale_graph() == "graph current"
+            (root / "api/app/models/thing.rb").write_text("class Thing < ApplicationRecord\nend\n")
+            time.sleep(0.01)
+            assert eng._refresh_stale_graph() == "graph refreshed for 1 changed files"
+            os.environ["ERP_ROOT"] = str(root / "nowhere")
+            assert eng._refresh_stale_graph().startswith("graph not refreshed:"), "a broken graph never ends the run"
+        finally:
+            os.environ["ERP_ROOT"] = saved
+    finally:
+        build.VAR = real_var
+
+
+def test_community_reports_say_when_they_predate_the_graph():
+    from agentic_os_harness.graph import globalsearch
+    groups = [["A", "B"], ["C", "D"]]
+    assert globalsearch.membership(groups) == globalsearch.membership([["A", "B"], ["C", "D"]])
+    assert globalsearch.membership(groups) != globalsearch.membership([["A", "C"], ["B", "D"]])
+    real = globalsearch.REPORTS
+    globalsearch.REPORTS = Path(tempfile.mkdtemp()) / "communities.json"
+    try:
+        assert globalsearch.stale_reports() is True, "no reports at all"
+        globalsearch.REPORTS.write_text(json.dumps([{"id": 0, "size": 2, "members": ["A"], "report": "r"}]))
+        assert globalsearch.stale_reports() is True, "reports from before membership was recorded"
+
+        class Fake:
+            calls = 0
+
+            def chat(self, messages, tools):
+                Fake.calls += 1
+                return {"role": "assistant", "content": "overview"}, {}
+        from agentic_os_harness import prompts
+        real_get = prompts.get
+        prompts.get = lambda name, **variables: "p"
+        try:
+            answer = globalsearch.graph_overview("what is where", llm=Fake())
+        finally:
+            prompts.get = real_get
+        assert answer.ok and answer.content.startswith("overview") and "predate the current graph" in answer.content
+        assert Fake.calls == 1, "a stale report is said, not rebuilt inside the run (47 calls)"
+    finally:
+        globalsearch.REPORTS = real
+
+
+def test_search_corpus_is_one_retriever_hop():
+    from agentic_os_harness.research import agent
+    bad = agent.search_corpus("x", kinds=["nope"])
+    assert not bad.ok and "kinds: comment" in bad.error
+    found = agent.search_corpus("organization scope current tenant", kinds=["comment"], k=3)
+    assert found.ok and (found.content == "Nothing indexed matches." or found.content.startswith("[1] (comment api/"))
+
+
+def test_tool_messages_carry_their_subject_to_the_cli_and_not_to_the_api():
+    from agentic_os_harness.engine.loop import result_line, subject_of, LLM
+    assert subject_of({"path": "api/app/x.rb", "start_line": 3}) == "api/app/x.rb"
+    assert subject_of({"question": "why", "kinds": ["comment"]}) == "why"
+    assert subject_of({}) == ""
+    line = result_line({"role": "tool", "name": "read_file", "subject": "api/app/x.rb", "content": "1\tclass X"})
+    assert line.startswith("tool result: read_file api/app/x.rb\n1\tclass X")
+    assert result_line({"role": "tool", "content": "c"}) == "tool result:\nc"
+    saved = {k: os.environ.get(k) for k in ("AGENT_API_BASE", "AGENT_API_KEY", "AGENT_MODEL")}
+    os.environ.update(AGENT_API_BASE="http://localhost:1", AGENT_API_KEY="k", AGENT_MODEL="m")
+    try:
+        llm = LLM()
+        sent = {}
+
+        class Response:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {}}
+        llm.client.post = lambda url, json: sent.update(json) or Response()
+        llm._chat([{"role": "tool", "tool_call_id": "t", "name": "read_file", "subject": "api/app/x.rb", "content": "c"}], None)
+        assert sent["messages"] == [{"role": "tool", "tool_call_id": "t", "content": "c"}], "ours, not the provider's"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_postmortem_counts_the_tools_the_run_called():
+    from agentic_os_harness import prompts
+    from agentic_os_harness.reflect import postmortem
+    seen = {}
+
+    class Recorder:
+        def chat(self, messages, tools):
+            seen["user"] = messages[-1]["content"]
+            return {"role": "assistant", "content": "ok"}, {}
+
+    episode = {"instruction": "i", "result": "success", "stop_reason": "completed", "rounds": 2,
+               "steps": [{"name": "locate", "status": "done", "evidence": "e"}],
+               "trace": [{"role": "assistant", "content": "", "tool_calls": [
+                   {"function": {"name": "read_file", "arguments": "{}"}}, {"function": {"name": "read_file", "arguments": "{}"}},
+                   {"function": {"name": "graph_query", "arguments": "{}"}}]}]}
+    real = prompts.get
+    prompts.get = lambda name, **variables: "p"
+    try:
+        postmortem.lessons(Recorder(), episode)
+    finally:
+        prompts.get = real
+    assert "tools called: read_file 2, graph_query 1" in seen["user"]
+    episode["trace"] = []
+    prompts.get = lambda name, **variables: "p"
+    try:
+        postmortem.lessons(Recorder(), episode)
+    finally:
+        prompts.get = real
+    assert "tools called: none" in seen["user"]
+
+
+def test_eval_counts_graph_calls_and_a_task_can_require_them():
+    from evals import run
+    episode = {"trace": [{"role": "assistant", "tool_calls": [{"function": {"name": "graph_query"}},
+                                                               {"function": {"name": "read_file"}},
+                                                               {"function": {"name": "graph_schema"}}]}]}
+    assert run.graph_calls(episode) == 2
+    assert run.graph_used({"graph_calls": 2}, {"min_graph_calls": 2})
+    assert not run.graph_used({"graph_calls": 1}, {"min_graph_calls": 2})
+    assert run.graph_used({"graph_calls": 0}, {}), "a task that says nothing requires nothing"
+    assert "min_graph_calls" in run.EXPECTED_KEYS and run.graph_used in run.CRITERIA
+    from evals import mutate
+    task = mutate.load("question_price_views")
+    assert task["min_graph_calls"] >= 3 and any(c.startswith("frontend/") for c in task["must_cite"])
+
+
+def test_ruby_bin_prefers_the_ruby_the_api_pins():
+    # Trace 9ecb9e07: the launching shell's ruby was 4.0.1, api/.ruby-version said 4.0.9, and only that one held the gems.
+    from agentic_os_harness.tools import format as fmt
+    root = fake_root()
+    (root / "api").mkdir()
+    (root / "api/.ruby-version").write_text("9.9.9\n")
+    rbenv = Path(tempfile.mkdtemp())
+    pinned = rbenv / "versions/9.9.9/bin/ruby"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_text("#!/bin/sh\nexit 0\n")
+    pinned.chmod(0o755)
+    old = os.environ.get("RBENV_ROOT")
+    os.environ["RBENV_ROOT"] = str(rbenv)
+    fmt.ruby_bin.cache_clear()
+    try:
+        assert fmt.ruby_bin() == str(pinned)
+        (root / "api/.ruby-version").unlink()
+        fmt.ruby_bin.cache_clear()
+        assert fmt.ruby_bin() != str(pinned), "no pin: the PATH lookup as before"
+    finally:
+        os.environ.pop("RBENV_ROOT")
+        if old is not None:
+            os.environ["RBENV_ROOT"] = old
+        fmt.ruby_bin.cache_clear()
+
+
+def test_frontend_tools_find_node_and_refuse_an_absent_vitest():
+    from agentic_os_harness.tools import node
+    from agentic_os_harness.tools.format import ToolResult, node_bin
+    root = fake_root()
+    (root / "frontend/src").mkdir(parents=True)
+    seen = []
+    real = node.run_command
+    node.run_command = lambda cmd, cwd, timeout: seen.append(cmd) or ToolResult(True, " Tests  1 passed (1)\n")
+    try:
+        absent = node.run_vitest()
+        assert not absent.ok and "vitest is not installed" in absent.error, absent
+        assert not seen, "npx would fetch an unpinned vitest and run it"
+        (root / "frontend/node_modules/.bin").mkdir(parents=True)
+        (root / "frontend/node_modules/.bin/vitest").write_text("")
+        assert node.run_vitest().ok
+        node.run_eslint(["frontend/src/a.ts"])
+    finally:
+        node.run_command = real
+    path = f"PATH={os.path.dirname(node_bin())}{os.pathsep}"
+    assert len(seen) == 2 and all(any(part.startswith(path) for part in cmd) for cmd in seen), seen
+
+
+def test_tsc_that_could_not_run_is_not_a_clean_project():
+    # With npx off PATH tsc printed nothing and exited 127: no error line read as "0 type errors" and tsc_ok went True.
+    from agentic_os_harness.tools import node
+    root = fake_root()
+    (root / "frontend").mkdir()
+    outputs = iter([(127, "", "env: npx: No such file or directory\n"),
+                    (2, "src/a.ts(1,1): error TS2322: x\n", ""),
+                    (0, "", "")])
+    real = node.subprocess.run
+    node.subprocess.run = lambda *args, **kwargs: type("P", (), dict(zip(("returncode", "stdout", "stderr"),
+                                                                         next(outputs), strict=True)))()
+    try:
+        broken = node.run_tsc()
+        assert not broken.ok and broken.error == "tsc could not run" and "npx" in broken.content, broken
+        assert node.run_tsc().error == "type errors in the given files"
+        assert node.run_tsc().ok
+    finally:
+        node.subprocess.run = real
+
+
+def test_frontend_verify_does_not_ask_for_a_suite_the_frontend_lacks():
+    # frontend/CLAUDE.md: vitest is not in package.json, so "run run_vitest after the last write" could never be met.
+    from agentic_os_harness.tools.format import ToolResult
+    fake_root()
+    eng = Engine.__new__(Engine)
+    notes = []
+    eng.on_event = lambda kind, text: notes.append(text)
+    os.environ["AGENT_REVIEW"] = "off"
+    try:
+        step = planner.Step("verify", "x")
+        tracker = BudgetTracker()
+        tracker.note_write("frontend/src/utils/x.ts")
+        assert eng._accept_finish(step, {"evidence": "e"}, tracker).startswith("run run_tsc"), "tsc and eslint still gate"
+        eng._track("run_tsc", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, "0 type errors"), tracker)
+        eng._track("run_eslint", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, ""), tracker)
+        assert eng._accept_finish(step, {"evidence": shaped("frontend/src/utils/x.ts")}, tracker) is True
+        assert any("vitest is not installed" in note for note in notes), notes
+    finally:
+        del os.environ["AGENT_REVIEW"]
+
+
+def test_reproduce_stops_when_no_runner_can_start():
+    # Trace 9ecb9e07: npx off PATH and the gems under another ruby; five rounds went by as "no new evidence".
+    from agentic_os_harness.tools.format import ToolResult
+    from evals import labels
+
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    plan = planner.build_plan("bug")
+    no_gems = ToolResult(False, "\nCould not find pg-1.7.0 (Bundler::GemNotFound)\n", error="ruby exited 1")
+    no_npx = ToolResult(False, "env: npx: No such file or directory\n", error="env exited 127")
+    with fake_suites(rails=no_gems, vitest=no_npx):
+        outcome = eng._run_auto(plan.steps[0], [], BudgetTracker())
+    assert outcome.startswith("test runner could not start: "), outcome
+    assert "ruby exited 1: Could not find pg-1.7.0" in outcome and "npx: No such file" in outcome, outcome
+    assert labels.outcome(outcome) == "runner_down"
+
+
+# Trace b020f329: one line of frontend/.env took 26 rounds and 265 s, and the run stopped. The checks below
+# are the gates that charged it for work the change did not owe.
+def test_a_dismissed_file_is_not_owed_again_in_the_next_step():
+    # The 38 files locate named in its notes were all owed again in diagnose (38 of its 68).
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    tracker.note_read("api/app/models/b.rb")
+    tracker.surfaced = {"api/app/models/a.rb"}
+    noted = {"evidence": "b does x (api/app/models/b.rb:3)", "notes": "api/app/models/a.rb: only lists columns"}
+    assert eng._accept_finish(planner.Step("locate", "x"), noted, tracker, family="bug") is True
+    again = eng._accept_finish(planner.Step("diagnose", "x"), {"evidence": shaped("api/app/models/b.rb:3 b does x")}, tracker,
+                               family="bug")
+    assert again is True, again
+
+
+def test_a_search_says_how_many_files_it_left_owed():
+    # The list arrived only with the refusal, after two whole finish_step replies (13.5 s and 29.0 s).
+    from agentic_os_harness.tools.format import ToolResult
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    tracker.note_read("api/app/models/b.rb")
+    before = set(tracker.surfaced)
+    listing = ToolResult(True, "api/app/models/a.rb\napi/app/models/b.rb\nfrontend/src/views/X.tsx")
+    eng._track("search_repo", {"pattern": "price"}, listing, tracker)
+    note = eng._owed_note(planner.Step("locate", "x"), tracker, before)
+    assert note.startswith("\n(2 of these files are now owed") and "notes" in note, note
+    assert eng._owed_note(planner.Step("locate", "x"), tracker, set(tracker.surfaced)) == "", "nothing new, nothing said"
+    assert eng._owed_note(planner.Step("fix", "x"), tracker, before) == "", "only locate and diagnose owe them"
+
+
+def test_reproduce_with_no_frontend_suite_still_needs_a_runner_that_starts():
+    # run_vitest says the frontend has no suite: that is not a runner that crashed. With the Rails runner down
+    # as well, nothing ran and the run stops; with it up, the step closes on the Rails summary alone.
+    from agentic_os_harness.tools import node
+    from agentic_os_harness.tools.format import ToolResult
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    no_gems = ToolResult(False, "\nCould not find pg-1.7.0 (Bundler::GemNotFound)\n", error="ruby exited 1")
+    plan = planner.build_plan("bug")
+    with fake_suites(rails=no_gems, vitest=node.run_vitest()):
+        outcome = eng._run_auto(plan.steps[0], [], BudgetTracker())
+    assert outcome.startswith("test runner could not start: ") and "pg-1.7.0" in outcome, outcome
+    plan = planner.build_plan("bug")
+    with fake_suites(vitest=node.run_vitest()):
+        assert eng._run_auto(plan.steps[0], [], BudgetTracker()) == "done"
+    assert node.NO_VITEST in plan.steps[0].evidence
+
+
+def test_a_red_suite_of_the_other_code_base_does_not_send_verify_back_to_fix():
+    # The run wrote frontend/.env; the API suite, red before the write, sent it back to a fix with nothing to write.
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    tracker.note_write("frontend/.env")
+    tracker.note_tests({"runs": 54, "failures": 0, "errors": 47, "suite": "rails"})
+    assert eng._red_after_write(tracker) is False
+    tracker.note_write("api/app/models/x.rb")
+    tracker.note_tests({"runs": 54, "failures": 0, "errors": 47, "suite": "rails"})
+    assert eng._red_after_write(tracker) is True, "a run that wrote Ruby owes the Ruby suite"
+    ruby_only = BudgetTracker()
+    ruby_only.note_write("api/app/models/x.rb")
+    ruby_only.note_tests({"runs": 7, "failures": 1, "errors": 0, "suite": "vitest"})
+    assert eng._red_after_write(ruby_only) is False
+    ruby_only.note_write("frontend/src/utils/x.ts")
+    ruby_only.note_tests({"runs": 7, "failures": 1, "errors": 0, "suite": "vitest"})
+    assert eng._red_after_write(ruby_only) is True
+
+
+def test_verify_asks_no_typescript_gate_for_a_frontend_file_that_is_not_typescript():
+    # unchecked_writes says no gate reads a .env; tsc and eslint were demanded for it all the same.
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    os.environ["AGENT_REVIEW"] = "off"
+    try:
+        step = planner.Step("verify", "x")
+        tracker = BudgetTracker()
+        tracker.note_write("frontend/.env")
+        unnamed = eng._accept_finish(step, {"evidence": "e"}, tracker)
+        assert unnamed is not True and "frontend/.env" in unnamed, unnamed
+        named = eng._accept_finish(step, {"evidence": shaped("frontend/.env:3 re-read: http://localhost:3000")}, tracker)
+        assert named is True, named
+    finally:
+        del os.environ["AGENT_REVIEW"]
+
+
+def test_the_verify_goal_names_the_gates_of_both_code_bases():
+    # "Suite green, rubocop clean, self-check clean" was the goal shown for a frontend change.
+    for family in ("bug", "add", "refactor", "delete"):
+        goal = next(s for s in planner.build_plan(family).steps if s.name == "verify").goal
+        assert "api/" in goal and "frontend/" in goal and "run_tsc" in goal, (family, goal)
+
+
+def test_a_replanned_fix_reads_the_round_that_turned_verify_red():
+    # "compacted; the detail is not visible to me now": behind the step boundary, verify's output was
+    # compacted before the session received it.
+    red = "0 failures, 47 errors\n" + "x" * 2000
+    history = [{"role": "assistant", "content": "", "tool_calls": [{}]},
+               {"role": "tool", "name": "read_file", "subject": "api/a.rb", "content": "    1\t" + "y" * 2000},
+               {"role": "assistant", "content": "", "tool_calls": [{}]},
+               {"role": "tool", "name": "run_tests", "content": red}]
+    eng = Engine.__new__(Engine)
+    finished = working.compact(history, eng._boundary(history, [], replanned=False))
+    assert finished[3]["content"].startswith("[compacted]"), "a step that finished still compacts its last round"
+    view = working.compact(history, eng._boundary(history, [], replanned=True))
+    assert view[3]["content"] == red
+    assert view[1]["content"].startswith("[compacted]"), "the rounds before it still compact"
+
+
+def test_replan_keeps_what_fix_wrote():
+    # The answer printed under "## fix" was the replan note alone.
+    from agentic_os_harness.engine import replan
+    plan = planner.build_plan("bug")
+    fix = next(s for s in plan.steps if s.name == "fix")
+    fix.evidence = "frontend/.env:3 now points at localhost"
+    tracker = BudgetTracker()
+    tracker.note_write("app/models/x.rb")
+    tracker.note_tests({"runs": 627, "failures": 1, "errors": 0})
+    assert replan.replan(plan, plan.steps[-1], tracker, "verify red") == "fix"
+    assert fix.evidence.startswith("frontend/.env:3 now points at localhost") and "replan 1" in fix.evidence, fix.evidence
+
+
+# Trace fcbf202c: a diagnosis that needed no edit took 146 s and $5.43. One read_file of a minified bundle
+# was 834,780 characters ($5.12 with the rounds that re-read it), fix spent 31.9 s refusing a finish with
+# nothing to write, and locate wrote its finish twice for 43 files a broad search had listed.
+def test_read_file_bounds_a_window_in_characters_and_cuts_a_minified_line():
+    from agentic_os_harness.tools.format import LINE_MAX, WINDOW_CHARS
+    root = fake_root()
+    (root / "bundle.js").write_text("\n".join("x" * 300_000 for _ in range(3)))
+    bundle = files.read_file("bundle.js")
+    assert bundle.ok and len(bundle.content) <= WINDOW_CHARS, len(bundle.content)
+    first = bundle.content.splitlines()[0]
+    assert f"{300_000 - LINE_MAX} more characters" in first and "search_repo" in first and "path" in first, first[-200:]
+    # Lines under the cut still close the window on characters, and every window left is still named.
+    (root / "wide.txt").write_text("\n".join(f"{i}:" + "y" * 900 for i in range(1, 101)))
+    head = files.read_file("wide.txt")
+    assert len(head.content) <= WINDOW_CHARS + 200, len(head.content)
+    import re
+    named = re.search(r"start_line=([\d, ]+)", head.content).group(1)
+    starts = [1] + [int(n) for n in named.replace(" ", "").strip(",").split(",")]
+    assert len(starts) > 2, "90,000 characters do not fit one window"
+    seen = []
+    for start in starts:
+        window = files.read_file("wide.txt", start_line=start)
+        seen += [int(line.split("\t")[1].split(":")[0]) for line in window.content.splitlines() if "\t" in line]
+    assert seen == list(range(1, 101)), "the named windows cover the file once, in order"
+
+
+def test_search_repo_with_a_path_shows_the_text_around_each_match():
+    root = fake_root()
+    (root / "frontend/build/assets").mkdir(parents=True)
+    (root / "frontend/src").mkdir(parents=True)
+    host = 'VITE_API_BASE_URL:"https://erp-api-production-daa4.up.railway.app"'
+    (root / "frontend/build/assets/index.js").write_text("a" * 100_000 + host + "b" * 100_000 + "\nsecond line\n")
+    (root / "frontend/build/node_modules").mkdir()
+    (root / "frontend/build/node_modules/dep.js").write_text("erp-api-production\n")
+    plain = files.search_repo("erp-api-production")
+    assert plain.ok and plain.content.startswith("No files match in ") and "frontend/src" in plain.content \
+        and "path" in plain.content, plain.content
+    for path in ("frontend/build", "frontend/build/assets/index.js"):
+        found = files.search_repo("erp-api-production", path=path)
+        lines = found.content.splitlines()
+        assert found.ok and len(lines) == 1, (path, lines)
+        assert lines[0].startswith("frontend/build/assets/index.js:1: ") and host in lines[0] and len(lines[0]) < 500, lines[0]
+    assert not files.search_repo("x", path="../outside").ok
+    assert not files.search_repo("x", path="frontend/nope").ok
+    assert not files.search_repo("(", path="frontend/build").ok, "a pattern that is not a regex is an error, not a crash"
+    assert files.search_repo("zzz", path="frontend/build").content.startswith("No lines match in frontend/build")
+
+
+def test_a_search_with_a_path_is_citable_and_owes_nothing():
+    from agentic_os_harness.tools.format import ToolResult
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    hit = ToolResult(True, 'frontend/src/configs/app.config.ts:13: apiPrefix\nfrontend/build/assets/index.js:10: lT="https://x"')
+    eng._track("search_repo", {"pattern": "apiPrefix", "path": "frontend"}, hit, tracker)
+    assert tracker.surfaced == set(), "the model named the path: what it lists is not owed"
+    assert {"frontend/build/assets/index.js", "frontend/src/configs/app.config.ts"} <= tracker.seen_paths, tracker.seen_paths
+
+
+def test_a_bug_whose_cause_is_no_tracked_file_finishes_without_a_write():
+    eng = Engine.__new__(Engine)
+    bundle = "frontend/build/assets/index.js"
+    args = {"evidence": shaped(f"{bundle}:10 the Railway host is inlined; the source says localhost"),
+            "no_change": f"{bundle} is a stale build: run npm run build"}
+
+    def tracker_that_saw_the_bundle():
+        tracker = BudgetTracker()
+        tracker.note_read(bundle)
+        return tracker
+
+    plain = eng._accept_finish(planner.Step("fix", "x"), {"evidence": args["evidence"]}, tracker_that_saw_the_bundle(), "bug")
+    assert plain == "no file has been written yet", plain
+    for name in ("diagnose", "fix"):
+        assert eng._accept_finish(planner.Step(name, "x"), args, tracker_that_saw_the_bundle(), "bug") is True, name
+    wrote = tracker_that_saw_the_bundle()
+    wrote.note_write("frontend/.env")
+    assert "frontend/.env" in eng._accept_finish(planner.Step("fix", "x"), args, wrote, "bug")
+    assert eng._accept_finish(planner.Step("fix", "x"), args, tracker_that_saw_the_bundle(), "add") is not True
+    assert eng._accept_finish(planner.Step("verify", "x"), args, tracker_that_saw_the_bundle(), "bug") is not True
+    uncited = {**args, "no_change": "it is a stale build"}
+    assert "cite" in eng._accept_finish(planner.Step("fix", "x"), uncited, tracker_that_saw_the_bundle(), "bug")
+    assert "no_change" in registry.FINISH_STEP["function"]["parameters"]["properties"]
+
+
+def test_no_change_ends_the_plan_as_a_success_with_the_rest_skipped():
+    from agentic_os_harness import cli, prompts
+    from agentic_os_harness.memory import episodic, semantic
+    from agentic_os_harness.reflect import postmortem
+    bundle = "frontend/build/assets/index.js"
+
+    class Fake:
+        model = "fake"
+        tokens_in = tokens_out = 0
+
+        def __init__(self):
+            self.replies = [  # reproduce is the harness's own step now: no chat before diagnose
+                f'<function=read_file{{"path": "{bundle}"}}></function>',
+                f'<function=finish_step{{"evidence": "**Goal:** stale build\\n1. {bundle}:1 the host is inlined'
+                f'\\nDiscarded: none", '
+                f'"no_change": "{bundle} is a stale build: run npm run build"}}></function>',
+            ]
+
+        def chat(self, messages, tools):
+            if tools is None:
+                return {"role": "assistant", "content": '{"family": "bug"}'}, {}
+            return {"role": "assistant", "content": self.replies.pop(0)}, {}
+
+    root = fake_root()
+    (root / "frontend/build/assets").mkdir(parents=True)
+    (root / bundle).write_text("host\n")
+    real = (prompts.get, semantic.recall, semantic.remember, episodic.record, postmortem.lessons)
+    prompts.get = lambda name, **kw: name
+    semantic.recall, semantic.remember = (lambda instruction: []), (lambda *a, **k: None)
+    episodic.record, postmortem.lessons = (lambda episode: None), (lambda llm, episode: "")
+    try:
+        eng = Engine.__new__(Engine)
+        eng.llm = eng.light = Fake()
+        eng.on_event = lambda kind, text: None
+        eng._refresh_stale_graph = lambda: "graph current"
+        with fake_suites():
+            episode = eng._run("the login goes to Railway")
+    finally:
+        prompts.get, semantic.recall, semantic.remember, episodic.record, postmortem.lessons = real
+    statuses = {s["name"]: s["status"] for s in episode["steps"]}
+    assert statuses == {"reproduce": "done", "diagnose": "done", "fix": "skipped", "verify": "skipped"}, statuses
+    assert "SUMMARY runs=627" in episode["steps"][0]["evidence"], "the harness ran the suites itself"
+    assert episode["result"] == "success" and episode["stop_reason"] == "completed", episode["stop_reason"]
+    assert "npm run build" in cli.render_answer(episode), "what to run instead is part of the answer"
+
+
+def test_the_bug_plan_locates_and_diagnoses_in_one_step():
+    # Chats 14-15 of the trace: diagnose restated locate's evidence in 16.4 s, as the answer step of a question did.
+    plan = planner.build_plan("bug")
+    assert [s.name for s in plan.steps] == ["reproduce", "diagnose", "fix", "verify"]
+    for tool in ("graph_query", "search_repo", "graph_impact"):
+        assert tool in plan.steps[1].goal, tool
+
+
+def test_a_coverage_refusal_keeps_the_evidence_and_a_glob_dismisses_a_group():
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    tracker.note_read("frontend/src/services/AuthService.ts")
+    services = {f"frontend/src/services/{name}Service.ts" for name in ("Account", "Asset", "Branch")}
+    tracker.surfaced = services | {"frontend/src/views/Login.tsx"}
+    step = planner.Step("diagnose", "x")
+    evidence = {"evidence": shaped("frontend/src/services/AuthService.ts:40 apiCurrentUser calls /v1/me")}
+    first = eng._accept_finish(step, evidence, tracker, family="bug")
+    assert first.startswith("search_repo or the graph listed files") and "evidence is kept" in first, first
+    notes = {"notes": "frontend/src/services/*Service.ts: each only imports endpointConfig for its own endpoints"}
+    tracker.coverage_nudged.clear()
+    second = eng._accept_finish(step, notes, tracker, family="bug")
+    assert "frontend/src/views/Login.tsx" in second and "AccountService" not in second, "a glob stays inside its directory"
+    tracker.coverage_nudged.clear()
+    notes["notes"] += "\nfrontend/src/views/Login.tsx: renders the form, builds no URL"
+    assert eng._accept_finish(step, notes, tracker, family="bug") is True, "notes alone: the refused evidence was kept"
+    assert tracker.kept_evidence["diagnose"] == evidence["evidence"]
+    wide = BudgetTracker()
+    wide.note_read("frontend/src/services/AuthService.ts")
+    wide.surfaced = set(services)
+    refused_wide = eng._accept_finish(step, {**evidence, "notes": "frontend/*: not relevant"}, wide, family="bug")
+    assert refused_wide is not True, "a glob does not reach below its own directory"
+
+
+def test_the_cli_prints_the_answer_before_the_postmortem():
+    from agentic_os_harness import cli
+    from agentic_os_harness.engine import loop
+    import pytest
+    order = []
+
+    class FakeEngine:
+        def __init__(self, on_event=None, defer_postmortem=False):
+            assert defer_postmortem, "the answer must not wait for the lesson"
+
+        def run(self, instruction, resume=None, approve=True):
+            return {"trace_id": "abc", "result": "success", "stop_reason": "completed", "rounds": 1, "duration": 1.0,
+                    "steps": [{"name": "locate", "evidence": "THE ANSWER"}], "trace": []}
+
+        def wait(self):
+            order.append("wait")
+
+    real = (sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer)
+    sys.argv, loop.Engine = ["agentic-os-harness", "why"], FakeEngine
+    cli.print_answer = lambda episode: order.append("answer")
+    cli.closing_lines = lambda episode: order.append("closing") or ""
+    cli.printer = lambda kind, text: order.append(text.split(",")[0])
+    try:
+        with pytest.raises(SystemExit) as stop:
+            cli.main()
+    finally:
+        sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer = real
+    assert order == ["answer ready", "answer", "wait", "closing"] and stop.value.code == 0, order
