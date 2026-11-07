@@ -3,7 +3,7 @@ import json
 import httpx
 
 from agentic_os_harness import prompts, telemetry
-from agentic_os_harness.engine.loop import LLMError
+from agentic_os_harness.engine.backends import LLMError
 from agentic_os_harness.research.agent import parse
 
 WEIGHTS = {"root_cause": 40, "minimality": 25, "conventions": 20, "tests": 15}

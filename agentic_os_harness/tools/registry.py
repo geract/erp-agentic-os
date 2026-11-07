@@ -13,8 +13,9 @@ from agentic_os_harness.tools.format import ToolResult
 SPECS = {
     "read_file": {
         "fn": files.read_file,
-        "description": "Read a repository file: whole when it has 200 lines or fewer, otherwise 100 numbered lines "
-                       "from start_line.",
+        "description": "Read a repository file: whole when it has 600 lines or fewer, otherwise 300 numbered lines "
+                       "from start_line. A window also closes at 40,000 characters and a line longer than 1,000 is "
+                       "cut: text inside a minified or generated file is found with search_repo and its path.",
         "parameters": {"type": "object",
                        "properties": {"path": {"type": "string"},
                                       "start_line": {"type": "integer"}},
@@ -73,8 +74,11 @@ SPECS = {
     "search_repo": {
         "fn": files.search_repo,
         "description": "List repository files containing the pattern (extended regex, as grep -E) - "
-                       "each file once, not every match.",
-        "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}},
+                       "each file once, not every match - under api/app, api/lib, api/config, api/db, api/test and "
+                       "frontend/src. With path (a file or a directory anywhere in the repository: frontend/build, "
+                       "frontend/.env, a bundle) it answers with the matching lines instead, as path:line and the "
+                       "text around each match: that is how a build artifact or a minified file is searched.",
+        "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
                        "required": ["pattern"]},
         "steps": {"locate", "diagnose", "fix", "verify"},
     },
@@ -100,7 +104,8 @@ SPECS = {
     "run_tsc": {
         "fn": node.run_tsc,
         "description": "Type-check the frontend with tsc --noEmit and report the errors in the given files. The project "
-                       "has pre-existing type errors elsewhere: the bar is no error in the files you wrote.",
+                       "has pre-existing type errors, in the files you wrote too: the bar is no new error in them, and "
+                       "the result says when every error shown predates the run.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
         "steps": {"verify"},
@@ -114,28 +119,34 @@ SPECS = {
     },
     "run_rubocop": {
         "fn": ruby.run_rubocop,
-        "description": "Run rubocop on the Rails API (api/), optionally on specific files.",
+        "description": "Run rubocop on the Rails API (api/), optionally on specific files. The bar is no new offence in "
+                       "the files you wrote: an offence they carried before the run is not yours to fix.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
         "steps": {"verify"},
     },
     "graph_query": {
         "fn": graph_tools.graph_query,
-        "description": "Show a code graph node (class, Owner#method, table:name, permission:subject:action:scope, "
-                       "frontend/src/x.ts or frontend/src/x.ts#Symbol) with its edges in and out.",
+        "description": "Show a code graph node (class, Owner#method, table:name, column:table.name, "
+                       "permission:subject:action:scope, frontend/src/x.ts or frontend/src/x.ts#Symbol) with every edge "
+                       "in and out (defines, calls, belongs_to, has_many, includes, inherits, imports, validates, "
+                       "reads, writes, backed_by) and the file:line of each neighbour. The first call for any class, "
+                       "method or symbol a task names: it lists the files a text search cannot, and each one listed "
+                       "under api/app, api/lib or frontend/src is read or dismissed before the step finishes.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
         "steps": {"locate", "diagnose", "impact"},
     },
     "graph_impact": {
         "fn": graph_tools.graph_impact,
-        "description": "List everything that depends on a node (callers, subclasses, includers, associations, importers), "
-                       "transitively.",
+        "description": "List everything that depends on a node (callers, subclasses, includers, associations, importers, "
+                       "and for a column the methods that read or write it), transitively, each with its file:line.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
         "steps": {"locate", "diagnose", "impact"},
     },
     "graph_schema": {
         "fn": graph_tools.graph_schema,
-        "description": "Columns and foreign keys of a database table.",
+        "description": "Columns, types and foreign keys of a database table, the model backed by it, and the methods "
+                       "that read, write or validate its columns.",
         "parameters": {"type": "object", "properties": {"table": {"type": "string"}}, "required": ["table"]},
         "steps": {"locate", "diagnose", "impact"},
     },
@@ -148,16 +159,34 @@ SPECS = {
     },
     "graph_overview": {
         "fn": globalsearch.graph_overview,
-        "description": "Answer a question about the codebase as a whole from the community reports of the code graph.",
+        "description": "Answer a question about the codebase as a whole (which parts divide the work, where a concern "
+                       "lives) from the community reports of the code graph. For a task that spans several areas, "
+                       "before graph_query narrows it.",
         "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
         "steps": {"locate", "diagnose", "impact"},
         "wants_llm": True,
     },
     "graph_hubs": {
         "fn": globalsearch.graph_hubs,
-        "description": "The most central classes and methods of the code graph (pagerank and betweenness).",
+        "description": "The most central classes, methods and frontend symbols of the code graph (pagerank and "
+                       "betweenness), each with its file:line: where a change ripples furthest.",
         "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}}},
         "steps": {"locate", "diagnose", "impact"},
+    },
+    "search_corpus": {
+        "fn": researcher.search_corpus,
+        "description": "One retrieval hop over the indexed corpus, no LLM: the why-comments of api/ and frontend/, "
+                       "api/AGENTS.md, frontend/CLAUDE.md, the Cursor rules, docs/, the commits of both repositories, "
+                       "the Rails guides, the gem READMEs and the Rails source comments, nearest first with a score. "
+                       "kinds narrows to any of comment, project_doc, commit, guide, book, rails_source, lesson. "
+                       "For the reason behind a line (its comment, the commit that made it, the convention it follows); "
+                       "research is the multi-pass version with a written, graded answer.",
+        "parameters": {"type": "object",
+                       "properties": {"question": {"type": "string"},
+                                      "kinds": {"type": "array", "items": {"type": "string"}},
+                                      "k": {"type": "integer"}},
+                       "required": ["question"]},
+        "steps": {"locate", "diagnose", "fix"},
     },
     "delete_file": {
         "fn": files.delete_file,
@@ -181,9 +210,10 @@ SPECS = {
                        "finds, adds the code graph's callers and callees of each useful comment, and answers with sources "
                        "or says it found nothing.",
         "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
-        # Not in diagnose: one call there cost trace da08e200 a 42.7 s turn plus four internal
-        # passes (51.7 s), and answered with the why-comment locate had already read.
-        "steps": {"locate", "fix"},
+        # In diagnose again (one call there cost trace da08e200 a 42.7 s turn): a root cause that rests on
+        # a convention the repository does not state is worth the turn, and search_corpus is the cheap
+        # first hop for a comment locate already read.
+        "steps": {"locate", "diagnose", "fix"},
         "wants_llm": True,
     },
     "self_check": {
@@ -201,9 +231,26 @@ FINISH_STEP = {
     "type": "function",
     "function": {
         "name": "finish_step",
-        "description": "Declare the current plan step done, with the evidence that satisfies its goal.",
+        "description": "Declare the current plan step done, with the evidence that satisfies its goal. In the plan step "
+                       "and in verify of a family that writes, the evidence is what the user reads (the plan state says "
+                       "its shape); elsewhere it is the gate's: paths and one line per fact.",
         "parameters": {"type": "object",
-                       "properties": {"evidence": {"type": "string"}},
+                       "properties": {
+                           "evidence": {"type": "string"},
+                           # The gate's, not the reader's: dismissed in the evidence, the files a search
+                           # listed filled 45 of the 167 lines of trace 2ab51d7e's answer.
+                           "notes": {"type": "string",
+                                     "description": "Files the tools listed that the evidence does not use, one per line "
+                                                    "with why each does not matter; a line that opens with a glob "
+                                                    "(frontend/src/services/*Service.ts: why) names a group. Kept in "
+                                                    "the episode, never shown as the answer."},
+                           # A bug whose cause is a stale build had no way to end but a write (trace fcbf202c).
+                           "no_change": {"type": "string",
+                                         "description": "Only in a bug's diagnose or fix, and only when no file the tools "
+                                                        "can write holds the cause (a stale build, the environment): the "
+                                                        "file that shows it, as the tools printed it, and what to run "
+                                                        "instead. The plan ends there as a success; a file is never "
+                                                        "written to satisfy a step."}},
                        "required": ["evidence"]},
     },
 }

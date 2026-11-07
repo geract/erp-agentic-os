@@ -37,9 +37,27 @@ def numbered(passages: list[dict]) -> str:
     return "\n\n".join(f"[{i}] ({p['kind']} {p['source']}) {p['content']}" for i, p in enumerate(passages, 1))
 
 
+KINDS = ("comment", "project_doc", "commit", "guide", "book", "rails_source", "lesson")
+CORPUS_K = 8
+
+
+def search_corpus(question: str, kinds: list[str] | None = None, k: int = CORPUS_K) -> ToolResult:
+    """One retriever hop, no LLM: the passages nearest the question, with kind, source and score.
+    The multi-pass researcher costs up to 7 LLM passes; most lookups need only this."""
+    unknown = sorted(set(kinds or ()) - set(KINDS))
+    if unknown:
+        return ToolResult(False, error=f"unknown kinds {', '.join(unknown)}; kinds: {', '.join(KINDS)}")
+    found = index.search(question, max(1, min(int(k), 30)), kinds or None)
+    if not found:
+        return ToolResult(True, "Nothing indexed matches.")
+    lines = [f"[{i}] ({p['kind']} {p['source']} score={p['score']:.2f}) {p['content']}"
+             for i, p in enumerate(found, 1)]
+    return ToolResult(True, "\n\n".join(lines))
+
+
 def research(question: str, llm=None) -> ToolResult:
     if llm is None:
-        from agentic_os_harness.engine.loop import backend
+        from agentic_os_harness.engine.backends import backend
         llm = backend()
     deadline = time.monotonic() + BUDGET_SECONDS
     spent = []

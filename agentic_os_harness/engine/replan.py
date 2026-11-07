@@ -14,6 +14,7 @@ def replan(plan, step, tracker, outcome: str) -> str | None:
         if s.name in ("fix", "verify"):
             s.status = "pending"
     fix = next(s for s in plan.steps if s.name == "fix")
-    fix.evidence = (f"replan {tracker.replans[step.name]}: {outcome} after {tracker.writes} writes - "
-                    f"{tracker.last_failure}")
+    note = f"replan {tracker.replans[step.name]}: {outcome} after {tracker.writes} writes - {tracker.last_failure}"
+    # Joined to what fix wrote: alone, the note was all that trace b020f329's answer printed under "## fix".
+    fix.evidence = f"{fix.evidence}\n\n{note}" if fix.evidence else note
     return "fix"

@@ -15,17 +15,34 @@ class BudgetTracker:
         self.idle_rounds = 0
         self.files_read: set[str] = set()
         self.seen_paths: set[str] = set()
+        self.surfaced: set[str] = set()  # code files search_repo listed; locate/diagnose must read or dismiss them
+        self.coverage_nudged: set[str] = set()  # steps already refused once for surfaced files left unread
+        self.shape_nudged: set[str] = set()  # steps already refused once for a plan / report out of shape
+        self.dismissed: set[str] = set()  # surfaced files a finish already named with why they do not matter
+        self.kept_evidence: dict[str, str] = {}  # by step: the evidence of a finish refused for unread files
         self.writes = 0
         self.written: set[str] = set()
+        self.created: set[str] = set()
         self.replans: dict[str, int] = {}
         self.writes_before_fix = 0
         self.last_failure = ""
         self.impact: list | None = None
+        self.graph_calls = 0  # graph_query/impact/schema/hubs that answered: the episode says whether the graph was used
         self.test_summaries: list[dict] = []
+        self.runner_errors: dict[str, str] = {}  # run_tests/run_vitest that printed no summary: why each never started
         self.rubocop_ok = False
         self.selfcheck_ok = False
         self.tsc_ok = False
         self.eslint_ok = False
+        # What each gate last said after the last write, for the report's Verify line: cleared by a write.
+        self.gates: dict[str, str] = {}
+        # The project's own red, measured before the run wrote: tsc errors as (path, message), rubocop offences per
+        # file as (cop, message). The bar is no new one in a written file, not zero: trace 0d3684f7 spent rounds
+        # 19-28 fixing three type errors of jsonApi.ts that predated it, and api/app/models/product.rb carries two
+        # Style/StringLiterals offences today.
+        self.tsc_baseline: set[tuple[str, str]] | None = None
+        self.tsc_baseline_thread = None
+        self.rubocop_baseline: dict[str, set[tuple[str, str]]] = {}
         self.status_seen = False
         self.status_paths: set[str] = set()
         self.diffed: set[str] = set()
@@ -53,15 +70,18 @@ class BudgetTracker:
             self.files_read.add(path)
             self._evidence = True
 
-    def note_write(self, path: str):
+    def note_write(self, path: str, created: bool = False):
         self.seen_paths.add(path)
         self.written.add(path)
+        if created:
+            self.created.add(path)  # the report's Rollback line deletes these and checks out the rest
         self.writes += 1
         # A write invalidates every earlier green signal: they described other code.
         self.rubocop_ok = False
         self.selfcheck_ok = False
         self.tsc_ok = False
         self.eslint_ok = False
+        self.gates.clear()
         self._evidence = True
 
     def note_tests(self, summary: dict):
@@ -75,6 +95,13 @@ class BudgetTracker:
 
     def end_round(self):
         self.idle_rounds = 0 if self._evidence else self.idle_rounds + 1
+
+    def baseline_tsc(self) -> set[tuple[str, str]]:
+        """The pre-run tsc errors, waiting for the thread that measures them when it is still running."""
+        if self.tsc_baseline_thread is not None:
+            self.tsc_baseline_thread.join(timeout=300)
+            self.tsc_baseline_thread = None
+        return self.tsc_baseline or set()
 
     def exhausted(self) -> str | None:
         if self.rounds >= self.max_rounds:

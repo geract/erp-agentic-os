@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 
 from agentic_os_harness import prompts, telemetry
-from agentic_os_harness.engine.loop import LLMError
+from agentic_os_harness.engine.backends import LLMError
 from agentic_os_harness.research.agent import parse
 from agentic_os_harness.tools import git
 
@@ -16,11 +16,13 @@ WHOLE_FILE_LIMIT = 30_000
 BUNDLE_LIMIT = 60_000
 
 
-def collect() -> str:
-    """The diff of every changed file and, when it fits, the file itself: a finding can sit in a line
-    the diff never touched but whose meaning the change altered."""
+def collect(paths: list[str]) -> str:
+    """The diff of every file the run wrote and, when it fits, the file itself: a finding can sit in a line
+    the diff never touched but whose meaning the change altered. The run's writes, not git's changed files:
+    run_tests regenerates api/coverage/*, and the 60,000-character bundle of trace 0d3684f7 was the diff of
+    .resultset.json; the reviewer never saw jsonApi.ts and answered "0 findings" ($0.132 of the run)."""
     parts = []
-    for path in git.changed_paths():
+    for path in paths:
         diff = git.git_diff(path)
         parts.append(f"## diff {path}\n{diff.content or diff.error}")
         try:
