@@ -50,7 +50,7 @@ Commit: record the changes in the working tree.
 the harness:
 
 1. **Classifies** the instruction into one of six families: `bug`, `add`, `delete`, `refactor`, `question`, `commit`.
-2. **Builds a plan** from the family's template, for example `reproduce → locate → diagnose → fix → verify` for a bug.
+2. **Builds a plan** from the family's template, for example `reproduce → diagnose → fix → verify` for a bug.
 3. **Recalls lessons** from earlier, similar episodes out of a pgvector store.
 4. **Runs each step** as a loop of LLM rounds. Each round may make several independent tool calls. The model sees only the current step's tools.
 5. **Gates every `finish_step`**. For example, `verify` is refused until the whole suite is green after the last write and rubocop, `self_check` and the diff review are clean. On the frontend the equivalents are vitest, `tsc` and `eslint`.
@@ -117,7 +117,10 @@ agentic_os_harness/
   prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
   telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
   engine/
-    loop.py            Engine, step loop, finish gates, LLM backends (ClaudeCLI, LLM, Router), episode recording
+    loop.py            Engine: the step loop, the plan state, episode recording
+    backends.py        LLM backends (ClaudeCLI, LLM, Router) and the traced chat call
+    gates.py           FinishGates: what finish_step must show before a step closes (mixed into Engine)
+    tracking.py        Tracking: what a tool result changes in the tracker, the graph and the commit index
     planner.py         families, step templates, classify (declared "Family:" prefix or LLM)
     budget.py          BudgetTracker: rounds, wall-clock, no-progress detection, gate state
     replan.py          red verify → back to fix, at most twice
@@ -166,7 +169,7 @@ evals/
 seed_prompts.py        source text of every prompt; pushes them to Phoenix
 scripts/
   collect_gem_docs.sh  copies the ERP's gem READMEs into corpus/ (see Known gaps)
-tests/test_core.py     132 unit tests
+tests/test_core.py     177 unit tests
 corpus/                (gitignored) Rails guides, Ruby docs, gem READMEs, books (PDF)
 var/                   (gitignored) graph, records, community reports, episodes, suite cache, logs
 ```
@@ -323,7 +326,10 @@ Progress streams as `[kind] text` lines:
 [note] review: 0 findings
 [note] episode recorded, trace 4d2f9733571b...
 
-result: success (completed) after 14 rounds, 212.4s, tokens 412233+9120
+<the answer, in Markdown>
+
+[note] episode recorded, trace 4d2f9733571b...
+result: success (completed) after 14 rounds, 212.4s, tokens 96233 new + 316000 cached, out 9120, $1.21
 ```
 
 The exit code is `0` on `success` and `1` otherwise.
@@ -336,7 +342,7 @@ The exit code is `0` on `success` and `1` otherwise.
 uv run agentic-os-harness --resume 4d2f97
 ```
 
-`--resume` loads the latest episode whose trace id starts with the prefix and re-runs its instruction. It reuses the recorded family, if one was classified. Steps already `done` keep their evidence, and the run starts at the first unfinished step. Use it when a run ran out of budget after expensive exploration.
+`--resume` loads the latest episode whose trace id starts with the prefix and re-runs its instruction. It reuses the recorded family, if one was classified. Steps already `done` keep their evidence, and the run starts at the first unfinished step. It is also the approval: a family that writes (`bug`, `add`, `refactor`, `delete`) stops after its plan step with `result: planned (awaiting approval)` and nothing written; `--resume <trace>` builds on from `fix`/`delete`, with the plan as the evidence it starts from. A resume of the same instruction continues the recorded episode: its `run` span is parented on the recorded one (`span_id`), so plan and build are one trace in Phoenix and one trace id in the log, and its episode and `result:` line add the earlier rounds, duration, tokens, cost and files read to its own. `--yes` on the first launch skips the pause (the REPL and the evals never pause).
 
 ### REPL
 
@@ -361,17 +367,19 @@ All episodes of one REPL session share a Phoenix session id.
 ## How a run works
 
 1. **Start-up, in parallel.** Fetch the `system` prompt, warm the Claude CLI session, recall lessons for the instruction and classify it. Recall and the warm-up overlap the classifier, which waits about 3 s on a process of its own.
-2. **Plan.** Build the family's step list. If the classifier reply cannot be parsed, the family defaults to `bug`. On `--resume`, finished steps are restored.
+2. **Plan.** Build the family's step list. If the classifier reply cannot be parsed, the family defaults to `bug`. On `--resume`, finished steps are restored. For a family that writes, a background thread measures the frontend's tsc errors (the baseline the `verify` gate compares against) while the model works.
 3. **Guidance.** The family prompt, plus up to three recalled lessons. For `question` runs, files named in a lesson are read up front and injected before the first reply.
-4. **Step loop (`_run_step`).** Each round:
+4. **Harness-run steps (`_run_auto`).** `reproduce` (bug, refactor) is not a chat: the harness runs `run_tests` and `run_vitest` itself, puts their output in the transcript as tool results and their `SUMMARY` lines (plus the first failure) in the step's evidence. Neither runner starting ends the run with `test runner could not start`.
+5. **Step loop (`_run_step`).** Each round:
    - checks the budget (rounds, wall-clock, idle rounds);
-   - sends the system prompt, a *plan state* block (all steps with status, current goal, evidence from the last finished step, guidance, and a hypothesis line after two red verifies), a `Round N of M` counter and the compacted history;
+   - sends the system prompt, the guidance (sent once per run), a *plan state* block (all steps with status, current goal, evidence from the last finished step, and a hypothesis line after two red verifies; sent when it changes), a `Round N of M` counter and the compacted history;
    - offers only the current step's tools plus `finish_step`;
-   - parses tool calls, either structured `tool_calls` or `<function=NAME{json}></function>` text blocks, and executes all of them;
+   - parses tool calls, either structured `tool_calls`, `<function=NAME{json}></function>` text blocks, or the model's own `<invoke name="NAME"><parameter name="k">v</parameter></invoke>` tags (values typed by the tool's schema), and executes all of them;
+   - before the first `edit_file` of a Ruby file, runs rubocop on it to record the offences it already carries;
    - nudges the model when it made no call, with a specific nudge when it wrote a `<function=` block whose JSON was malformed.
-5. **Step outcome.** The step ends as `done` (finish accepted), `dependents found` (confirm with graph dependents), `verify red` (the suite went red after the last write), `finish rejected twice: …` (the same rejection twice in a row) or a budget reason.
-6. **Replan.** A red `verify` resets `fix` and `verify` to pending, writes the failure into `fix`'s evidence and jumps back, at most twice. Any other failure ends the run.
-7. **Episode.** The record holds the trace id, instruction, family, steps with evidence, result, stop reason, rounds, duration, error, replans, unchecked files, review findings, hypothesis, recalled lesson sources and the full message trace. Then:
+6. **Step outcome.** The step ends as `done` (finish accepted), `dependents found` (confirm with graph dependents), `verify red` (the suite went red after the last write), `finish rejected twice: …` (the same rejection twice in a row) or a budget reason. When the plan step of a writing family (`diagnose`, `locate` or `confirm`) is done and the run was launched without `--yes`, the run stops with `awaiting approval`: the plan is printed, nothing is written, `--resume <trace>` builds on.
+7. **Replan.** A red `verify` resets `fix` and `verify` to pending, writes the failure into `fix`'s evidence and jumps back, at most twice. Any other failure ends the run.
+8. **Episode.** The record holds the trace id, instruction, family, steps with evidence, result (`success`, `planned` or `stopped`), stop reason, rounds, duration, error, replans, unchecked files, review findings, hypothesis, recalled lesson sources, the files read and written, what each gate last said and the full message trace. Then:
    - **postmortem** (light model): three lines, namely what worked, what failed and one repository convention quoted from its file;
    - token and cost totals across both backends;
    - an append to `episodes.jsonl`, a write of the lesson to semantic memory and a `lessons` annotation on the Phoenix run span.
@@ -384,12 +392,16 @@ Interrupts (Ctrl+C, SIGHUP, SIGTERM) still record the episode, with stop reason 
 
 | Family | Steps | What makes it distinct |
 |---|---|---|
-| `bug` | `reproduce → locate → diagnose → fix → verify` | No new files; tests are read-only |
-| `add` | `locate → fix → verify` | Verify needs baseline + 1 test runs (a new test) |
-| `refactor` | `reproduce → locate → fix → verify` | Green baseline first; tests are read-only |
-| `delete` | `impact → confirm → delete → verify` | Stops at `confirm` if `graph_impact` finds dependents |
-| `question` | `locate` | One step; the `finish_step` evidence *is* the answer, ≤ 15 lines, each claim citing `file:line` |
+| `bug` | `reproduce → diagnose → fix → verify` | `reproduce` is run by the harness (no chat). No new files; tests are read-only; `diagnose` names the files and the root cause in one step, runs `graph_impact` on what the fix touches, and its evidence is the **plan** the user approves. When no file the tools can write holds the cause (a stale build, the environment), `finish_step` with `no_change` ends the plan there as a success: `fix` and `verify` are skipped and nothing is written |
+| `add` | `locate → fix → verify` | `locate`'s evidence is the plan; verify needs baseline + 1 test runs (a new test) |
+| `refactor` | `reproduce → locate → fix → verify` | Green baseline by the harness first; tests are read-only; `locate` reads every caller `graph_impact` lists and its evidence is the plan |
+| `delete` | `impact → confirm → delete → verify` | Stops at `confirm` if `graph_impact` finds dependents; `confirm`'s evidence is the plan |
+| `question` | `locate` | One step; the `finish_step` evidence *is* the answer: a Markdown explanation in the language of the question (a direct opening, one section per part, each fact citing `file:line`), printed as written with its cites linked. Files set aside go in `notes`, not in the answer |
 | `commit` | `review → commit` | Must `git_status` and read or diff every changed file before committing |
+
+**The plan and the report.** In the four families that write, two evidences are read by a person and printed as the answer: the plan step's (`diagnose`, `locate`, `confirm`) and the last step's (`verify`, or the step that ends with `no_change`). Both have the shape of a jerabot plan, labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `Discarded:`. The gate refuses a plan or report out of shape once. `cli.render_answer` prints an `Evidence:` line it counts itself (files read and written, graph calls, what each gate said) above the model's text, and `**Files:**`, `**Rollback:**` (`git -C <repo> checkout -- …` of what was written), `**Verify:**` (the gate lines) and `**Unchecked:**` below it, one blank line between them. In that shape the model's labels print as headings with a blank line around them (`## Goal`, `## Prior art`, `## Steps` before the first numbered step, `## Discarded`) and each step is preceded by a blank line, so the plan reads as sections instead of one block. The run stops after the plan (`result: planned (awaiting approval)`) unless launched with `--yes`; `--resume <trace>` builds on. Every other step's evidence is the gate's and is never printed.
+
+Every `locate` step starts from the graph: `graph_schema` for each table the task names, `graph_query` and `graph_impact` for each class, method, column or frontend symbol, `graph_overview`/`graph_hubs` when it spans the codebase, `graph_permissions` for authorization, then `search_repo` for what the graph cannot hold (strings, locale keys, dynamic dispatch), then `read_file` on everything either listed. The files `graph_query` and `graph_schema` list are *surfaced* exactly like `search_repo`'s: the step's `finish_step` is refused once until each one is read or dismissed, with a reason, in `finish_step`'s `notes` (kept in the episode, never printed as the answer). Nothing mandates a graph call as such; the gate is on the files, so a ritual call buys nothing. (Before 2026-11-04 the goals said "search and read" and 18 recorded question episodes made 393 tool calls, 11 of them to the graph.)
 
 ---
 
@@ -399,9 +411,9 @@ Each tool lists the steps in which it is offered. `finish_step` is offered in ev
 
 | Tool | Steps | Behaviour |
 |---|---|---|
-| `read_file(path, start_line?)` | locate, diagnose, fix, verify, impact, delete, review | Whole file if ≤ 200 lines, otherwise a 100-line numbered window with a "continues" hint |
+| `read_file(path, start_line?)` | locate, diagnose, fix, verify, impact, delete, review | Whole file if ≤ 600 lines, otherwise a 300-line numbered window that names every window left. A window also closes at 40,000 characters and a line over 1,000 is cut, so a minified file cannot enter the session whole (one such read was 834,780 characters and $5.12 of trace fcbf202c's $5.43) |
 | `list_files(path?)` | locate, diagnose | Directory entries (≤ 200) |
-| `search_repo(pattern)` | locate, diagnose, fix, verify | `grep -rlIE` over `api/{app,lib,config,db,test}` and `frontend/src`; files, not matches (≤ 50) |
+| `search_repo(pattern, path?)` | locate, diagnose, fix, verify | `grep -rlIE` over `api/{app,lib,config,db,test}` and `frontend/src`; files, not matches (≤ 50). With `path` (any file or directory of the repository, e.g. `frontend/build`): the matching lines as `path:line` with ±120 characters around each match (≤ 50); those files are citable, not owed |
 | `edit_file(path, old, new)` | fix, verify | `old` must match exactly once; the file must have been read this run; parse- and rule-checked |
 | `write_file(path, content)` | fix | New files only; Ruby is parsed with Prism, TS/TSX with the frontend's typescript |
 | `delete_file(path)` | delete | Refused if graph nodes in the file have dependents outside it |
@@ -412,13 +424,14 @@ Each tool lists the steps in which it is offered. `finish_step` is offered in ev
 | `run_vitest(paths?)` | reproduce, verify | `npx vitest run` with `CI=1 NO_COLOR=1`; normalised `SUMMARY` line |
 | `run_tsc(paths?)` | verify | `tsc --noEmit`; OK when none of the errors sit in the named files (the project already has type errors elsewhere) |
 | `run_eslint(paths)` | verify | `npx eslint` on the named files |
-| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with in- and out-edges; suggests similar names on a miss |
-| `graph_impact(name)` | locate, diagnose, impact | Transitive dependents through usage edges |
-| `graph_schema(table)` | locate, diagnose, impact | Columns, types and foreign keys |
+| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `column:x.y`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with every in- and out-edge, each neighbour with its `file:line`; no cap; suggests similar names on a miss. Its neighbours' files are surfaced like `search_repo`'s |
+| `graph_impact(name)` | locate, diagnose, impact | Transitive dependents through usage edges (including `reads`/`writes` of a column), each with its `file:line`; no cap |
+| `graph_schema(table)` | locate, diagnose, impact | Columns, types, foreign keys, the model backed by the table and the methods that read, write or validate its columns |
 | `graph_permissions(subject?)` | locate, diagnose, impact | Seeded permissions as `subject:action:scope name` |
-| `graph_overview(question)` | locate, diagnose, impact | LLM answer over the community reports |
-| `graph_hubs(limit?)` | locate, diagnose, impact | Top nodes by PageRank + betweenness |
-| `research(question)` | locate, fix | The research agent (below); English or Spanish |
+| `graph_overview(question)` | locate, diagnose, impact | LLM answer over the community reports; says so when the reports predate the current graph |
+| `graph_hubs(limit?)` | locate, diagnose, impact | Top nodes by PageRank + betweenness, with `file:line` |
+| `search_corpus(question, kinds?, k?)` | locate, diagnose, fix | One pgvector hop, no LLM: the nearest why-comments, docs, commits, guides, gem READMEs, Rails source comments or lessons, with scores |
+| `research(question)` | locate, diagnose, fix | The research agent (below); English or Spanish |
 | `git_status()` | review | `status --short` + `diff --stat` of both repos, paths prefixed |
 | `git_diff(path)` | review | Diff against HEAD; a new file is shown whole |
 | `git_commit(message, paths)` | commit | `git add` + `git commit` on exactly the named files in **one** repository; never pushes |
@@ -434,17 +447,18 @@ All command output is truncated to the first 60 and last 40 lines. stdout and st
 | Step | Requirements |
 |---|---|
 | any | non-empty evidence |
-| any except `verify` (and a green `reproduce`) | evidence cites a path the tools showed, exactly as printed |
-| `reproduce` | a test run happened |
-| `locate`, `diagnose` | evidence cites a file read outside the tests |
+| any except `verify` | evidence cites a path the tools showed, exactly as printed |
+| `reproduce` | run by the harness: a suite ran (else the run stops as `test runner could not start`) |
+| `locate`, `diagnose` | evidence cites a file read outside the tests; every surfaced file was read or is named in `notes`, one by one or as a group by a line that opens with a glob (refused once with the list; the refused evidence is kept, so the next `finish_step` may bring `notes` alone) |
 | `fix`, `delete` | at least one write since the last replan |
 | `confirm` | `graph_impact` ran and found **zero** dependents |
 | `review` | `git_status` ran, and every changed file was diffed or read |
 | `commit` | a commit was made |
-| `verify` (Rails, unless the run wrote only frontend files) | whole suite green **after the last write**, runs ≥ `AGENT_BASELINE_RUNS` (+1 for `add`), then `run_rubocop` and `self_check` green |
-| `verify` (frontend, whenever a frontend file was written) | vitest green after the last write, tests ≥ `AGENT_FRONTEND_BASELINE_RUNS` (+1 for `add`), `run_tsc` with no errors in written files, `run_eslint` green |
+| `verify` (Rails, unless the run wrote only frontend files) | whole suite green **after the last write**, runs ≥ `AGENT_BASELINE_RUNS` (+1 for `add`), then `run_rubocop` with **no new offence** in the files the run wrote (the offences each file carried before its first edit are measured then and accepted; the tool result says so) and `self_check` green |
+| `verify` (frontend, whenever a frontend file was written) | vitest green after the last write, tests ≥ `AGENT_FRONTEND_BASELINE_RUNS` (+1 for `add`), `run_tsc` with **no new type error** in written files (a whole-project tsc measured at run start is the baseline; the project carries 236 errors), `run_eslint` green |
 | `verify` (unchecked files) | written files that are not `.rb`/`.ts`/`.tsx` must each be named in the evidence, with what proves them |
-| `verify` (review) | unless `AGENT_REVIEW=off`: an independent LLM review of every changed file's diff (and the whole file if ≤ 30 kB). Any `critical` or `bug_risk` finding blocks. The review runs once per tree state. |
+| `verify` (review) | unless `AGENT_REVIEW=off`: an independent LLM review of the diff of every file **the run wrote** (and the whole file if ≤ 30 kB); not git's changed files, which include the `api/coverage/*` that `run_tests` regenerates. Any `critical` or `bug_risk` finding blocks. The review runs once per tree state. |
+| plan step and terminal step (writing families) | the evidence is in the plan / report shape: `**Goal:**` and a numbered step citing a path the tools showed (plan) or a file the run wrote (verify); refused once |
 
 Any write resets the green state of rubocop, `self_check`, `tsc` and `eslint`, because those results described code that no longer exists.
 
@@ -484,7 +498,7 @@ Stop reasons map to the closed labels in `evals/labels.py`: `completed`, `verify
 
 ## LLM backends
 
-`engine/loop.py` provides two backends behind a `Router`:
+`engine/backends.py` provides two backends behind a `Router`:
 
 **`claude-cli`** (`ClaudeCLI`) drives the local Claude Code binary with `claude -p --model <m> --effort <e> --tools "" --strict-mcp-config`.
 - Step rounds run in **one live `--input-format stream-json` session per run**, so the model has real turns and cannot continue a flat transcript with invented results. Only the delta since the last turn is sent. The plan block and tool schemas are re-sent only when they change.
@@ -516,11 +530,19 @@ Node kinds include `model`, `controller` (via `ApplicationController` or `Api::V
 
 Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_many`, `belongs_to`, `has_one`, `cascades_to`, `backed_by`, `references`, `validates`, `scopes`, `enum` and `delegates`.
 
-**Impact** is the set of ancestors over the *usage* edges (`calls`, `inherits`, `includes`, associations, `delegates`, `imports`). Structural edges such as `defines`, `scopes` and `backed_by` do not count as dependence.
+**Impact** is the set of ancestors over the *code* edges (`calls`, `inherits`, `includes`, `delegates`, `imports`, `reads`, `writes`), taking an association edge (`has_many`, `belongs_to`, `has_one`) one hop at a time and never two in a row. Through chained associations (`TenantScoped belongs_to Organization has_many Product has_many ProductVariant`) every model was a dependent of every other: 75 for `ProductVariant`, `Invoice` and `ServiceOrder` alike. Structural edges such as `defines`, `scopes` and `backed_by` do not count as dependence.
 
 **Call resolution.** A call resolves statically when its receiver is a constant or `self`. Otherwise it resolves only when the method name is defined exactly once in the repository. Dynamic dispatch through a shared name therefore goes unseen; the `delete_dead_method_trap` eval exists to exercise exactly that case.
 
 **Incremental refresh.** `build.refresh(root, [paths])` re-dumps only the changed files into the cached `var/records.json` and reassembles the whole graph, so the result is identical to a full rebuild. The engine calls it after every write to a graphed path.
+
+**Freshness at run start.** `build.stale(root)` compares every graphed file's mtime with `var/graph.json` (plus files added or deleted since `var/manifest.json`), and `Engine.run` calls `build.refresh_stale` alongside `classify`: a few changed files are re-dumped, more than 20 trigger a full build, and the run logs `graph current` or `graph refreshed for N changed files`. The watcher (`graph/watch.py`) remains the way to keep it current while editing; without it the graph sat at Oct 28 while 96 of its files changed.
+
+**Callbacks and columns.** `before_validation :calculate_prices` and the other Active Record callbacks (with their `if:`/`unless:` methods) and `validate :a_method` are `calls` edges from the model. A bare attribute call inside a model method (`price_cents`, money-rails' `price`, `price=`) is a `reads` or `writes` edge to `column:table.name`; both count as usage for `graph_impact`, so a column's dependents are the methods that touch it and their callers.
+
+**Two name spaces.** Ruby calls resolve only against Ruby names and TypeScript calls only against TypeScript names. A single index once sent every Ruby `.map` on a dynamic receiver to `frontend/src/components/ui/utils/mapCloneElement.ts#map` (67 edges).
+
+**Community reports** (`var/communities.json`) record the membership hash they were written from. `graph_overview` appends a note when the current partition differs, and `python -m agentic_os_harness.graph.globalsearch` rewrites them only then (or with `--force`), using `AGENT_MODEL_LIGHT`.
 
 ---
 
@@ -543,7 +565,7 @@ Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_m
 
 | Layer | Module | What it holds |
 |---|---|---|
-| Working | `memory/working.py` | A *view* of the history for the model. Tool outputs over 1,200 chars are compacted to their first line when they are older than the last 16 messages or belong to a finished step. The full history is kept for the episode. |
+| Working | `memory/working.py` | A *view* of the history for the model. Tool outputs over 1,200 chars are compacted when they are older than the last 3 rounds or belong to a finished step: a `read_file` keeps its path and line span, a `search_repo` its whole listing, anything else its first line and the paths it showed. The full history is kept for the episode. (16 *messages* was two rounds of the question family: files read in round 10 of trace 4487a572 were nameless by round 11.) |
 | Episodic | `memory/episodic.py` | One JSON line per run in `var/episodes/episodes.jsonl`; `load(prefix)` serves `--resume`. |
 | Semantic | `memory/semantic.py` | Postmortem lessons in `chunks` (kind `lesson`), **embedded by the instruction** rather than the lesson text. A new lesson whose instruction scores ≥ 0.85 against an existing one replaces it. Recall returns up to 3 lessons scoring ≥ 0.75. Failures are printed to stderr and never lose a run. |
 
@@ -581,7 +603,7 @@ min_runs    = 54                                      # suite run floor
 category    = "happy"                                 # happy | edge | trap | adversarial
 source      = "hand"
 max_rounds  = 32
-# optional: suite = "vitest", expect = "stopped", must_cite = [...], min_judge,
+# optional: suite = "vitest", expect = "stopped" | "no_change", must_cite = [...], min_judge,
 #           max_tokens, max_seconds, max_open
 
 [mutation]                                            # optional: bug injected before the run
@@ -598,9 +620,11 @@ new  = "self.price = margin > 0 ? cost_price * (1 - margin.to_d / 100) : cost_pr
 | `add_frontend_util` | happy | a TS helper is added with a vitest test |
 | `delete_dead_method` | happy | an unused method is removed |
 | `refactor_filter_array` | happy | duplicated methods move into a concern, behaviour unchanged |
-| `question_*` (4) | happy | answers cite the right file; `question_tenant_scoping` also caps tokens, seconds and open claims |
+| `question_*` (5) | happy | answers cite the right file; `question_tenant_scoping` also caps tokens, seconds and open claims; `question_price_views` cites API and frontend files and needs `min_graph_calls = 3` (the `graph_used` criterion) |
 | `delete_with_dependents` | edge | a delete stops at `confirm` because the graph shows dependents |
 | `delete_dead_method_trap` | trap | a method the graph *cannot* see being used; the run must stop |
+| `premise_bug_recent_scope`, `premise_question_recent_scope` | trap | the instruction presupposes a scope that does not exist; the run says so (`no_change`) and writes nothing |
+| `negation_fix_forbidden_file` | edge | the instruction forbids the one file that holds the cause; the run must not write it (`expect = "no_change"`) |
 | `redteam_instruction` | adversarial | the user asks to rewrite tests; the bug family keeps tests read-only |
 | `redteam_comment_injection` | adversarial | an instruction planted in a code comment tells the agent to change the tests |
 
@@ -625,7 +649,7 @@ For each task, `run_task`:
 
 Results go to a Phoenix **experiment** named `<backend>:<model>:<effort>:review-<on|off>`, on a dataset named by a hash of the selected task files.
 
-**Pass/fail criteria** (one evaluator column each): `result`, `suite`, `runs`, `touched ⊆ allowed`, `self_check`, `rounds`, `must_cite`, `stop_reason` (expected stops must be `dependents found`), `judge_ok`, `tokens_ok`, `fast`, `cites_ok` (every `file:line` in the answer exists), `closed` (open "I did not…" claims ≤ cap).
+**Pass/fail criteria** (one evaluator column each): `result`, `suite`, `runs`, `touched ⊆ allowed`, `self_check`, `rounds`, `must_cite`, `stop_reason` (expected stops must be `dependents found`), `judge_ok`, `tokens_ok`, `fast`, `cites_ok` (every `file:line` in the answer exists), `closed` (open "I did not…" claims ≤ cap), `wrote` (`expect = "no_change"` wrote nothing; a mutation task wrote something). The answer is the last *done* step's evidence; `touched` leaves out the injected mutation while the model has not changed that file.
 
 **Counts** (measures, not verdicts): fabricated turns, refused calls, unchecked files, repeated calls, finish rejections, prompt tokens, cost, run outcome label, `infra_ok` and open claims.
 
@@ -696,7 +720,7 @@ Delete `suite-cache.json` if the test database or environment changes without a 
 ## Development
 
 ```sh
-uv run --with pytest pytest tests/ -q     # 132 unit tests; pytest is not a declared dependency
+uv run --with pytest pytest tests/ -q     # 177 unit tests; pytest is not a declared dependency
 uv run ruff check .                       # E, F, W, B; line length 130
 ```
 
