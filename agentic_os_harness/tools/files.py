@@ -1,13 +1,16 @@
 import os
+import re
 import subprocess
 from pathlib import Path
 
 from agentic_os_harness import layout
 from agentic_os_harness.reflect.selfcheck import check_paths
-from agentic_os_harness.tools.format import ToolResult, VIEW_WINDOW, ruby_bin
+from agentic_os_harness.tools.format import LINE_MAX, ToolResult, VIEW_WINDOW, WINDOW_CHARS, node_bin, ruby_bin
 
 SEARCH_DIRS = tuple(f"{layout.API_DIR}/{d}" for d in ("app", "lib", "config", "db", "test")) + (f"{layout.FRONTEND_DIR}/src",)
 MAX_LISTED = 50
+EXCERPT = 120  # characters shown on each side of a match when search_repo is given a path
+SKIPPED_DIRS = {"node_modules", ".git"}
 TS_PARSE = Path(__file__).resolve().parents[2] / "extract" / "ts_parse.cjs"
 
 PARSE_CHECK = (
@@ -47,17 +50,42 @@ def read_file(path: str, start_line: int = 1) -> ToolResult:
         return _not_a_file(path, target)
     lines = target.read_text(errors="replace").splitlines()
     start = max(int(start_line), 1)
-    # A file that fits in two windows comes whole: the second window costs a round (trace 2d99a287:
-    # 6.8k tokens and 1.5 s for lines 101-180 of application_policy.rb), more than the lines themselves.
-    size = len(lines) if start == 1 and len(lines) <= 2 * VIEW_WINDOW else VIEW_WINDOW
+    # A file that fits in two windows comes whole: the second window costs a round, and a round re-reads
+    # the whole session (trace 619dbe42: 5 successive rounds for one 750-line component).
+    size = _window_size(lines, path, start, len(lines) if start == 1 and len(lines) <= 2 * VIEW_WINDOW else VIEW_WINDOW)
     window = lines[start - 1:start - 1 + size]
     if not window:
         return ToolResult(False, error=f"{path} has {len(lines)} lines; start_line {start} is past the end")
-    body = "\n".join(f"{start + i:5d}\t{line}" for i, line in enumerate(window))
+    body = "\n".join(f"{start + i:5d}\t{_cut(line, path)}" for i, line in enumerate(window))
     remaining = len(lines) - (start - 1 + len(window))
     if remaining > 0:
-        body += f"\n(file continues: {remaining} more lines - call read_file with start_line={start + len(window)})"
+        # Every window left, so one reply can ask for them all: the model cannot know how many until told.
+        nexts, following = [], start + len(window)
+        while following <= len(lines):
+            nexts.append(following)
+            following += _window_size(lines, path, following, VIEW_WINDOW)
+        starts = ", ".join(str(s) for s in nexts)
+        body += (f"\n(file continues: {remaining} more lines - call read_file with start_line={starts}"
+                 f"{', in the same reply' if ', ' in starts else ''})")
     return ToolResult(True, body, size=len(body))
+
+
+def _cut(line: str, path: str) -> str:
+    if len(line) <= LINE_MAX:
+        return line
+    return (f"{line[:LINE_MAX]} ... [{len(line) - LINE_MAX} more characters on this line; "
+            f'search_repo with path "{path}" shows the text around a match]')
+
+
+def _window_size(lines: list[str], path: str, start: int, limit: int) -> int:
+    """How many lines the window at `start` holds: up to `limit`, fewer once they pass WINDOW_CHARS, never none."""
+    chars = size = 0
+    for line in lines[start - 1:start - 1 + limit]:
+        chars += len(_cut(line, path)) + 7  # as printed: the line number, a tab, the newline
+        if size and chars > WINDOW_CHARS:
+            break
+        size += 1
+    return size
 
 
 def write_file(path: str, content: str) -> ToolResult:
@@ -100,7 +128,7 @@ def _write_checked(target: Path, path: str, content: str) -> ToolResult:
                               content=check.stdout.strip())
     # Without the frontend's own typescript (node_modules) there is nothing to parse with: the write goes through unchecked.
     if target.suffix in (".ts", ".tsx") and (frontend_root() / "node_modules" / "typescript").is_dir():
-        check = subprocess.run(["node", str(TS_PARSE), str(frontend_root() / "node_modules" / "typescript"), path],
+        check = subprocess.run([node_bin(), str(TS_PARSE), str(frontend_root() / "node_modules" / "typescript"), path],
                                input=content, capture_output=True, text=True)
         if check.returncode != 0:
             return ToolResult(False, error="edit rejected: the TypeScript does not parse",
@@ -172,7 +200,46 @@ def list_files(path: str = ".") -> ToolResult:
     return ToolResult(True, "\n".join(names))
 
 
-def search_repo(pattern: str) -> ToolResult:
+def _search_lines(pattern: str, path: str) -> ToolResult:
+    # In Python, not grep -o: with the context inside the expression (".{0,120}(p).{0,120}") the grep on this
+    # machine answered "exceeds complexity limits", and a bare -o prints a minified line whole.
+    target = resolve(path)
+    if target is None:
+        return ToolResult(False, error=f"{path} is outside the repository")
+    if not target.exists():
+        return ToolResult(False, error=f"{path} is not a file or directory")
+    try:
+        expression = re.compile(pattern)
+    except re.error as exc:
+        return ToolResult(False, error=f"pattern is not a regular expression: {exc}")
+    found = []
+    walked = [(str(target.parent), [], [target.name])] if target.is_file() else os.walk(target)
+    for directory, subdirs, names in walked:
+        subdirs[:] = sorted(d for d in subdirs if d not in SKIPPED_DIRS)
+        for name in sorted(names):
+            file = Path(directory) / name
+            try:
+                raw = file.read_bytes()
+            except OSError:
+                continue
+            if b"\0" in raw[:1024]:  # binary, as grep -I
+                continue
+            shown = str(file.relative_to(root()))
+            for number, line in enumerate(raw.decode(errors="replace").splitlines(), 1):
+                for match in expression.finditer(line):
+                    if len(found) == MAX_LISTED:
+                        return ToolResult(True, "\n".join(found) + "\n(more lines match - narrow the pattern or the path)")
+                    first, last = max(match.start() - EXCERPT, 0), min(match.end() + EXCERPT, len(line))
+                    excerpt = line[first:last]
+                    if len(excerpt) > 4 * EXCERPT:  # a match as long as the line (".*") is not shown whole
+                        excerpt = excerpt[:4 * EXCERPT] + " ..."
+                    found.append(f"{shown}:{number}: {'... ' if first else ''}{excerpt}{' ...' if last < len(line) else ''}")
+    return ToolResult(True, "\n".join(found) if found else f"No lines match in {path}.")
+
+
+def search_repo(pattern: str, path: str = "") -> ToolResult:
+    if path:
+        return _search_lines(pattern, path)
     dirs = [d for d in SEARCH_DIRS if (root() / d).is_dir()]
     # -E: without it grep read the pipe in "a|b" as a literal and answered "No files match." (trace 878d3cd9, round 9).
     proc = subprocess.run(["grep", "-rlIE", "-e", pattern, "--", *dirs],
@@ -181,7 +248,10 @@ def search_repo(pattern: str) -> ToolResult:
         return ToolResult(False, error=proc.stderr.strip() or "grep failed")
     matches = proc.stdout.splitlines()
     if not matches:
-        return ToolResult(True, "No files match.")
+        # "No files match." for a host that sat in frontend/build read as "it is nowhere" (trace fcbf202c),
+        # and the only tool left that could look inside the bundle was read_file.
+        return ToolResult(True, f"No files match in {', '.join(dirs)}. "
+                                "Any other directory or file is searched by passing it as path.")
     listed = matches[:MAX_LISTED]
     body = "\n".join(listed)
     if len(matches) > MAX_LISTED:

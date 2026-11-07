@@ -6,18 +6,36 @@ import subprocess
 import time
 from dataclasses import dataclass
 
+from agentic_os_harness import layout
+
 EMPTY_OUTPUT_MESSAGE = "The command ran successfully and did not produce any output."
-VIEW_WINDOW = 100
+# 300, whole file up to 600 lines (991 of the ERP's 1,006 code files): every extra window is a round, and a
+# round re-reads the whole session (trace 619dbe42: ~120k cache-read tokens per round at 100 lines a window).
+VIEW_WINDOW = 300
+# Lines do not bound a file that is not source. Trace fcbf202c read a minified bundle whole (36 lines, the
+# longest 245,474 characters): 834,780 characters, 478,503 tokens, and the live session re-read them every
+# round after, $5.12 of the run's $5.43. No line under api/ passes 1,000 characters and 14 of frontend/src
+# do (inline SVG paths); the largest of the ERP's 1,007 code files is 75,901 characters, the p99 32,807.
+LINE_MAX = 1000
+WINDOW_CHARS = 40_000
 HEAD_LINES = 60
 TAIL_LINES = 40
 
 
 @functools.cache
 def ruby_bin() -> str:
-    """The first ruby on PATH that can load prism. macOS ships 2.6 without it, so the bare name
-    picks an interpreter every extract/ script fails on, and the failure reads as a clean file."""
+    """The ruby the API pins, else the first on PATH, that can load prism. macOS ships 2.6 without it, so the
+    bare name picks an interpreter every extract/ script fails on, and the failure reads as a clean file."""
     seen = []
-    for path in (shutil.which("ruby"), *(f"{d}/ruby" for d in ("/usr/local/bin", "/opt/homebrew/bin"))):
+    # The gems sit under the ruby of api/.ruby-version. A launching shell that carried RBENV_VERSION=4.0.1
+    # put another one first on PATH, and bin/rails died in bundler/setup before any test ran (trace 9ecb9e07).
+    pin = os.path.join(os.environ.get("ERP_ROOT", ""), layout.API_DIR, ".ruby-version")
+    pinned = None
+    if os.path.isfile(pin):
+        with open(pin) as version:
+            pinned = os.path.join(os.environ.get("RBENV_ROOT") or os.path.expanduser("~/.rbenv"),
+                                  "versions", version.read().strip(), "bin", "ruby")
+    for path in (pinned, shutil.which("ruby"), *(f"{d}/ruby" for d in ("/usr/local/bin", "/opt/homebrew/bin"))):
         if not path or path in seen or not os.access(path, os.X_OK):
             continue
         seen.append(path)
@@ -25,6 +43,23 @@ def ruby_bin() -> str:
             return path
     raise RuntimeError(f"no ruby with prism found (tried {', '.join(seen) or 'nothing on PATH'}); "
                        "the repo's Ruby tooling cannot run")
+
+
+@functools.cache
+def node_bin() -> str:
+    """The node the graph's TypeScript extractor and the TS parse gate run on. A shell without nvm's PATH
+    (a hook, a sandbox) has no `node`, and the graph build then failed outright on 2026-11-04."""
+    seen = []
+    home = os.path.expanduser("~")
+    versions = sorted((f"{home}/.nvm/versions/node/{v}/bin/node" for v in os.listdir(f"{home}/.nvm/versions/node"))
+                      if os.path.isdir(f"{home}/.nvm/versions/node") else [], reverse=True)
+    for path in (shutil.which("node"), "/opt/homebrew/bin/node", "/usr/local/bin/node", f"{home}/.volta/bin/node", *versions):
+        if not path or path in seen or not os.access(path, os.X_OK):
+            continue
+        seen.append(path)
+        return path
+    raise RuntimeError("no node binary found (tried PATH, /opt/homebrew/bin, /usr/local/bin, ~/.volta, ~/.nvm); "
+                       "the frontend cannot be graphed or parse-checked")
 
 
 @dataclass
