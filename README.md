@@ -103,7 +103,7 @@ Key design points:
 
 - **Prompts live in Phoenix, not in code.** `prompts.get(name)` fetches the `production`-tagged version of `erp-<name>`. `seed_prompts.py` holds the source text and pushes it.
 - **Paths are always prefixed.** The model names every file from `ERP_ROOT` as `api/...` or `frontend/...`. `layout.py` translates them for each repository's own tooling.
-- **`erp/` is not a git repository.** `api/` and `frontend/` each are, and the git tools handle them separately. One commit touches exactly one repository.
+- **`erp/` is one git repository** (since 2026-11-07; before it `api/` and `frontend/` were sibling repositories, and `layout.repos` still serves that layout: a prefix per repository, `""` for the root). One commit touches exactly one repository.
 - **The graph tracks the tree during a run.** Every successful write to a graphed file triggers an incremental refresh of `var/graph.json`, so `delete_file`, `graph_impact` and research see the code as the run left it.
 
 ---
@@ -344,6 +344,8 @@ uv run agentic-os-harness --resume 4d2f97
 
 `--resume` loads the latest episode whose trace id starts with the prefix and re-runs its instruction. It reuses the recorded family, if one was classified. Steps already `done` keep their evidence, and the run starts at the first unfinished step. It is also the approval: a family that writes (`bug`, `add`, `refactor`, `delete`) stops after its plan step with `result: planned (awaiting approval)` and nothing written; `--resume <trace>` builds on from `fix`/`delete`, with the plan as the evidence it starts from. A resume of the same instruction continues the recorded episode: its `run` span is parented on the recorded one (`span_id`), so plan and build are one trace in Phoenix and one trace id in the log, and its episode and `result:` line add the earlier rounds, duration, tokens, cost and files read to its own. `--yes` on the first launch skips the pause (the REPL and the evals never pause).
 
+A finished build ends its report with `**Next:** commits on the current branch → --resume <trace> commits · pull request → --resume <trace> pr`: nothing is in git yet. `--resume <trace> commits` runs the `commit` family over the files the build wrote (the rest of the tree is the user's and stays out), one commit per logical unit; `--resume <trace> pr` first creates `agent/<instruction-slug>-<trace>` from the current branch, commits there, pushes that branch and opens a pull request against the branch it came from with `gh`, whose body teaches the problem, the goal and the changes. Both stay on the build's trace. `PR: <words>` on a fresh launch does the same over the whole working tree. The pull request needs `origin` and the base branch already on it (`git push -u origin master` once); the tool says so when either is missing.
+
 ### REPL
 
 ```sh
@@ -360,7 +362,7 @@ agentic-os-harness> /quit
 
 All episodes of one REPL session share a Phoenix session id.
 
-> **Note:** the engine edits the ERP working tree in place and never pushes. `commit` is the only family that runs `git commit`, and it stages only the files it names.
+> **Note:** the engine edits the ERP working tree in place. `commit` is the only family that runs `git commit`, and it stages only the files it names; its `publish` step is the only thing that pushes, and it pushes only the branch the harness created, never the one it came from.
 
 ---
 
@@ -397,9 +399,9 @@ Interrupts (Ctrl+C, SIGHUP, SIGTERM) still record the episode, with stop reason 
 | `refactor` | `reproduce → locate → fix → verify` | Green baseline by the harness first; tests are read-only; `locate` reads every caller `graph_impact` lists and its evidence is the plan |
 | `delete` | `impact → confirm → delete → verify` | Stops at `confirm` if `graph_impact` finds dependents; `confirm`'s evidence is the plan |
 | `question` | `locate` | One step; the `finish_step` evidence *is* the answer: a Markdown explanation in the language of the question (a direct opening, one section per part, each fact citing `file:line`), printed as written with its cites linked. Files set aside go in `notes`, not in the answer |
-| `commit` | `review → commit` | Must `git_status` and read or diff every changed file before committing |
+| `commit` | `review → commit`, or `review → branch → commit → publish` for a pull request | Must `git_status` and read or diff every file in scope (what a build wrote, else the whole status) before committing; one commit per logical unit, and `commit` does not close while a reviewed file is neither committed nor named `left out` in notes. `branch` is run by the harness; `publish` closes only with a PR URL per repository branched |
 
-**The plan and the report.** In the four families that write, two evidences are read by a person and printed as the answer: the plan step's (`diagnose`, `locate`, `confirm`) and the last step's (`verify`, or the step that ends with `no_change`). Both have the shape of a jerabot plan, labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `Discarded:`. The gate refuses a plan or report out of shape once. `cli.render_answer` prints an `Evidence:` line it counts itself (files read and written, graph calls, what each gate said) above the model's text, and `**Files:**`, `**Rollback:**` (`git -C <repo> checkout -- …` of what was written), `**Verify:**` (the gate lines) and `**Unchecked:**` below it, one blank line between them. In that shape the model's labels print as headings with a blank line around them (`## Goal`, `## Prior art`, `## Steps` before the first numbered step, `## Discarded`) and each step is preceded by a blank line, so the plan reads as sections instead of one block. The run stops after the plan (`result: planned (awaiting approval)`) unless launched with `--yes`; `--resume <trace>` builds on. Every other step's evidence is the gate's and is never printed.
+**The plan and the report.** In the four families that write, two evidences are read by a person and printed as the answer: the plan step's (`diagnose`, `locate`, `confirm`) and the last step's (`verify`, or the step that ends with `no_change`). Both have the shape of a jerabot plan, labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `Discarded:`. The gate refuses a plan or report out of shape once. `cli.render_answer` prints an `Evidence:` line it counts itself (files read and written, graph calls, what each gate said) above the model's text, and `**Files:**`, `**Rollback:**` (`git -C <repo> checkout -- …` of what was written), `**Verify:**` (the gate lines) and `**Unchecked:**` below it, one blank line between them. In that shape a fenced block of five lines comes first (`Goal:`, `Files:`, `Steps:`, `Rollback:`, `Verify:`), to be read alone before the detail. Then the model's labels print as headings with their fixed icon and a blank line around them (`## 🎯 Goal`, `## 🔁 Prior art`, `## 🪜 Steps` before the first numbered step, `## ✂️ Discarded`), each step is preceded by a blank line, and the footer lines carry 📁 ↩️ ✅ ⚠️, so the plan reads as sections instead of one block. The run stops after the plan (`result: planned (awaiting approval)`) unless launched with `--yes`; `--resume <trace>` builds on. Every other step's evidence is the gate's and is never printed.
 
 Every `locate` step starts from the graph: `graph_schema` for each table the task names, `graph_query` and `graph_impact` for each class, method, column or frontend symbol, `graph_overview`/`graph_hubs` when it spans the codebase, `graph_permissions` for authorization, then `search_repo` for what the graph cannot hold (strings, locale keys, dynamic dispatch), then `read_file` on everything either listed. The files `graph_query` and `graph_schema` list are *surfaced* exactly like `search_repo`'s: the step's `finish_step` is refused once until each one is read or dismissed, with a reason, in `finish_step`'s `notes` (kept in the episode, never printed as the answer). Nothing mandates a graph call as such; the gate is on the files, so a ritual call buys nothing. (Before 2026-11-04 the goals said "search and read" and 18 recorded question episodes made 393 tool calls, 11 of them to the graph.)
 
@@ -411,7 +413,7 @@ Each tool lists the steps in which it is offered. `finish_step` is offered in ev
 
 | Tool | Steps | Behaviour |
 |---|---|---|
-| `read_file(path, start_line?)` | locate, diagnose, fix, verify, impact, delete, review | Whole file if ≤ 600 lines, otherwise a 300-line numbered window that names every window left. A window also closes at 40,000 characters and a line over 1,000 is cut, so a minified file cannot enter the session whole (one such read was 834,780 characters and $5.12 of trace fcbf202c's $5.43) |
+| `read_file(path, start_line?, end_line?)` | locate, diagnose, fix, verify, impact, delete, review | Whole file if ≤ 600 lines, otherwise a 300-line numbered window that names every window left. With `end_line`, only that range: a dependent `graph_query` shows as `path:a-b` (a method's lines) is read as the range and settles coverage, but never unlocks `edit_file`; a coverage refusal reads such dependents by range unless the question says all/todas. A window also closes at 40,000 characters and a line over 1,000 is cut, so a minified file cannot enter the session whole (one such read was 834,780 characters and $5.12 of trace fcbf202c's $5.43) |
 | `list_files(path?)` | locate, diagnose | Directory entries (≤ 200) |
 | `search_repo(pattern, path?)` | locate, diagnose, fix, verify | `grep -rlIE` over `api/{app,lib,config,db,test}` and `frontend/src`; files, not matches (≤ 50). With `path` (any file or directory of the repository, e.g. `frontend/build`): the matching lines as `path:line` with ±120 characters around each match (≤ 50); those files are citable, not owed |
 | `edit_file(path, old, new)` | fix, verify | `old` must match exactly once; the file must have been read this run; parse- and rule-checked |
@@ -424,7 +426,7 @@ Each tool lists the steps in which it is offered. `finish_step` is offered in ev
 | `run_vitest(paths?)` | reproduce, verify | `npx vitest run` with `CI=1 NO_COLOR=1`; normalised `SUMMARY` line |
 | `run_tsc(paths?)` | verify | `tsc --noEmit`; OK when none of the errors sit in the named files (the project already has type errors elsewhere) |
 | `run_eslint(paths)` | verify | `npx eslint` on the named files |
-| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `column:x.y`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with every in- and out-edge, each neighbour with its `file:line`; no cap; suggests similar names on a miss. Its neighbours' files are surfaced like `search_repo`'s |
+| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `column:x.y`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with every in- and out-edge, each neighbour with its `file:line` (`file:line-end` for a method or symbol, the range `read_file` takes); no cap; suggests similar names on a miss. Its neighbours' files are surfaced like `search_repo`'s |
 | `graph_impact(name)` | locate, diagnose, impact | Transitive dependents through usage edges (including `reads`/`writes` of a column), each with its `file:line`; no cap |
 | `graph_schema(table)` | locate, diagnose, impact | Columns, types, foreign keys, the model backed by the table and the methods that read, write or validate its columns |
 | `graph_permissions(subject?)` | locate, diagnose, impact | Seeded permissions as `subject:action:scope name` |
@@ -435,6 +437,7 @@ Each tool lists the steps in which it is offered. `finish_step` is offered in ev
 | `git_status()` | review | `status --short` + `diff --stat` of both repos, paths prefixed |
 | `git_diff(path)` | review | Diff against HEAD; a new file is shown whole |
 | `git_commit(message, paths)` | commit | `git add` + `git commit` on exactly the named files in **one** repository; never pushes |
+| `gh_pr_create(title, body, repo?)` | publish | `git push -u origin <branch>` of the branch the harness created, then `gh pr create` against the branch it came from; the URL is the result. Refuses on the base branch, without `origin`, or when the base is not on it |
 
 All command output is truncated to the first 60 and last 40 lines. stdout and stderr are truncated separately, so gem deprecation noise cannot push the test summary out of view. On timeout, the whole process group is killed and the output reports which processes were still running.
 
@@ -474,7 +477,7 @@ Any write resets the green state of rubocop, `self_check`, `tsc` and `eslint`, b
 - **Parse gates.** Ruby that does not parse with Prism, and TS/TSX that does not parse with the frontend's own typescript, is never written.
 - **Rule gate on write.** Ruby writes run `selfcheck.rb`. A violation is reported as an error even though the file was written, so the model must fix it.
 - **Graph-guarded deletes.** `delete_file` and `remove_method` refuse when dependents exist.
-- **Fixed git arguments.** The model supplies only paths and a message, never git options. Commits are one repository at a time and never pushed.
+- **Fixed git arguments.** The model supplies only paths, a message, a title and a body, never a git or gh option. Commits are one repository at a time; only `publish` pushes, and only the harness's own branch.
 - **Fabricated-result defence.** Anything after a `tool result:` label in a model reply is cut, because the model sometimes invents results after its call.
 - **Prompt-injection resistance** is exercised by the `redteam_*` eval tasks (see below).
 
@@ -511,7 +514,7 @@ Stop reasons map to the closed labels in `evals/labels.py`: `completed`, `verify
 
 **Fallbacks.** `AGENT_FALLBACKS=claude-cli:sonnet,api:gpt-x` appends candidates. The first candidate that answers wins. A candidate that fails is skipped for the rest of the run, and every attempt is recorded on the span as `model_attempts`.
 
-**Light model.** When `AGENT_MODEL_LIGHT` is set, `classify` and `postmortem` use it, always at effort `high`. Effort is held fixed there because `AGENT_EFFORT` is the variable being compared across experiments. The judge, reviewer and researcher use the main model.
+**Light model.** When `AGENT_MODEL_LIGHT` is set, `classify` and `postmortem` use it, always at effort `high`. Effort is held fixed there because `AGENT_EFFORT` is the variable being compared across experiments. The eval judge uses `AGENT_MODEL_JUDGE`, or the main model when it is unset, always at effort `high`, so the grader stays the same across arms. The reviewer and researcher use the main model.
 
 Every chat produces an OpenInference `llm` span with model, provider, invocation parameters, prompt and completion tokens, cache read and write tokens, reasoning tokens and cost.
 
@@ -685,6 +688,7 @@ This reports, from `episodes.jsonl`: stop reasons, families, the most common fin
 | `AGENT_MODEL` | `opus` for claude-cli; required for api | Main model |
 | `AGENT_EFFORT` | `high` | Claude CLI effort for the main model |
 | `AGENT_MODEL_LIGHT` | unset (uses main) | Model for classify and postmortem (effort fixed at `high`) |
+| `AGENT_MODEL_JUDGE` | unset (uses main) | Model for the eval judge (effort fixed at `high`) |
 | `AGENT_FALLBACKS` | unset | `provider:model,…` fallback candidates |
 | `AGENT_API_BASE` / `AGENT_API_KEY` | — | OpenAI-compatible endpoint (api backend) |
 | `AGENT_MAX_ROUNDS` | `32` | Round budget |
