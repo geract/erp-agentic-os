@@ -4,7 +4,14 @@ import os
 import re
 import signal
 import sys
+import time
 from pathlib import Path
+
+# Where the user's word on a plan lands while the run waits for it (wait_for_approval): var/approvals/<trace8>.
+APPROVALS = Path(__file__).resolve().parents[1] / "var" / "approvals"
+YES = {"ok", "okay", "yes", "y", "si", "sí", "dale", "adelante", "implementa", "implementar", "go", "approve", "approved",
+       "build", "procede", "va"}
+NO = {"no", "cancel", "cancela", "stop", "para", "alto"}
 
 # A file as the model cites it: the path the tools printed, or only its name ("PosTerminal.tsx").
 PATH = r"[\w-]+(?:[./][\w-]+)*\.[A-Za-z]\w*"
@@ -20,6 +27,8 @@ CODED = re.compile(rf"`((?:{PATH})?:{SPAN}(?:,\s?:?{SPAN})*)`")
 # The labels of the plan / report shape (planner.PLAN_REPORT), as the model writes them: "**Goal:**", "Discarded:".
 SECTION = re.compile(r"^\*{0,2}(Goal|Prior art|Discarded):?\*{0,2}:?\s*")
 NUMBERED = re.compile(r"\d+\.\s")
+# One fixed icon per section, the same as in the jerabot plan: a reader with ADHD finds a section by its mark.
+ICON = {"Goal": "🎯", "Prior art": "🔁", "Steps": "🪜", "Discarded": "✂️"}
 
 
 def read_paths(episode: dict) -> set[str]:
@@ -91,6 +100,28 @@ def printer(kind: str, text: str):
     print(f"[{kind}] {text}", flush=True)
 
 
+def wait_for_approval(trace_id: str) -> str | None:
+    """The user's word on the plan, read from var/approvals/<trace8> when it appears: "ok" for an approval (YES, in
+    either language), None for a refusal or when AGENT_APPROVAL_WAIT seconds pass, else the words as a plan revision.
+    The build then continues in the plan's own session: run 80f36044's build, a second process, re-read 10 of the
+    plan's files over 7 rounds before its first edit."""
+    APPROVALS.mkdir(parents=True, exist_ok=True)
+    target = APPROVALS / trace_id[:8]
+    deadline = time.monotonic() + int(os.environ.get("AGENT_APPROVAL_WAIT", "3600"))
+    while time.monotonic() < deadline:
+        if target.exists():
+            words = target.read_text().strip()
+            target.unlink()
+            lowered = words.lower().rstrip(".!")
+            if not words or lowered in YES:
+                return "ok"
+            if lowered in NO:
+                return None
+            return words
+        time.sleep(2)
+    return None
+
+
 def render_answer(episode: dict) -> str:
     # The model's own Markdown, because the answer is read in a chat that renders it, with every cite
     # a link to its line. Rebuilt here as a table per topic, an explanation read as a file index (trace
@@ -107,6 +138,13 @@ def render_answer(episode: dict) -> str:
     # Discarded as one block. Each label becomes a heading with a blank line around it, the steps get one too.
     report = "**Goal:**" in evidence
     out = [evidence_line(episode), ""]
+    if report:
+        out += summary_lines(episode, evidence) + [""]
+    if episode.get("understood"):
+        # The harness's reading of the instruction, above the plan: a wrong reading is corrected on the first
+        # plan, not the third (49125e2c → 8ed23ed6 → 3d14e304).
+        from agentic_os_harness.engine import planner
+        out += ["**Understood:** " + planner.understood_line(episode["understood"]) + "  ", ""]
     code = False
     headed = False
     for line in evidence.splitlines():
@@ -118,13 +156,13 @@ def render_answer(episode: dict) -> str:
         line = linker.link(CODED.sub(r"\1", line))
         section = SECTION.match(line) if report else None
         if section:
-            out += [""] * (out[-1] != "") + [f"## {section.group(1)}", ""]
+            out += [""] * (out[-1] != "") + [f"## {ICON[section.group(1)]} {section.group(1)}", ""]
             line = line[section.end():]
             if not line:
                 continue
         elif report and NUMBERED.match(line):
             if not headed:
-                out += [""] * (out[-1] != "") + ["## Steps"]
+                out += [""] * (out[-1] != "") + [f"## {ICON['Steps']} Steps"]
                 headed = True
             out += [""] * (out[-1] != "")
         # Two trailing spaces are a Markdown line break: with bare newlines run 45f7691c printed
@@ -141,45 +179,104 @@ def evidence_line(episode: dict) -> str:
             + ("; ".join(f"{name} {said}" for name, said in gates.items()) if gates else "none run"))
 
 
-def footer_lines(episode: dict) -> list[str]:
-    """Files, Rollback, Verify and Unchecked, computed from the episode: the model never writes a rollback command."""
-    from agentic_os_harness import layout
+def summary_lines(episode: dict, evidence: str) -> list[str]:
+    """Five lines read alone before the plan or report they sum up (jerabot SKILL.md "How the plan is drawn")."""
+    goal = next((line.split("**Goal:**", 1)[1].strip() for line in evidence.splitlines() if "**Goal:**" in line), "")
+    written = episode.get("written") or []
+    steps = sum(1 for line in evidence.splitlines() if NUMBERED.match(line))
+    return ["```", f"Goal:      {goal}", f"Files:     {len(written)} written · {len(read_only(episode))} read",
+            f"Steps:     {steps}", f"Rollback:  {rollback_text(episode)}", f"Verify:    {verify_text(episode)}", "```"]
+
+
+def read_only(episode: dict) -> list[str]:
+    written = episode.get("written") or []
+    return [p for p in (episode.get("files_read") or sorted(read_paths(episode))) if p not in written]
+
+
+def rollback_text(episode: dict) -> str:
+    """The command that undoes what the run wrote, computed from the episode: the model never writes it."""
     from agentic_os_harness.tools import git
     written = episode.get("written") or []
+    if not written:
+        return "nothing written" + (" yet" if episode.get("result") == "planned" else "")
+    commits = episode.get("commits") or []
+    if commits:
+        # Run b7162acf's commit report said `checkout -- … && rm <tests>` of a clean tree: nothing to check out, and
+        # the rm deleted two committed files. Committed, the undo is a revert, newest first.
+        found = git.repo_for(written[0])
+        repo = str(found[1]) if found else "?"
+        return f"git -C {repo} revert --no-edit {' '.join(reversed(commits))}"
     created = set(episode.get("created") or [])
-    read = [p for p in (episode.get("files_read") or sorted(read_paths(episode))) if p not in written]
+    per_repo: dict[str, list[str]] = {}
+    for path in written:
+        if path in created:
+            continue
+        found = git.repo_for(path)
+        per_repo.setdefault(str(found[1]) if found else "?", []).append(found[2] if found else path)
+    undo = [f"git -C {repo} checkout -- {' '.join(paths)}" for repo, paths in per_repo.items()]
+    undo += [f"rm {' '.join(sorted(created))}"] if created else []
+    return " && ".join(undo)
+
+
+def verify_text(episode: dict) -> str:
+    from agentic_os_harness import layout
+    if episode.get("result") == "planned":
+        return (f"after the build, the gates of what it writes: {layout.API_DIR}/ suite, rubocop and "
+                f"self_check; {layout.FRONTEND_DIR}/ tsc and eslint, vitest where installed")
+    gates = episode.get("gates") or {}
+    return "; ".join(f"{name}: {said}" for name, said in gates.items()) if gates else "no gate ran"
+
+
+def footer_lines(episode: dict) -> list[str]:
+    """Files, Rollback, Verify and Unchecked, each behind the icon its section has in the plan."""
+    from agentic_os_harness.engine.planner import WRITING_FAMILIES
+    written = episode.get("written") or []
+    read = read_only(episode)
     planned = episode.get("result") == "planned"
     files = [f"written: {', '.join(written)}"] if written else []
     files += [f"read: {', '.join(read)}"] if read else []
-    lines = ["**Files:** " + (" · ".join(files) or "none")]
-    if written:
-        per_repo: dict[str, list[str]] = {}
-        for path in written:
-            if path in created:
-                continue
-            found = git.repo_for(path)
-            per_repo.setdefault(str(found[1]) if found else "?", []).append(found[2] if found else path)
-        undo = [f"git -C {repo} checkout -- {' '.join(paths)}" for repo, paths in per_repo.items()]
-        undo += [f"rm {' '.join(sorted(created))}"] if created else []
-        lines.append("**Rollback:** `" + " && ".join(undo) + "`")
-    else:
-        lines.append("**Rollback:** nothing written" + (" yet" if planned else ""))
+    lines = ["📁 **Files:** " + (" · ".join(files) or "none")]
+    lines += item_lines(episode)
+    lines.append("↩️ **Rollback:** " + (f"`{rollback_text(episode)}`" if written else rollback_text(episode)))
     gates = episode.get("gates") or {}
-    if planned:
-        lines.append(f"**Verify:** after the build, the gates of what it writes: {layout.API_DIR}/ suite, rubocop and "
-                     f"self_check; {layout.FRONTEND_DIR}/ tsc and eslint, vitest where installed")
-    else:
-        lines.append("**Verify:** " + ("; ".join(f"{name}: {said}" for name, said in gates.items()) if gates else "no gate ran"))
+    lines.append("✅ **Verify:** " + verify_text(episode))
     unchecked = list(episode.get("unchecked") or [])
     if any("vitest is not installed" in said for said in gates.values()):
         unchecked.append("vitest is not installed: no frontend test ran")
-    if any(layout.in_frontend(p) for p in written):
-        unchecked.append("the screen was not rendered")
+    if episode.get("render_tested") is False:
+        unchecked.append("the screen was not rendered: a written view has no test that renders it")
     if episode.get("result") == "stopped":
         unchecked.append(f"stopped ({episode.get('stop_reason')})")
+    if episode.get("result") == "paused":
+        unchecked.append(f"{episode.get('stop_reason')}: continue with --resume " + episode.get("trace_id", "")[:8])
     if planned:
         unchecked.append("nothing built yet: approve with --resume " + episode.get("trace_id", "")[:8])
-    lines.append("**Unchecked:** " + ("; ".join(unchecked) if unchecked else "none"))
+    lines.append("⚠️ **Unchecked:** " + ("; ".join(unchecked) if unchecked else "none"))
+    if written and episode.get("result") == "success" and episode.get("family") in WRITING_FAMILIES:
+        # The build is done and nothing is in git: the user says which way, and the answer is the next --resume.
+        trace = episode.get("trace_id", "")[:8]
+        lines.append(f"**Next:** commits on the current branch → `--resume {trace} commits` · pull request → "
+                     f"`--resume {trace} pr`")
+    return lines
+
+
+def item_lines(episode: dict) -> list[str]:
+    """The approved plan's items: how many are done, which were deferred and why, which wait for --resume, and,
+    before the build, the budget they size (the user judges it before approving)."""
+    from agentic_os_harness.engine.budget import BASE_ROUNDS, ROUNDS_PER_ITEM, SECONDS_PER_ROUND
+    items = [i for i in episode.get("items") or [] if i.get("status") not in ("gate", "skipped")]
+    if not items:
+        return []
+    done = sum(1 for i in items if i["status"] == "done")
+    deferred = [f"{i['n']} ({i['reason']})" for i in items if i["status"] == "deferred"]
+    pending = [str(i["n"]) for i in items if i["status"] == "pending"]
+    lines = [f"**Items:** done {done}/{len(items)}" + (" · deferred: " + "; ".join(deferred) if deferred else "")]
+    if episode.get("result") == "planned":
+        rounds = BASE_ROUNDS + ROUNDS_PER_ITEM * len(items)
+        lines.append(f"**Budget:** {len(items)} items → up to {rounds} rounds, ~{round(rounds * SECONDS_PER_ROUND / 60)} min "
+                     "at the measured pace")
+    elif pending:
+        lines.append(f"**Pending:** {', '.join(pending)} — continue with `--resume {episode.get('trace_id', '')[:8]}`")
     return lines
 
 
@@ -198,6 +295,8 @@ def main():
                         help="continue the recorded episode whose trace id starts with TRACE from its first unfinished step")
     parser.add_argument("--yes", action="store_true",
                         help="build without stopping for approval after the plan step (bug, add, refactor, delete)")
+    parser.add_argument("--no-wait", action="store_true",
+                        help="end the process after the plan instead of waiting for var/approvals/<trace> (--resume builds on)")
     args = parser.parse_args()
     from agentic_os_harness.engine.loop import Engine
     if args.resume:
@@ -208,7 +307,7 @@ def main():
         instruction = " ".join(args.instruction) or previous["instruction"]
         if instruction == previous["instruction"] and all(s["status"] in ("done", "skipped") for s in previous["steps"]):
             sys.exit(f"episode {previous['trace_id'][:8]} already completed; "
-                     "pass a new instruction after --resume to continue it")
+                     "pass a new instruction after --resume to continue it (commits or pr after a build)")
     elif args.instruction:
         instruction, previous = " ".join(args.instruction), None
     else:
@@ -217,12 +316,21 @@ def main():
     # The lesson is written for the next run, and the reader was waiting on it: 13.8 s of trace fcbf202c's
     # 146.4 s passed between the last step and the answer. Deferred, it runs while the answer is read.
     engine = Engine(on_event=printer, defer_postmortem=True)
-    episode = engine.run(instruction, resume=previous, approve=args.yes)
-    printer("note", f"answer ready, trace {episode['trace_id']}")
-    print_answer(episode)
-    engine.wait()
-    print("\n" + closing_lines(episode))
-    sys.exit(0 if episode["result"] in ("success", "planned") else 1)
+    shown: list[dict] = []
+
+    def announce(episode: dict):
+        # The answer prints before the deferred lesson is waited on; a plan prints while the run waits for the
+        # approval, and the result line below it is what the log reader waits for (the process stays alive).
+        printer("note", f"answer ready, trace {episode['trace_id']}")
+        print_answer(episode)
+        engine.wait()
+        print("\n" + closing_lines(episode), flush=True)
+        shown.append(episode)
+    approval = None if args.yes or args.no_wait else wait_for_approval
+    episode = engine.run(instruction, resume=previous, approve=args.yes, approval=approval, on_planned=announce)
+    if not shown or shown[-1] is not episode:
+        announce(episode)
+    sys.exit(0 if episode["result"] in ("success", "planned", "paused") else 1)
 
 
 def closing_lines(episode: dict) -> str:
@@ -267,7 +375,7 @@ def repl():
             continue
         episode = engine.run(line)
         print_answer(episode)
-        print(f"result: {episode['result']} ({episode['stop_reason']})")
+        print(closing_lines(episode))
 
 
 if __name__ == "__main__":

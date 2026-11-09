@@ -1717,13 +1717,13 @@ def test_cli_render_answer_prints_the_models_markdown_with_linked_cites():
         "receipt.lines.create!  # api/app/models/x.rb:40",
         "```",
         "",
-        "**Files:** none",
+        "📁 **Files:** none",
         "",
-        "**Rollback:** nothing written",
+        "↩️ **Rollback:** nothing written",
         "",
-        "**Verify:** no gate ran",
+        "✅ **Verify:** no gate ran",
         "",
-        "**Unchecked:** none",
+        "⚠️ **Unchecked:** none",
     ]
     # Only the last finished step is the answer: printed one under the other as "## reproduce … ## verify",
     # trace 0d3684f7 opened with 47 unrelated suite errors and said the fix twice.
@@ -1740,27 +1740,35 @@ def test_cli_render_answer_prints_the_models_markdown_with_linked_cites():
     assert "## verify" not in lines and "wrote it" not in lines and "SUMMARY runs=3" not in lines
     # The plan / report shape reads as sections: run 6f26f9ac printed Goal, Prior art, five steps and Discarded
     # as one block of "**Goal:** …  " lines. Each label is a heading with air around it; the steps are spaced.
-    assert lines[2:9] == ["## Goal", "", "x  ", "", "## Steps", "", "1. [x.rb:4](api/app/models/x.rb#L4) - y - tsc ok  "]
-    assert lines[-7] == "**Files:** written: api/app/models/x.rb · read: api/app/models/z.rb"
-    assert lines[-5] == f"**Rollback:** `git -C {root.resolve()}/api checkout -- app/models/x.rb`", lines[-5]
+    # A plan or report opens with a five-line summary read alone before the detail (an ADHD reader: SKILL.md
+    # "How the plan is drawn"), and each section heading carries its fixed icon.
+    assert lines[2:10] == ["```", "Goal:      x", "Files:     1 written · 1 read", "Steps:     1",
+                           f"Rollback:  git -C {root.resolve()}/api checkout -- app/models/x.rb",
+                           "Verify:    run_tests: SUMMARY runs=627 failures=0 errors=0; run_rubocop: ok", "```", ""], lines[2:10]
+    assert lines[10:17] == ["## 🎯 Goal", "", "x  ", "", "## 🪜 Steps", "", "1. [x.rb:4](api/app/models/x.rb#L4) - y - tsc ok  "]
+    assert lines[-7] == "📁 **Files:** written: api/app/models/x.rb · read: api/app/models/z.rb"
+    assert lines[-5] == f"↩️ **Rollback:** `git -C {root.resolve()}/api checkout -- app/models/x.rb`", lines[-5]
     only = {**two, "files_read": ["api/app/models/x.rb"], "created": ["api/app/models/x.rb"]}
-    assert "**Files:** written: api/app/models/x.rb" in cli.render_answer(only), "run e7adf0ab printed '…x.tsnone'"
-    assert "**Rollback:** `rm api/app/models/x.rb`" in cli.render_answer(only), "a created file is deleted, not checked out"
-    assert lines[-3] == "**Verify:** run_tests: SUMMARY runs=627 failures=0 errors=0; run_rubocop: ok"
-    assert lines[-1] == "**Unchecked:** none" and lines[-2] == lines[-4] == lines[-6] == lines[-8] == ""
+    assert "📁 **Files:** written: api/app/models/x.rb" in cli.render_answer(only), "run e7adf0ab printed '…x.tsnone'"
+    assert "↩️ **Rollback:** `rm api/app/models/x.rb`" in cli.render_answer(only), "a created file is deleted, not checked out"
+    assert "Rollback:  rm api/app/models/x.rb" in cli.render_answer(only), "the summary says the same undo"
+    assert lines[-3] == "✅ **Verify:** run_tests: SUMMARY runs=627 failures=0 errors=0; run_rubocop: ok"
+    assert lines[-1] == "⚠️ **Unchecked:** none" and lines[-2] == lines[-4] == lines[-6] == lines[-8] == ""
     planned = {**two, "result": "planned", "stop_reason": "awaiting approval", "trace_id": "0d3684f705973428", "written": [],
                "gates": {}, "steps": two["steps"][:1] + [{"name": "diagnose", "status": "done", "evidence": "**Goal:** p"},
                                                           {"name": "fix", "status": "pending", "evidence": ""}]}
     lines = cli.render_answer(planned).splitlines()
-    assert lines[2:5] == ["## Goal", "", "p  "] and "**Rollback:** nothing written yet" in lines
-    assert lines[-1] == "**Unchecked:** nothing built yet: approve with --resume 0d3684f7", lines[-1]
+    assert lines[3:7] == ["Goal:      p", "Files:     0 written · 2 read", "Steps:     0", "Rollback:  nothing written yet"]
+    assert lines[10:13] == ["## 🎯 Goal", "", "p  "] and "↩️ **Rollback:** nothing written yet" in lines
+    assert lines[-1] == "⚠️ **Unchecked:** nothing built yet: approve with --resume 0d3684f7", lines[-1]
     # Both spellings of Discarded the models wrote (4dff51e8 inline after the label, 6f26f9ac as bullets below it);
     # a plan's "Prior art" and the Discarded bullets keep their text, and a paragraph between steps stays one.
     shaped = {**planned, "steps": planned["steps"][:1] + [{"name": "diagnose", "status": "done", "evidence":
               "**Goal:** g\n**Prior art:** none\n1. a\n2. b\nno suite ran.\n**Discarded:**\n- c\nDiscarded: d; e"}]}
-    assert cli.render_answer(shaped).splitlines()[2:-8] == [
-        "## Goal", "", "g  ", "", "## Prior art", "", "none  ", "", "## Steps", "", "1. a  ", "", "2. b  ", "no suite ran.  ",
-        "", "## Discarded", "", "- c  ", "", "## Discarded", "", "d; e  "]
+    assert cli.render_answer(shaped).splitlines()[5] == "Steps:     2"
+    assert cli.render_answer(shaped).splitlines()[10:-8] == [
+        "## 🎯 Goal", "", "g  ", "", "## 🔁 Prior art", "", "none  ", "", "## 🪜 Steps", "", "1. a  ", "", "2. b  ",
+        "no suite ran.  ", "", "## ✂️ Discarded", "", "- c  ", "", "## ✂️ Discarded", "", "d; e  "]
 
 
 def test_cli_render_answer_resolves_short_cites_against_the_files_the_run_read():
@@ -3648,7 +3656,7 @@ def test_the_cli_prints_the_answer_before_the_postmortem():
         def __init__(self, on_event=None, defer_postmortem=False):
             assert defer_postmortem, "the answer must not wait for the lesson"
 
-        def run(self, instruction, resume=None, approve=True):
+        def run(self, instruction, resume=None, approve=True, approval=None, on_planned=None):
             return {"trace_id": "abc", "result": "success", "stop_reason": "completed", "rounds": 1, "duration": 1.0,
                     "steps": [{"name": "locate", "evidence": "THE ANSWER"}], "trace": []}
 
@@ -3851,6 +3859,29 @@ def test_replan_names_the_plan_item_whose_test_failed():
     assert tracker.max_rounds == before + 4, "run 20261107-123610 stopped on its clock one replan from green"
 
 
+def test_the_report_prints_understood_the_items_the_budget_and_the_pending_ones():
+    from dataclasses import asdict
+    from agentic_os_harness import cli
+    items = [asdict(i) for i in planner.items(PLAN_3D14E304)]
+    understood = {"verb": "agregar", "must_not": ["no demasiadas pruebas"], "scope": ["controllers"], "all": True, "assumes": []}
+    planned = {"steps": [{"name": "locate", "status": "done", "evidence": shaped("api/app/x.rb:1")}], "result": "planned",
+               "stop_reason": "awaiting approval", "trace_id": "3d14e304abcd", "items": items, "understood": understood,
+               "written": [], "files_read": ["api/app/x.rb"]}
+    text = cli.render_answer(planned)
+    assert ("**Understood:** verb: agregar; must not: no demasiadas pruebas; scope: controllers (all of it); assumes: nothing"
+            in text), text
+    assert "**Items:** done 0/5" in text and "**Budget:** 5 items → up to 32 rounds, ~16 min at the measured pace" in text, text
+    assert "**Pending:**" not in text, "nothing is pending before the build"
+    items[0]["status"], items[1]["status"], items[1]["reason"] = "done", "deferred", "needs fixtures"
+    paused = {**planned, "result": "paused", "stop_reason": "paused (round budget spent (32); done 1/5 · pending: 3, 6, 11)",
+              "steps": planned["steps"] + [{"name": "fix", "status": "pending", "evidence": ""}]}
+    text = cli.render_answer(paused)
+    assert "**Items:** done 1/5 · deferred: 2 (needs fixtures)" in text, text
+    assert "**Pending:** 3, 6, 11 — continue with `--resume 3d14e304`" in text and "**Budget:**" not in text
+    assert ("⚠️ **Unchecked:** paused (round budget spent (32); done 1/5 · pending: 3, 6, 11): continue with --resume 3d14e304"
+            in text), text
+
+
 def _engine_for(fake):
     eng = Engine.__new__(Engine)
     eng.llm = eng.light = fake
@@ -4040,6 +4071,48 @@ def _init_repo(path: Path, branch: str = "main") -> None:
     subprocess.run(["git", "-C", str(path), "init", "-q", "-b", branch], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
+
+
+def test_erp_itself_as_the_one_repository():
+    from agentic_os_harness import cli, layout
+    from agentic_os_harness.research import corpus
+    from agentic_os_harness.tools import git
+    from evals import mutate
+    root = fake_root().resolve()
+    _init_repo(root)
+    (root / "api/app").mkdir(parents=True)
+    (root / "frontend/src").mkdir(parents=True)
+    (root / "api/app/a.rb").write_text("class A\nend\n")
+    (root / "frontend/src/c.ts").write_text("export const c = 1\n")
+    assert files.repos() == [("", root)] and layout.repos(root) == [("", root)] and mutate.repos(str(root)) == [("", root)]
+    status = git.git_status()
+    assert status.ok and "?? api/" in status.content and "?? frontend/" in status.content, status.content
+    assert git.repo_for("api/app/a.rb") == ("", root, "api/app/a.rb")
+    assert not git.git_diff("../x").ok and not git.git_commit("x", ["../x"]).ok, "resolve() keeps the tools inside the root"
+    both = git.git_commit("add both", ["api/app/a.rb", "frontend/src/c.ts"])
+    assert both.ok and both.size == 2 and "api/app/a.rb" in both.content and "frontend/src/c.ts" in both.content, both
+    assert git.git_status().content == "working tree clean"
+    (root / "api/app/a.rb").write_text("class A\n  def x\n  end\nend\n")
+    assert "+  def x" in git.git_diff("api/app/a.rb").content
+    assert "M api/app/a.rb" in git.git_status().content and " api/app/a.rb |" in git.git_status().content, "no prefix added"
+    assert mutate.status(str(root)) == [" M api/app/a.rb"]
+    sources = [c["source"] for c in corpus.commits(str(root))]
+    assert len(sources) == 1 and sources[0].startswith("commit:") and sources[0].count(":") == 1, sources
+    built = {"result": "success", "family": "bug", "written": ["api/app/a.rb"], "files_read": [], "steps": [],
+             "trace_id": "ab" * 16}
+    assert f"↩️ **Rollback:** `git -C {root} checkout -- api/app/a.rb`" in cli.footer_lines(built)
+
+
+def test_a_finished_build_offers_commits_or_a_pull_request():
+    from agentic_os_harness import cli
+    fake_root()
+    built = {"result": "success", "family": "add", "written": ["api/app/models/a.rb"], "created": ["api/app/models/a.rb"],
+             "files_read": [], "steps": [], "trace_id": "ab" * 16}
+    assert cli.footer_lines(built)[-1] == ("**Next:** commits on the current branch → `--resume abababab commits` · "
+                                           "pull request → `--resume abababab pr`")
+    for other in ({**built, "result": "planned"}, {**built, "family": "question"}, {**built, "family": "commit"},
+                  {**built, "written": []}):
+        assert not cli.footer_lines(other)[-1].startswith("**Next:**"), other
 
 
 def test_pr_or_commits_typed_after_a_build_record_only_what_it_wrote():
@@ -4657,6 +4730,40 @@ def test_a_new_frontend_file_exporting_the_same_symbol_twice_is_refused():
 # ── Run b7162acf (2026-11-08): what its report, gates and context got wrong ──────────────────────────────────────
 
 
+def test_rollback_reverts_the_commits_the_run_made():
+    # The commit run's report printed `git checkout -- … && rm <tests>` for a clean tree: nothing to check out,
+    # and the rm deleted two committed test files while the commits stayed.
+    from agentic_os_harness import cli
+    from agentic_os_harness.tools.format import ToolResult
+    root = fake_root()
+    (root / ".git").mkdir()
+    (root / "api").mkdir()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    eng._refresh_commits = lambda: None
+    tracker = BudgetTracker()
+    eng._track("git_commit", {"message": "m", "paths": ["api/a.rb"]},
+               ToolResult(True, "4ce98a8 Add route\n api/a.rb | 1 +", size=1), tracker)
+    eng._track("git_commit", {"message": "n", "paths": ["api/b.rb"]},
+               ToolResult(True, "edf98d6 Add service\n api/b.rb | 1 +", size=1), tracker)
+    assert tracker.commit_shas == ["4ce98a8", "edf98d6"]
+    episode = {"written": ["api/a.rb", "api/b.rb"], "created": ["api/b.rb"], "commits": ["4ce98a8", "edf98d6"],
+               "result": "success"}
+    repo = root.resolve()  # macOS: /var/folders is /private/var/folders once resolved
+    assert cli.rollback_text(episode) == f"git -C {repo} revert --no-edit edf98d6 4ce98a8", cli.rollback_text(episode)
+    episode["commits"] = []
+    assert cli.rollback_text(episode) == f"git -C {repo} checkout -- api/a.rb && rm api/b.rb"
+
+    class Fake:
+        tokens_in = tokens_cached = tokens_out = 0
+        cost_usd = 0.0
+    eng.llm = eng.light = Fake()
+    eng.defer_postmortem = False
+    with _Patched():
+        recorded = eng._episode("commits", "commit", [], "completed", tracker, 0, [], prior={"commits": ["aaa1111"]})
+    assert recorded["commits"] == ["aaa1111", "4ce98a8", "edf98d6"], "the resumed run's commits travel with this run's"
+
+
 def test_a_plan_item_marked_archivo_nuevo_targets_only_the_new_file():
     # b7162acf's items 3 and 7 said "(archivo nuevo, patrón de <test>:5-21 …)": NEW_MARK wanted "(nuevo" right after
     # the path, so the pattern test became a second target and both items stayed pending through four green runs.
@@ -4886,6 +4993,106 @@ def test_labels_cover_the_gates_step_and_the_render_gate():
     from evals import labels
     assert labels.outcome("gates red") == "gates_red"
     assert labels.gate("render test for frontend/src/views/x.tsx missing") == "render_test_missing"
+
+
+def test_the_gates_step_runs_every_gate_of_the_written_code_bases_itself():
+    # b7162acf's verify: the model made 12 gate calls in two passes and 7 chat rounds; rubocop ran on 2 of 3 .rb files.
+    from agentic_os_harness.reflect import review
+    from agentic_os_harness.tools.format import ToolResult
+    root = fake_root()
+    (root / "frontend/node_modules/.bin").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin/vitest").write_text("")
+    plan = planner.build_plan("add")
+    assert [s.name for s in plan.steps] == ["locate", "fix", "gates", "report"] and plan.steps[2].auto and plan.steps[3].auto
+    assert [s.name for s in planner.build_plan("bug").steps] == ["reproduce", "diagnose", "fix", "gates", "report"]
+    assert [s.name for s in planner.build_plan("delete").steps] == ["impact", "confirm", "delete", "gates", "report"]
+    canned = {"run_tests": ToolResult(True, "SUMMARY runs=628 failures=0 errors=0"),
+              "run_rubocop": ToolResult(True, "3 files inspected, no offenses detected"),
+              "self_check": ToolResult(True, "OK"),
+              "run_vitest": ToolResult(True, "SUMMARY runs=66 failures=0 errors=0"),
+              "run_tsc": ToolResult(True, "71 type errors in the project, 0 in the given files"),
+              "run_eslint": ToolResult(True, "")}
+    calls = []
+    real_dispatch, real_findings = registry.dispatch, review.findings
+
+    def dispatch(name, args, step, llm=None):
+        calls.append((name, args.get("paths"), step))
+        return canned[name]
+    registry.dispatch = dispatch
+    review.findings = lambda llm, family, bundle: [{"category": "typo", "file": "x", "line": 1, "inherited": False,
+                                                    "description": "d"}]
+    os.environ.pop("AGENT_REVIEW", None)
+    try:
+        eng = _engine_for(None)
+        tracker = BudgetTracker()
+        for path in ("api/config/routes.rb", "api/app/controllers/x_controller.rb", "api/test/requests/x_test.rb",
+                     "frontend/src/services/S.ts", "frontend/src/services/__tests__/S.test.ts"):
+            tracker.note_write(path, created=path.endswith("_test.rb") or path.endswith(".test.ts"))
+        history = []
+        gates = plan.steps[2]
+        assert eng._run_auto(gates, history, tracker, plan) == "done"
+        by_name = {name: (paths, step) for name, paths, step in calls}
+        assert by_name["run_tests"] == (None, "gates") and by_name["run_vitest"] == (None, "gates")
+        assert by_name["run_rubocop"][0] == ["api/app/controllers/x_controller.rb", "api/config/routes.rb",
+                                             "api/test/requests/x_test.rb"], "every .rb written, not the model's pick"
+        assert by_name["self_check"][0] == ["api/app/controllers/x_controller.rb"]
+        assert by_name["run_tsc"][0] == by_name["run_eslint"][0] == ["frontend/src/services/S.ts",
+                                                                     "frontend/src/services/__tests__/S.test.ts"]
+        assert tracker.rubocop_ok and tracker.selfcheck_ok and tracker.tsc_ok and tracker.eslint_ok
+        assert tracker.review_at == tracker.writes and tracker.review[0]["category"] == "typo"
+        assert history[0]["role"] == "assistant" and {m["name"] for m in history[1:]} == set(canned)
+        assert "rails: SUMMARY runs=628 failures=0 errors=0" in gates.evidence and "review: 1 findings" in gates.evidence
+        # The report is the harness's: the plan's Goal, the items with fix's line for each, the review, Discarded.
+        plan.steps[0].evidence = "**Goal:** buscar en todos\n**Prior art:** none\n1. api/config/routes.rb — ruta\n" \
+                                 "2. frontend/src/services/S.ts — cliente\nDiscarded: nada más"
+        plan.items = planner.items(plan.steps[0].evidence, "add")
+        plan.steps[1].evidence = "1. api/config/routes.rb:131 - GET /v1/stocks\n2. frontend/src/services/S.ts:12 - apiSearch"
+        planner.refresh_items(plan, tracker)
+        assert eng._run_auto(plan.steps[3], history, tracker, plan) == "done"
+        report = plan.steps[3].evidence
+        assert report.startswith("**Goal:** buscar en todos\n**Prior art:** none\n"), report
+        assert "1. api/config/routes.rb — ruta - done: api/config/routes.rb:131 - GET /v1/stocks" in report, report
+        assert "Review: 0 finding(s) sent back to fix; last pass 1 finding(s); [typo] x:1 - d" in report, report
+        assert report.endswith("Discarded: nada más"), report
+        from agentic_os_harness import cli
+        rendered = cli.render_answer({"steps": [{"name": "report", "status": "done", "evidence": report}], "trace": [],
+                                      "written": sorted(tracker.written), "files_read": [], "gates": {}, "items": []})
+        assert "## 🎯 Goal" in rendered and "## 🪜 Steps" in rendered and "## ✂️ Discarded" in rendered, rendered
+        # A red suite: the step fails as "gates red" and replan sends the run back to fix.
+        red = BudgetTracker()
+        red.note_write("api/app/models/p.rb")
+        canned["run_tests"] = ToolResult(False, "Failure:\nPTest#test_x [test/models/p_test.rb:9]\nboom\n"
+                                                "SUMMARY runs=628 failures=1 errors=0", error="the suite is red")
+        plan2 = planner.build_plan("add")
+        plan2.items = planner.items("1. api/app/models/p.rb:3 — guard\n", "add")
+        gates2 = plan2.steps[2]
+        assert eng._run_auto(gates2, [], red, plan2) == "gates red"
+        from agentic_os_harness.engine import replan
+        assert replan.replan(plan2, gates2, red, "gates red") == "fix"
+        assert [s.status for s in plan2.steps] == ["pending", "pending", "pending", "pending"]
+        assert "gates red" in plan2.steps[1].evidence and "p_test.rb" in plan2.steps[1].evidence
+        # A gate the model's verify used to be refused with is the step's verdict now, and so is a blocking finding.
+        os.environ["AGENT_BASELINE_RUNS"] = "627"
+        os.environ["AGENT_FRONTEND_BASELINE_RUNS"] = "65"
+        stale = BudgetTracker()
+        stale.note_write("api/app/models/p.rb")
+        canned["run_tests"] = ToolResult(True, "SUMMARY runs=627 failures=0 errors=0")  # no new test
+        outcome = eng._run_auto(planner.build_plan("add").steps[2], [], stale, plan2)
+        assert outcome.startswith("gates failed: the last test run has 627 runs"), outcome
+        review.findings = lambda llm, family, bundle: [{"category": "bug_risk", "file": "api/app/models/p.rb", "line": 3,
+                                                        "inherited": False, "description": "nil"}]
+        canned["run_tests"] = ToolResult(True, "SUMMARY runs=628 failures=0 errors=0")
+        found = BudgetTracker()
+        found.note_write("api/app/models/p.rb")
+        plan3 = planner.build_plan("add")
+        history3 = []
+        assert eng._run_auto(plan3.steps[2], history3, found, plan3) == "review findings: [bug_risk] api/app/models/p.rb:3 - nil"
+        assert replan.replan(plan3, plan3.steps[2], found, "review findings: nil", history3) == "fix"
+        assert history3[-1]["role"] == "user" and "The gates step found: review findings: nil" in history3[-1]["content"]
+    finally:
+        registry.dispatch, review.findings = real_dispatch, real_findings
+        os.environ.pop("AGENT_BASELINE_RUNS", None)
+        os.environ.pop("AGENT_FRONTEND_BASELINE_RUNS", None)
 
 
 def test_the_report_is_the_harness_s_and_the_plan_still_names_its_gates():
@@ -5232,6 +5439,25 @@ def test_commit_groups_check_every_file_lands_in_exactly_one_group():
                                  scope) == (None, "api/config/routes.rb appears in two groups")
     assert planner.commit_groups({"groups": [{"message": "x", "paths": scope + ["api/x.rb"]}]}, scope) == \
         (None, "api/x.rb is not among the files to commit")
+
+
+def test_wait_for_approval_reads_the_users_word_from_the_approvals_file():
+    from agentic_os_harness import cli
+    real = cli.APPROVALS
+    cli.APPROVALS = Path(tempfile.mkdtemp()) / "approvals"
+    os.environ["AGENT_APPROVAL_WAIT"] = "0"
+    try:
+        assert cli.wait_for_approval("abcdef0123456789") is None, "no file within the wait: the run ends as planned"
+        assert cli.APPROVALS.is_dir(), "the wait creates the directory the user writes into"
+        for word, expected in (("ok", "ok"), ("Implementa\n", "ok"), ("dale", "ok"), ("", "ok"), ("no", None),
+                               ("faltan los tests de la API", "faltan los tests de la API")):
+            (cli.APPROVALS / "abcdef01").write_text(word)
+            os.environ["AGENT_APPROVAL_WAIT"] = "5"
+            assert cli.wait_for_approval("abcdef0123456789") == expected, word
+            assert not (cli.APPROVALS / "abcdef01").exists(), "the word is consumed"
+    finally:
+        cli.APPROVALS = real
+        os.environ.pop("AGENT_APPROVAL_WAIT", None)
 
 
 def test_the_approved_plan_builds_on_in_the_same_run_and_session():
