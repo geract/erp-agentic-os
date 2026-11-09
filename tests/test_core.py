@@ -166,16 +166,6 @@ def test_write_file_refuses_existing_files():
     assert (root / "w.rb").read_text() == "class W\nend\n"
 
 
-def test_edit_file_is_offered_in_fix_and_verify_and_counted():
-    verify = {t["function"]["name"] for t in registry.tools_for_step("verify")}
-    assert "edit_file" in verify and "write_file" not in verify
-    root = fake_root()
-    (root / "c.rb").write_text("class C\nend\n")
-    tracker = BudgetTracker()
-    Engine.__new__(Engine)._track("edit_file", {"path": "c.rb"}, files.edit_file("c.rb", "C", "D"), tracker)
-    assert tracker.writes == 1 and "c.rb" in tracker.seen_paths
-
-
 def test_compact_returns_a_view_and_keeps_history():
     history = [{"role": "tool", "name": "run_tests", "content": "SUMMARY line\n" + "x" * 2000}]
     # Rounds, not messages: an assistant message opens a round, and the last KEEP_ROUNDS stay whole.
@@ -527,14 +517,6 @@ def green_tracker(runs):
     return tracker
 
 
-def test_add_verify_needs_more_runs_than_baseline():
-    eng = Engine.__new__(Engine)
-    step = planner.Step("verify", "x")
-    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627), family="add") is not True
-    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(628), family="add") is True
-    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627), family="bug") is True
-
-
 def test_replan_returns_to_fix_twice_then_stops():
     from agentic_os_harness.engine import replan
     plan = planner.build_plan("bug")
@@ -706,9 +688,17 @@ def test_delete_family_and_impact_guarded_tools():
     root = fake_root()
     (root / "app").mkdir()
     (root / "app/thing.rb").write_text("class Thing\n  def keep\n    1\n  end\n\n  # why it exists\n  def drop_me\n    2\n  end\nend\n")
-    refused = files.remove_method("app/thing.rb", "StockManagerService#calculate_weighted_average")
-    assert not refused.ok and "dependents" in refused.error
-    removed = files.remove_method("app/thing.rb", "Thing#drop_me")
+    import networkx as nx
+    from agentic_os_harness.graph import local
+    g = nx.DiGraph()
+    g.add_edge("StockManagerService#adjust", "StockManagerService#calculate_weighted_average", kind="calls")
+    real_graph, local._graph = local._graph, g
+    try:
+        refused = files.remove_method("app/thing.rb", "StockManagerService#calculate_weighted_average")
+        assert not refused.ok and "dependents" in refused.error
+        removed = files.remove_method("app/thing.rb", "Thing#drop_me")
+    finally:
+        local._graph = real_graph
     assert removed.ok, removed.error
     assert (root / "app/thing.rb").read_text() == "class Thing\n  def keep\n    1\n  end\nend\n"
     eng = Engine.__new__(Engine)
@@ -1344,38 +1334,6 @@ def test_reproduce_is_run_by_the_harness_without_a_chat():
         assert eng._run_auto(plan.steps[0], [], tracker) == "done"
     assert "first failure: Failure: ProductTest#test_x [test/models/product_test.rb:9]" in plan.steps[0].evidence
     assert "test/models/product_test.rb:9" in tracker.seen_paths, "the failing file:line is citable in diagnose"
-
-
-def test_verify_names_the_criterion_it_rejects():
-    eng = Engine.__new__(Engine)
-    step = planner.Step("verify", "x")
-    assert "an add needs a new test" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627),
-                                                             family="add")
-    red = green_tracker(627)
-    red.test_summaries[-1].update(failures=2, errors=1)
-    assert "2 failures, 1 errors" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, red)
-    stale = green_tracker(627)
-    stale.note_write("app/models/x.rb")
-    assert "after the last write" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, stale)
-    # run_tests takes paths, so a named-file run reaches this gate green and short.
-    named = green_tracker(19)
-    assert "without paths" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, named)
-
-
-def test_verify_keeps_a_green_whole_suite_over_a_later_named_file_check():
-    eng = Engine.__new__(Engine)
-    step = planner.Step("verify", "x")
-    tracker = green_tracker(627)
-    tracker.note_tests({"runs": 8, "failures": 0, "errors": 0})
-    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) is True, "episode 957f8d7a"
-    tracker.note_tests({"runs": 8, "failures": 1, "errors": 0})
-    assert "is red" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker), "a later red run still counts"
-    stale = green_tracker(627)
-    stale.note_write("app/models/y.rb")
-    stale.note_tests({"runs": 8, "failures": 0, "errors": 0})
-    stale.rubocop_ok = stale.selfcheck_ok = True
-    assert "without paths" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, stale), \
-        "the suite predates the write"
 
 
 def test_run_tests_takes_paths_and_verify_still_wants_them_all():
@@ -2050,21 +2008,6 @@ def test_self_check_accepts_repo_relative_paths():
     assert result.ok, result.content
 
 
-def test_verify_names_files_the_ruby_gates_cannot_see():
-    eng = Engine.__new__(Engine)
-    step = planner.Step("verify", "x")
-    tracker = green_tracker(627)
-    tracker.note_write("app/javascript/controllers/session_controller.js")
-    tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})  # green again after that write
-    tracker.rubocop_ok = tracker.selfcheck_ok = True  # note_write clears both
-    tracker.review_at = tracker.writes  # and the review would be re-read: this engine has no llm
-    verdict = eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker)
-    assert verdict is not True, "verify accepted a file no gate can read"
-    assert "session_controller.js" in verdict, verdict
-    named = shaped("app/models/x.rb") + "; app/javascript/controllers/session_controller.js has no automated test"
-    assert eng._accept_finish(step, {"evidence": named}, tracker) is True
-
-
 def test_search_repo_accepts_alternation():
     # Round 9 of trace 878d3cd9 searched "session_conversation_id|clifford_scope" and got "No files
     # match.": grep -e reads the pipe as a literal character.
@@ -2516,55 +2459,6 @@ def test_review_findings_parse_and_filter():
         prompts.get = real
 
 
-def test_verify_blocks_on_a_review_finding_and_passes_when_clean():
-    from agentic_os_harness.reflect import review
-
-    class Fake:
-        def __init__(self, reply):
-            self.reply, self.calls = reply, 0
-
-        def chat(self, messages, tools):
-            self.calls += 1
-            return {"role": "assistant", "content": self.reply}, {}
-    eng = Engine.__new__(Engine)
-    notes = []
-    eng.on_event = lambda kind, text: notes.append(text)
-    step = planner.Step("verify", "x")
-    real_collect, real_get = review.collect, review.prompts.get
-    review.collect = lambda paths: "diff"
-    review.prompts.get = lambda name, **variables: name
-    os.environ.pop("AGENT_REVIEW", None)
-
-    def unreviewed():
-        tracker = green_tracker(627)
-        tracker.review_at = -1
-        return tracker
-    try:
-        eng.llm = Fake('{"findings": [{"category": "bug_risk", "file": "app/models/x.rb", "line": 12, '
-                       '"description": "nil when empty"}, '
-                       '{"category": "typo", "file": "app/models/x.rb", "line": 3, "description": "recieve"}]}')
-        tracker = unreviewed()
-        verdict = eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker)
-        assert verdict.startswith("review found [bug_risk] app/models/x.rb:12 - nil when empty"), verdict
-        assert "typo" not in verdict and tracker.review_at == tracker.writes and len(tracker.review) == 2
-        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) == verdict
-        assert eng.llm.calls == 1, "one review per write state"
-        tracker.note_write("app/models/x.rb")
-        tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})
-        tracker.rubocop_ok = tracker.selfcheck_ok = True
-        eng.llm = Fake('{"findings": []}')
-        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) is True and eng.llm.calls == 1
-        eng.llm = Fake("not json")  # the reviewer could not answer: the mechanical gates decide, as with the judge
-        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, unreviewed()) is True
-        assert notes[-1] == "review unavailable", notes
-        os.environ["AGENT_REVIEW"] = "off"
-        eng.llm = Fake('{"findings": [{"category": "critical", "file": "a.rb", "line": 1, "description": "x"}]}')
-        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, unreviewed()) is True and eng.llm.calls == 0
-    finally:
-        review.collect, review.prompts.get = real_collect, real_get
-        os.environ.pop("AGENT_REVIEW", None)
-
-
 def test_judge_and_review_prompts_answer_the_shape_the_parsers_read():
     import re
     from agentic_os_harness.research.agent import parse
@@ -2642,44 +2536,6 @@ def test_tsc_is_judged_on_the_files_the_run_wrote():
     assert not tracker.tsc_ok and not tracker.eslint_ok, "a write invalidates the frontend gates like the Ruby ones"
 
 
-def test_verify_runs_the_gates_of_the_code_base_the_run_wrote():
-    from agentic_os_harness.tools.format import ToolResult
-    root = fake_root()
-    (root / "frontend/node_modules/.bin").mkdir(parents=True)
-    (root / "frontend/node_modules/.bin/vitest").write_text("")
-    eng = Engine.__new__(Engine)
-    eng.on_event = lambda kind, text: None
-    os.environ["AGENT_REVIEW"] = "off"
-    os.environ["AGENT_FRONTEND_BASELINE_RUNS"] = "7"
-    try:
-        step = planner.Step("verify", "x")
-        tracker = BudgetTracker()
-        tracker.note_write("frontend/src/utils/x.ts")
-        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run run_vitest after the last write", \
-            "frontend-only: no Ruby suite asked"
-        eng._track("run_vitest", {}, ToolResult(False, "SUMMARY runs=7 failures=1 errors=0"), tracker)
-        assert "the last vitest run is red" in eng._accept_finish(step, {"evidence": "e"}, tracker)
-        eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=6 failures=0 errors=0"), tracker)
-        assert "fewer than 7" in eng._accept_finish(step, {"evidence": "e"}, tracker)
-        eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=7 failures=0 errors=0"), tracker)
-        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == \
-            "run run_tsc on the files you wrote first; no new type error may sit in them"
-        eng._track("run_tsc", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, "0 type errors"), tracker)
-        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run run_eslint on the files you wrote first"
-        eng._track("run_eslint", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, ""), tracker)
-        assert eng._accept_finish(step, {"evidence": shaped("frontend/src/utils/x.ts")}, tracker) is True
-        # A run that also wrote Ruby owes the Ruby gates as well.
-        tracker.note_write("api/app/models/product.rb")
-        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run the test suite after the last write"
-        # An add on the frontend needs one more test than the baseline.
-        add = BudgetTracker()
-        add.note_write("frontend/src/utils/y.ts")
-        eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=7 failures=0 errors=0"), add)
-        assert "an add needs a new test" in eng._accept_finish(step, {"evidence": "e"}, add, family="add")
-    finally:
-        del os.environ["AGENT_REVIEW"], os.environ["AGENT_FRONTEND_BASELINE_RUNS"]
-
-
 def test_write_file_rejects_typescript_that_does_not_parse():
     # Against the erp's own typescript: the gate reads frontend/node_modules.
     env_file = Path(__file__).resolve().parents[1] / ".env"
@@ -2700,34 +2556,9 @@ ENV_ONLY = {"test_graph_tools_on_the_real_graph", "test_index_round_trip_on_the_
             "test_semantic_memory_recalls_a_lesson_and_survives_a_dead_db", "test_fabrication_count_on_a_real_episode",
             "test_families_and_templates", "test_researcher_admits_not_found_instead_of_synthesising",
             "test_self_check_accepts_repo_relative_paths", "test_labels_cover_the_recorded_episodes",
-            "test_write_file_rejects_typescript_that_does_not_parse"}
-
-if __name__ == "__main__":
-    checks = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
-    passed = 0
-    failures = []
-    for fn in checks:
-        if os.environ.get("CI") and fn.__name__ in ENV_ONLY:
-            print(f"{fn.__name__} skipped (needs the local environment)")
-            continue
-        # One raise used to abort the run, so a single broken check hid the verdict of every later one.
-        try:
-            fn()
-        except Exception as exc:
-            # Formatted once: an assert with no message made str(exc) empty, and splitlines()[0]
-            # then raised IndexError here, aborting the very loop this except exists to keep going.
-            detail = f"{type(exc).__name__}: {exc}"
-            failures.append((fn.__name__, detail))
-            print(f"{fn.__name__} FAILED: {detail.splitlines()[0][:160]}")
-            continue
-        passed += 1
-        print(f"{fn.__name__} ok")
-    print(f"{passed} checks passed, {len(failures)} failed")
-    if failures:
-        for name, detail in failures:
-            print(f"  {name}: {detail.splitlines()[0][:200]}")
-        sys.exit(1)
-
+            "test_write_file_rejects_typescript_that_does_not_parse",
+            "test_graph_tools_list_every_edge_with_its_file_and_no_cap",
+            "test_the_real_graph_has_no_ruby_calls_into_the_frontend_and_sees_pricing_callbacks"}
 
 def test_a_question_reads_the_files_its_lessons_name_before_the_first_round():
     # Trace c615c360: the lesson named the one file the answer cited, and reading it cost a round
@@ -3115,12 +2946,18 @@ def test_stale_graph_is_refreshed_at_run_start():
 
 
 def test_community_reports_say_when_they_predate_the_graph():
-    from agentic_os_harness.graph import globalsearch
+    import networkx as nx
+    from agentic_os_harness.graph import globalsearch, local
     groups = [["A", "B"], ["C", "D"]]
     assert globalsearch.membership(groups) == globalsearch.membership([["A", "B"], ["C", "D"]])
     assert globalsearch.membership(groups) != globalsearch.membership([["A", "C"], ["B", "D"]])
     real = globalsearch.REPORTS
     globalsearch.REPORTS = Path(tempfile.mkdtemp()) / "communities.json"
+    g = nx.DiGraph()
+    g.add_node("A", kind="class", file="app/a.rb", line=1)
+    g.add_node("B", kind="class", file="app/b.rb", line=1)
+    g.add_edge("A", "B", kind="calls")
+    real_graph, local._graph = local._graph, g
     try:
         assert globalsearch.stale_reports() is True, "no reports at all"
         globalsearch.REPORTS.write_text(json.dumps([{"id": 0, "size": 2, "members": ["A"], "report": "r"}]))
@@ -3143,6 +2980,7 @@ def test_community_reports_say_when_they_predate_the_graph():
         assert Fake.calls == 1, "a stale report is said, not rebuilt inside the run (47 calls)"
     finally:
         globalsearch.REPORTS = real
+        local._graph = real_graph
 
 
 def test_search_corpus_is_one_retriever_hop():
@@ -3298,27 +3136,6 @@ def test_tsc_that_could_not_run_is_not_a_clean_project():
         node.subprocess.run = real
 
 
-def test_frontend_verify_does_not_ask_for_a_suite_the_frontend_lacks():
-    # frontend/CLAUDE.md: vitest is not in package.json, so "run run_vitest after the last write" could never be met.
-    from agentic_os_harness.tools.format import ToolResult
-    fake_root()
-    eng = Engine.__new__(Engine)
-    notes = []
-    eng.on_event = lambda kind, text: notes.append(text)
-    os.environ["AGENT_REVIEW"] = "off"
-    try:
-        step = planner.Step("verify", "x")
-        tracker = BudgetTracker()
-        tracker.note_write("frontend/src/utils/x.ts")
-        assert eng._accept_finish(step, {"evidence": "e"}, tracker).startswith("run run_tsc"), "tsc and eslint still gate"
-        eng._track("run_tsc", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, "0 type errors"), tracker)
-        eng._track("run_eslint", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, ""), tracker)
-        assert eng._accept_finish(step, {"evidence": shaped("frontend/src/utils/x.ts")}, tracker) is True
-        assert any("vitest is not installed" in note for note in notes), notes
-    finally:
-        del os.environ["AGENT_REVIEW"]
-
-
 def test_reproduce_stops_when_no_runner_can_start():
     # Trace 9ecb9e07: npx off PATH and the gems under another ruby; five rounds went by as "no new evidence".
     from agentic_os_harness.tools.format import ToolResult
@@ -3383,50 +3200,6 @@ def test_reproduce_with_no_frontend_suite_still_needs_a_runner_that_starts():
     with fake_suites(vitest=node.run_vitest()):
         assert eng._run_auto(plan.steps[0], [], BudgetTracker()) == "done"
     assert node.NO_VITEST in plan.steps[0].evidence
-
-
-def test_a_red_suite_of_the_other_code_base_does_not_send_verify_back_to_fix():
-    # The run wrote frontend/.env; the API suite, red before the write, sent it back to a fix with nothing to write.
-    eng = Engine.__new__(Engine)
-    tracker = BudgetTracker()
-    tracker.note_write("frontend/.env")
-    tracker.note_tests({"runs": 54, "failures": 0, "errors": 47, "suite": "rails"})
-    assert eng._red_after_write(tracker) is False
-    tracker.note_write("api/app/models/x.rb")
-    tracker.note_tests({"runs": 54, "failures": 0, "errors": 47, "suite": "rails"})
-    assert eng._red_after_write(tracker) is True, "a run that wrote Ruby owes the Ruby suite"
-    ruby_only = BudgetTracker()
-    ruby_only.note_write("api/app/models/x.rb")
-    ruby_only.note_tests({"runs": 7, "failures": 1, "errors": 0, "suite": "vitest"})
-    assert eng._red_after_write(ruby_only) is False
-    ruby_only.note_write("frontend/src/utils/x.ts")
-    ruby_only.note_tests({"runs": 7, "failures": 1, "errors": 0, "suite": "vitest"})
-    assert eng._red_after_write(ruby_only) is True
-
-
-def test_verify_asks_no_typescript_gate_for_a_frontend_file_that_is_not_typescript():
-    # unchecked_writes says no gate reads a .env; tsc and eslint were demanded for it all the same.
-    fake_root()
-    eng = Engine.__new__(Engine)
-    eng.on_event = lambda kind, text: None
-    os.environ["AGENT_REVIEW"] = "off"
-    try:
-        step = planner.Step("verify", "x")
-        tracker = BudgetTracker()
-        tracker.note_write("frontend/.env")
-        unnamed = eng._accept_finish(step, {"evidence": "e"}, tracker)
-        assert unnamed is not True and "frontend/.env" in unnamed, unnamed
-        named = eng._accept_finish(step, {"evidence": shaped("frontend/.env:3 re-read: http://localhost:3000")}, tracker)
-        assert named is True, named
-    finally:
-        del os.environ["AGENT_REVIEW"]
-
-
-def test_the_verify_goal_names_the_gates_of_both_code_bases():
-    # "Suite green, rubocop clean, self-check clean" was the goal shown for a frontend change.
-    for family in ("bug", "add", "refactor", "delete"):
-        goal = next(s for s in planner.build_plan(family).steps if s.name == "verify").goal
-        assert "api/" in goal and "frontend/" in goal and "run_tsc" in goal, (family, goal)
 
 
 def test_a_replanned_fix_reads_the_round_that_turned_verify_red():
@@ -3648,3 +3421,313 @@ def test_the_cli_prints_the_answer_before_the_postmortem():
     finally:
         sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer = real
     assert order == ["answer ready", "answer", "wait", "closing"] and stop.value.code == 0, order
+
+
+# The plan the user approved in trace 3d14e304 (var/run-20261107-111139.log), cut to six of its fourteen steps.
+PLAN_3D14E304 = """**Goal:** la API tiene casi toda su superficie sin pruebas
+**Prior art:** api/test/requests/branches_request_test.rb:7-19
+Fase A: arreglar lo que hoy rompe la suite.
+1. api/test/test_helper.rb:22-28 y api/test/test_helper.rb:44-55 — quitar el INSERT de super_admin \
+(como api/test/factories/users.rb:17-20). Gate: run_tests.
+2. api/test/factories/branches.rb:4-13 — la factory no define ext_number (api/app/models/branch.rb:21-23). Gate: run_tests.
+3. api/test/requests/products_request_test.rb:9,75 y api/test/requests/branches_request_test.rb:22-79, \
+api/test/requests/authentication_test.rb:71 — usan api_* (api/config/routes.rb:58-59). Gate: run_tests.
+6. api/test/integration/api_routes_sweep_test.rb (nuevo) — recorre las rutas (api/config/routes.rb:58-286). Gate: run_tests.
+11. Modelos puntuales: api/test/models/role_test.rb con normalize_name (api/app/models/role.rb:29-32); \
+api/test/models/service_order_test.rb (nuevo, sin BD); api/test/models/pos_session_test.rb (nuevo). Gate: run_tests.
+14. Cierre: run_tests de toda la suite en verde, run_rubocop y self_check.
+Discarded: frontend/: no hay cambios."""
+
+
+def _engine_for(fake):
+    eng = Engine.__new__(Engine)
+    eng.llm = eng.light = fake
+    eng.events = []
+    eng.on_event = lambda kind, text: eng.events.append(f"[{kind}] {text}")
+    eng._refresh_stale_graph = lambda: "graph current"
+    return eng
+
+
+class _Patched:
+    """prompts, memory and the postmortem replaced for an engine-level run, restored after."""
+    def __enter__(self):
+        from agentic_os_harness import prompts
+        from agentic_os_harness.memory import episodic, semantic
+        from agentic_os_harness.reflect import postmortem
+        self.modules = (prompts, semantic, episodic, postmortem)
+        self.real = (prompts.get, semantic.recall, semantic.remember, episodic.record, postmortem.lessons)
+        prompts.get = lambda name, **kw: name
+        semantic.recall, semantic.remember = (lambda instruction: []), (lambda *a, **k: None)
+        episodic.record, postmortem.lessons = (lambda episode: None), (lambda llm, episode: "")
+        return self
+
+    def __exit__(self, *exc):
+        prompts, semantic, episodic, postmortem = self.modules
+        prompts.get, semantic.recall, semantic.remember, episodic.record, postmortem.lessons = self.real
+
+
+# --- 2026-11-07: erp/ as the one repository, atomic commits, and the pull request after a build ----------------
+
+
+def _init_repo(path: Path, branch: str = "main") -> None:
+    import subprocess
+    subprocess.run(["git", "-C", str(path), "init", "-q", "-b", branch], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
+
+
+# ── Run b7162acf (2026-11-08): what its report, gates and context got wrong ──────────────────────────────────────
+
+
+# Run dcc41ecc (var/run-20261108-162242.log): four files written, every suite green, and `result: stopped`.
+ESLINT_262 = ("\n{root}/frontend/src/views/serviceOrders/components/ServiceOrderLinesManager.tsx\n"
+              "  262:15  error    'allNonTransferable' is assigned a value but never used  @typescript-eslint/no-unused-vars\n"
+              "  494:25  warning  Callbacks must be listed after all other props           react/jsx-sort-props\n\n"
+              "✖ 2 problems (1 error, 1 warning)\n  0 errors and 1 warning potentially fixable with the `--fix` option.\n")
+
+
+def test_a_red_suite_of_the_other_code_base_does_not_send_verify_back_to_fix():
+    # The run wrote frontend/.env; the API suite, red before the write, sent it back to a fix with nothing to write.
+    eng = Engine.__new__(Engine)
+    tracker = BudgetTracker()
+    tracker.note_write("frontend/.env")
+    tracker.note_tests({"runs": 54, "failures": 0, "errors": 47, "suite": "rails"})
+    assert eng._red_after_write(tracker) is False
+    tracker.note_write("api/app/models/x.rb")
+    tracker.note_tests({"runs": 54, "failures": 0, "errors": 47, "suite": "rails"})
+    assert eng._red_after_write(tracker) is True, "a run that wrote Ruby owes the Ruby suite"
+    ruby_only = BudgetTracker()
+    ruby_only.note_write("api/app/models/x.rb")
+    ruby_only.note_tests({"runs": 7, "failures": 1, "errors": 0, "suite": "vitest"})
+    assert eng._red_after_write(ruby_only) is False
+    ruby_only.note_write("frontend/src/utils/x.ts")
+    ruby_only.note_tests({"runs": 7, "failures": 1, "errors": 0, "suite": "vitest"})
+    assert eng._red_after_write(ruby_only) is True
+
+
+def test_add_verify_needs_more_runs_than_baseline():
+    eng = Engine.__new__(Engine)
+    step = planner.Step("verify", "x")
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627), family="add") is not True
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(628), family="add") is True
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627), family="bug") is True
+
+
+def test_edit_file_is_offered_in_fix_and_verify_and_counted():
+    verify = {t["function"]["name"] for t in registry.tools_for_step("verify")}
+    assert "edit_file" in verify and "write_file" not in verify
+    root = fake_root()
+    (root / "c.rb").write_text("class C\nend\n")
+    tracker = BudgetTracker()
+    Engine.__new__(Engine)._track("edit_file", {"path": "c.rb"}, files.edit_file("c.rb", "C", "D"), tracker)
+    assert tracker.writes == 1 and "c.rb" in tracker.seen_paths
+
+
+def test_frontend_verify_does_not_ask_for_a_suite_the_frontend_lacks():
+    # frontend/CLAUDE.md: vitest is not in package.json, so "run run_vitest after the last write" could never be met.
+    from agentic_os_harness.tools.format import ToolResult
+    fake_root()
+    eng = Engine.__new__(Engine)
+    notes = []
+    eng.on_event = lambda kind, text: notes.append(text)
+    os.environ["AGENT_REVIEW"] = "off"
+    try:
+        step = planner.Step("verify", "x")
+        tracker = BudgetTracker()
+        tracker.note_write("frontend/src/utils/x.ts")
+        assert eng._accept_finish(step, {"evidence": "e"}, tracker).startswith("run run_tsc"), "tsc and eslint still gate"
+        eng._track("run_tsc", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, "0 type errors"), tracker)
+        eng._track("run_eslint", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, ""), tracker)
+        assert eng._accept_finish(step, {"evidence": shaped("frontend/src/utils/x.ts")}, tracker) is True
+        assert any("vitest is not installed" in note for note in notes), notes
+    finally:
+        del os.environ["AGENT_REVIEW"]
+
+
+def test_the_verify_goal_names_the_gates_of_both_code_bases():
+    # "Suite green, rubocop clean, self-check clean" was the goal shown for a frontend change.
+    for family in ("bug", "add", "refactor", "delete"):
+        goal = next(s for s in planner.build_plan(family).steps if s.name == "verify").goal
+        assert "api/" in goal and "frontend/" in goal and "run_tsc" in goal, (family, goal)
+
+
+def test_verify_asks_no_typescript_gate_for_a_frontend_file_that_is_not_typescript():
+    # unchecked_writes says no gate reads a .env; tsc and eslint were demanded for it all the same.
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    os.environ["AGENT_REVIEW"] = "off"
+    try:
+        step = planner.Step("verify", "x")
+        tracker = BudgetTracker()
+        tracker.note_write("frontend/.env")
+        unnamed = eng._accept_finish(step, {"evidence": "e"}, tracker)
+        assert unnamed is not True and "frontend/.env" in unnamed, unnamed
+        named = eng._accept_finish(step, {"evidence": shaped("frontend/.env:3 re-read: http://localhost:3000")}, tracker)
+        assert named is True, named
+    finally:
+        del os.environ["AGENT_REVIEW"]
+
+
+def test_verify_blocks_on_a_review_finding_and_passes_when_clean():
+    from agentic_os_harness.reflect import review
+
+    class Fake:
+        def __init__(self, reply):
+            self.reply, self.calls = reply, 0
+
+        def chat(self, messages, tools):
+            self.calls += 1
+            return {"role": "assistant", "content": self.reply}, {}
+    eng = Engine.__new__(Engine)
+    notes = []
+    eng.on_event = lambda kind, text: notes.append(text)
+    step = planner.Step("verify", "x")
+    real_collect, real_get = review.collect, review.prompts.get
+    review.collect = lambda paths: "diff"
+    review.prompts.get = lambda name, **variables: name
+    os.environ.pop("AGENT_REVIEW", None)
+
+    def unreviewed():
+        tracker = green_tracker(627)
+        tracker.review_at = -1
+        return tracker
+    try:
+        eng.llm = Fake('{"findings": [{"category": "bug_risk", "file": "app/models/x.rb", "line": 12, '
+                       '"description": "nil when empty"}, '
+                       '{"category": "typo", "file": "app/models/x.rb", "line": 3, "description": "recieve"}]}')
+        tracker = unreviewed()
+        verdict = eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker)
+        assert verdict.startswith("review found [bug_risk] app/models/x.rb:12 - nil when empty"), verdict
+        assert "typo" not in verdict and tracker.review_at == tracker.writes and len(tracker.review) == 2
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) == verdict
+        assert eng.llm.calls == 1, "one review per write state"
+        tracker.note_write("app/models/x.rb")
+        tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})
+        tracker.rubocop_ok = tracker.selfcheck_ok = True
+        eng.llm = Fake('{"findings": []}')
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) is True and eng.llm.calls == 1
+        eng.llm = Fake("not json")  # the reviewer could not answer: the mechanical gates decide, as with the judge
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, unreviewed()) is True
+        assert notes[-1] == "review unavailable", notes
+        os.environ["AGENT_REVIEW"] = "off"
+        eng.llm = Fake('{"findings": [{"category": "critical", "file": "a.rb", "line": 1, "description": "x"}]}')
+        assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, unreviewed()) is True and eng.llm.calls == 0
+    finally:
+        review.collect, review.prompts.get = real_collect, real_get
+        os.environ.pop("AGENT_REVIEW", None)
+
+
+def test_verify_keeps_a_green_whole_suite_over_a_later_named_file_check():
+    eng = Engine.__new__(Engine)
+    step = planner.Step("verify", "x")
+    tracker = green_tracker(627)
+    tracker.note_tests({"runs": 8, "failures": 0, "errors": 0})
+    assert eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker) is True, "episode 957f8d7a"
+    tracker.note_tests({"runs": 8, "failures": 1, "errors": 0})
+    assert "is red" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker), "a later red run still counts"
+    stale = green_tracker(627)
+    stale.note_write("app/models/y.rb")
+    stale.note_tests({"runs": 8, "failures": 0, "errors": 0})
+    stale.rubocop_ok = stale.selfcheck_ok = True
+    assert "without paths" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, stale), \
+        "the suite predates the write"
+
+
+def test_verify_names_files_the_ruby_gates_cannot_see():
+    eng = Engine.__new__(Engine)
+    step = planner.Step("verify", "x")
+    tracker = green_tracker(627)
+    tracker.note_write("app/javascript/controllers/session_controller.js")
+    tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})  # green again after that write
+    tracker.rubocop_ok = tracker.selfcheck_ok = True  # note_write clears both
+    tracker.review_at = tracker.writes  # and the review would be re-read: this engine has no llm
+    verdict = eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, tracker)
+    assert verdict is not True, "verify accepted a file no gate can read"
+    assert "session_controller.js" in verdict, verdict
+    named = shaped("app/models/x.rb") + "; app/javascript/controllers/session_controller.js has no automated test"
+    assert eng._accept_finish(step, {"evidence": named}, tracker) is True
+
+
+def test_verify_names_the_criterion_it_rejects():
+    eng = Engine.__new__(Engine)
+    step = planner.Step("verify", "x")
+    assert "an add needs a new test" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, green_tracker(627),
+                                                             family="add")
+    red = green_tracker(627)
+    red.test_summaries[-1].update(failures=2, errors=1)
+    assert "2 failures, 1 errors" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, red)
+    stale = green_tracker(627)
+    stale.note_write("app/models/x.rb")
+    assert "after the last write" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, stale)
+    # run_tests takes paths, so a named-file run reaches this gate green and short.
+    named = green_tracker(19)
+    assert "without paths" in eng._accept_finish(step, {"evidence": shaped("app/models/x.rb")}, named)
+
+
+def test_verify_runs_the_gates_of_the_code_base_the_run_wrote():
+    from agentic_os_harness.tools.format import ToolResult
+    root = fake_root()
+    (root / "frontend/node_modules/.bin").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin/vitest").write_text("")
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    os.environ["AGENT_REVIEW"] = "off"
+    os.environ["AGENT_FRONTEND_BASELINE_RUNS"] = "7"
+    try:
+        step = planner.Step("verify", "x")
+        tracker = BudgetTracker()
+        tracker.note_write("frontend/src/utils/x.ts")
+        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run run_vitest after the last write", \
+            "frontend-only: no Ruby suite asked"
+        eng._track("run_vitest", {}, ToolResult(False, "SUMMARY runs=7 failures=1 errors=0"), tracker)
+        assert "the last vitest run is red" in eng._accept_finish(step, {"evidence": "e"}, tracker)
+        eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=6 failures=0 errors=0"), tracker)
+        assert "fewer than 7" in eng._accept_finish(step, {"evidence": "e"}, tracker)
+        eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=7 failures=0 errors=0"), tracker)
+        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == \
+            "run run_tsc on the files you wrote first; no new type error may sit in them"
+        eng._track("run_tsc", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, "0 type errors"), tracker)
+        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run run_eslint on the files you wrote first"
+        eng._track("run_eslint", {"paths": ["frontend/src/utils/x.ts"]}, ToolResult(True, ""), tracker)
+        assert eng._accept_finish(step, {"evidence": shaped("frontend/src/utils/x.ts")}, tracker) is True
+        # A run that also wrote Ruby owes the Ruby gates as well.
+        tracker.note_write("api/app/models/product.rb")
+        assert eng._accept_finish(step, {"evidence": "e"}, tracker) == "run the test suite after the last write"
+        # An add on the frontend needs one more test than the baseline.
+        add = BudgetTracker()
+        add.note_write("frontend/src/utils/y.ts")
+        eng._track("run_vitest", {}, ToolResult(True, "SUMMARY runs=7 failures=0 errors=0"), add)
+        assert "an add needs a new test" in eng._accept_finish(step, {"evidence": "e"}, add, family="add")
+    finally:
+        del os.environ["AGENT_REVIEW"], os.environ["AGENT_FRONTEND_BASELINE_RUNS"]
+
+
+if __name__ == "__main__":
+    checks = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
+    passed = 0
+    failures = []
+    for fn in checks:
+        if os.environ.get("CI") and fn.__name__ in ENV_ONLY:
+            print(f"{fn.__name__} skipped (needs the local environment)")
+            continue
+        if fn.__code__.co_argcount:
+            print(f"{fn.__name__} skipped (needs a pytest fixture: uv run pytest tests)")
+            continue
+        # One raise used to abort the run, so a single broken check hid the verdict of every later one.
+        try:
+            fn()
+        except Exception as exc:
+            # Formatted once: an assert with no message made str(exc) empty, and splitlines()[0]
+            # then raised IndexError here, aborting the very loop this except exists to keep going.
+            detail = f"{type(exc).__name__}: {exc}"
+            failures.append((fn.__name__, detail))
+            print(f"{fn.__name__} FAILED: {detail.splitlines()[0][:160]}")
+            continue
+        passed += 1
+        print(f"{fn.__name__} ok")
+    print(f"{passed} checks passed, {len(failures)} failed")
+    if failures:
+        for name, detail in failures:
+            print(f"  {name}: {detail.splitlines()[0][:200]}")
+        sys.exit(1)
