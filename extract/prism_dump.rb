@@ -51,7 +51,8 @@ def walk(node, file, namespace, owner, method, singleton = false)
   when Prism::DefNode
     separator = node.receiver.is_a?(Prism::SelfNode) || singleton ? "." : "#"
     qualified = "#{owner}#{separator}#{node.name}"
-    emit(kind: "method", name: qualified, owner: owner, file: file, line: node.location.start_line)
+    emit(kind: "method", name: qualified, owner: owner, file: file, line: node.location.start_line,
+         end_line: node.location.end_line)
     node.compact_child_nodes.each { |child| walk(child, file, namespace, owner, qualified) }
     return
   when Prism::CallNode

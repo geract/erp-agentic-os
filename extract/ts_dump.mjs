@@ -62,6 +62,7 @@ function calls(node, from, source) {
 }
 
 const line = (source, node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+const endLine = (source, node) => source.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
 
 for (const path of files(resolve(root, target))) {
   const file = rel(path);
@@ -74,17 +75,20 @@ for (const path of files(resolve(root, target))) {
       if (to) emit({ kind: "import", from: file, to: rel(to), file });
     } else if (ts.isFunctionDeclaration(statement) && statement.name) {
       const name = `${file}#${statement.name.text}`;
-      emit({ kind: "ts_symbol", name, file, line: line(source, statement), exported: exported(statement) });
+      emit({ kind: "ts_symbol", name, file, line: line(source, statement), end_line: endLine(source, statement),
+             exported: exported(statement) });
       calls(statement, name, source);
     } else if (ts.isClassDeclaration(statement) && statement.name) {
       const name = `${file}#${statement.name.text}`;
-      emit({ kind: "ts_symbol", name, file, line: line(source, statement), exported: exported(statement) });
+      emit({ kind: "ts_symbol", name, file, line: line(source, statement), end_line: endLine(source, statement),
+             exported: exported(statement) });
       calls(statement, name, source);
     } else if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations) {
         if (!ts.isIdentifier(declaration.name)) continue;
         const name = `${file}#${declaration.name.text}`;
-        emit({ kind: "ts_symbol", name, file, line: line(source, declaration), exported: exported(statement) });
+        emit({ kind: "ts_symbol", name, file, line: line(source, declaration), end_line: endLine(source, declaration),
+               exported: exported(statement) });
         calls(declaration, name, source);
       }
     } else if (ts.isExportAssignment(statement)) {

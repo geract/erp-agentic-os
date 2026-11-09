@@ -28,9 +28,12 @@ def listed(lines: list[str]) -> str:
 
 
 def located(g: nx.DiGraph, node: str) -> str:
-    """`path:line` of a node, so every neighbour a query lists can be read and cited; empty for a table or column."""
+    """`path:line` of a node (`path:line-end` for a method or symbol with a known end), so every neighbour a query
+    lists can be read as its own range and cited; empty for a table or column."""
     data = g.nodes[node]
-    return f"{data.get('file', '')}:{data.get('line', '')}" if data.get("file") and data.get("line") else ""
+    if not (data.get("file") and data.get("line")):
+        return ""
+    return f"{data['file']}:{data['line']}" + (f"-{data['end']}" if data.get("end") else "")
 
 
 def graph_query(name: str) -> ToolResult:
@@ -39,7 +42,7 @@ def graph_query(name: str) -> ToolResult:
         matches = sorted(n for n in g if name.lower() in n.lower())
         return ToolResult(False, error=f"{name} is not a node" + (f"; similar: {', '.join(matches)}" if matches else ""))
     data = g.nodes[name]
-    lines = [f"{name} kind={data.get('kind')} file={data.get('file', '')}:{data.get('line', '')}"]
+    lines = [f"{name} kind={data.get('kind')} file={located(g, name) or data.get('file', '') + ':'}"]
     # Each neighbour carries its own path:line: the engine surfaces those files the way it surfaces
     # search_repo's, so a node the graph points at is read or dismissed before the step finishes.
     lines += [f"  -> {v} ({d['kind']}) {located(g, v)}".rstrip() for _, v, d in g.out_edges(name, data=True)]

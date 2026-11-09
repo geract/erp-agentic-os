@@ -42,7 +42,7 @@ def resolve(path: str) -> Path | None:
     return candidate if candidate.is_relative_to(root()) else None
 
 
-def read_file(path: str, start_line: int = 1) -> ToolResult:
+def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> ToolResult:
     target = resolve(path)
     if target is None:
         return ToolResult(False, error=f"{path} is outside the repository")
@@ -50,13 +50,23 @@ def read_file(path: str, start_line: int = 1) -> ToolResult:
         return _not_a_file(path, target)
     lines = target.read_text(errors="replace").splitlines()
     start = max(int(start_line), 1)
-    # A file that fits in two windows comes whole: the second window costs a round, and a round re-reads
-    # the whole session (trace 619dbe42: 5 successive rounds for one 750-line component).
-    size = _window_size(lines, path, start, len(lines) if start == 1 and len(lines) <= 2 * VIEW_WINDOW else VIEW_WINDOW)
+    if end_line is not None:
+        # The range the graph showed for one method or symbol: the lines of that definition, nothing around it.
+        end = min(int(end_line), len(lines))
+        if end < start:
+            return ToolResult(False, error=f"{path}: end_line {end_line} is before start_line {start}")
+        size = _window_size(lines, path, start, end - start + 1)
+    else:
+        # A file that fits in two windows comes whole: the second window costs a round, and a round re-reads
+        # the whole session (trace 619dbe42: 5 successive rounds for one 750-line component).
+        size = _window_size(lines, path, start, len(lines) if start == 1 and len(lines) <= 2 * VIEW_WINDOW else VIEW_WINDOW)
     window = lines[start - 1:start - 1 + size]
     if not window:
         return ToolResult(False, error=f"{path} has {len(lines)} lines; start_line {start} is past the end")
     body = "\n".join(f"{start + i:5d}\t{_cut(line, path)}" for i, line in enumerate(window))
+    if end_line is not None:
+        body += f"\n(lines {start}-{start + len(window) - 1} of {len(lines)}; the whole file: read_file without end_line)"
+        return ToolResult(True, body, size=len(body))
     remaining = len(lines) - (start - 1 + len(window))
     if remaining > 0:
         # Every window left, so one reply can ask for them all: the model cannot know how many until told.

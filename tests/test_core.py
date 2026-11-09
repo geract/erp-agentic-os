@@ -3479,6 +3479,48 @@ def _init_repo(path: Path, branch: str = "main") -> None:
 # ── Run b7162acf (2026-11-08): what its report, gates and context got wrong ──────────────────────────────────────
 
 
+def test_graph_nodes_carry_their_end_line():
+    from agentic_os_harness.engine.tracking import PATH_LINE
+    from agentic_os_harness.graph import build, local
+    from agentic_os_harness.memory.working import PATHS
+    root = fake_root()
+    (root / "api").mkdir()
+    (root / "api/a.rb").write_text("class A\n  def x\n    1\n  end\nend\n")
+    dumped = build.dump("prism_dump.rb", "a.rb", str(root / "api"))
+    method = next(r for r in dumped if r["kind"] == "method")
+    assert (method["line"], method["end_line"]) == (2, 4)
+    source = {"files": {"api/app/models/a.rb": [
+        {"kind": "class", "name": "A", "file": "api/app/models/a.rb", "line": 1},
+        {"kind": "method", "name": "A#x", "owner": "A", "file": "api/app/models/a.rb", "line": 3, "end_line": 9},
+        {"kind": "method", "name": "A#y", "owner": "A", "file": "api/app/models/a.rb", "line": 11, "end_line": 12},
+        {"kind": "call", "from": "A#y", "name": "x", "receiver": None, "bare": True, "file": "api/app/models/a.rb", "line": 12}]},
+        "tables": [], "permissions": []}
+    graph, _ = build.assemble(source)
+    assert graph.nodes["A#x"]["end"] == 9 and "end" not in graph.nodes["A"]
+    real = local._graph
+    try:
+        local._graph = graph
+        shown = local.graph_query("A#x").content
+        assert shown.startswith("A#x kind=method file=api/app/models/a.rb:3-9"), shown
+        assert "  <- A#y (calls) api/app/models/a.rb:11-12" in shown, shown
+        assert "  <- A (defines) api/app/models/a.rb:1\n" in shown + "\n", shown
+    finally:
+        local._graph = real
+    # The cites regexes keep matching the prefix: tracking and compaction see path:line as before.
+    assert PATH_LINE.findall("api/app/models/a.rb:3-9") == ["api/app/models/a.rb:3"]
+    assert PATHS.findall("x api/app/models/a.rb:3-9 y") == ["api/app/models/a.rb:3"]
+
+
+def test_the_ts_extractor_carries_the_end_line_too():
+    from agentic_os_harness.graph import build
+    frontend = os.path.join("/Users/gerardocastro/projects/erp", "frontend")
+    if not os.path.isdir(os.path.join(frontend, "node_modules", "typescript")):
+        return
+    dumped = build.dump_ts(frontend, "src/store/localeStore.ts")
+    symbols = [r for r in dumped if r["kind"] == "ts_symbol"]
+    assert symbols and all(r["end_line"] >= r["line"] for r in symbols), symbols
+
+
 # Run dcc41ecc (var/run-20261108-162242.log): four files written, every suite green, and `result: stopped`.
 ESLINT_262 = ("\n{root}/frontend/src/views/serviceOrders/components/ServiceOrderLinesManager.tsx\n"
               "  262:15  error    'allNonTransferable' is assigned a value but never used  @typescript-eslint/no-unused-vars\n"

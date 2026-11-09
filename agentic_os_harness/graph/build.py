@@ -205,13 +205,15 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
         if r["kind"] in ("class", "module"):
             add(r["name"], kind=kind_of(r), file=r["file"], line=r["line"])
         elif r["kind"] == "method":
-            add(r["name"], kind="method", file=r["file"], line=r["line"])
+            # The last line too: a dependent the graph lists is then read as its own range, not as its whole file
+            # (the cited defs were 29% of the lines question runs read whole, measured over 715 reads on 2026-11-08).
+            add(r["name"], kind="method", file=r["file"], line=r["line"], **span(r))
             graph.add_edge(r["owner"], r["name"], kind="defines")
         elif r["kind"] == "file" and layout.in_frontend(r["file"]):
             # A TS module is a node of its own: imports are file-to-file, and its symbols hang off it.
             add(r["file"], kind="ts_file", file=r["file"], line=1)
         elif r["kind"] == "ts_symbol":
-            add(r["name"], kind="ts_symbol", file=r["file"], line=r["line"], exported=r["exported"])
+            add(r["name"], kind="ts_symbol", file=r["file"], line=r["line"], exported=r["exported"], **span(r))
             graph.add_edge(r["file"], r["name"], kind="defines")
     unresolved = []
     # One name index per language: with a single one, every Ruby `.map` on a dynamic receiver resolved
@@ -293,6 +295,11 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
         data.setdefault("kind", "external")
     graph.graph["unresolved"] = unresolved
     return graph, manifest
+
+
+def span(record: dict) -> dict:
+    """The `end` attribute of a node whose record carries end_line; records dumped before 2026-11-08 carry none."""
+    return {"end": record["end_line"]} if record.get("end_line") else {}
 
 
 def column_of(graph: nx.DiGraph, owner: str, name: str) -> str | None:
