@@ -45,6 +45,18 @@ SPECS = {
                        "required": ["message", "paths"]},
         "steps": {"commit"},
     },
+    "gh_pr_create": {
+        "fn": git.gh_pr_create,
+        "description": "Push the branch the harness created and open a pull request against the branch it came "
+                       "from, with the title and the Markdown body. Nothing else is pushed. repo names the sibling "
+                       "repository (api or frontend) and is omitted when erp/ itself is the repository.",
+        "parameters": {"type": "object",
+                       "properties": {"title": {"type": "string"},
+                                      "body": {"type": "string"},
+                                      "repo": {"type": "string"}},
+                       "required": ["title", "body"]},
+        "steps": {"publish"},
+    },
     "edit_file": {
         "fn": files.edit_file,
         "description": "Replace one exact occurrence of old with new in a repository file. old must match "
