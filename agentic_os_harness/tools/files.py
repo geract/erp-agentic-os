@@ -8,7 +8,8 @@ from agentic_os_harness.reflect.selfcheck import check_paths
 from agentic_os_harness.tools.format import LINE_MAX, ToolResult, VIEW_WINDOW, WINDOW_CHARS, node_bin, ruby_bin
 
 SEARCH_DIRS = tuple(f"{layout.API_DIR}/{d}" for d in ("app", "lib", "config", "db", "test")) + (f"{layout.FRONTEND_DIR}/src",)
-MAX_LISTED = 50
+MAX_LISTED = 50  # matching lines a scoped search shows
+MAX_UNSCOPED = 15  # files a repo-wide search lists; more and it answers with the directories
 EXCERPT = 120  # characters shown on each side of a match when search_repo is given a path
 SKIPPED_DIRS = {"node_modules", ".git"}
 TS_PARSE = Path(__file__).resolve().parents[2] / "extract" / "ts_parse.cjs"
@@ -262,8 +263,14 @@ def search_repo(pattern: str, path: str = "") -> ToolResult:
         # and the only tool left that could look inside the bundle was read_file.
         return ToolResult(True, f"No files match in {', '.join(dirs)}. "
                                 "Any other directory or file is searched by passing it as path.")
-    listed = matches[:MAX_LISTED]
-    body = "\n".join(listed)
-    if len(matches) > MAX_LISTED:
-        body += f"\n({len(matches) - MAX_LISTED} more files matched - narrow the pattern)"
-    return ToolResult(True, body)
+    if len(matches) > MAX_UNSCOPED:
+        # Past this a listing is a debt: locate owes a read or a notes line for each file (trace 361d0044 listed
+        # 31 for Current\.organization; experiment 46's refactor 21 includers). The map lets the model choose the
+        # directory, and `<pattern> in <dir>` then lists the lines.
+        counts: dict[str, int] = {}
+        for match in matches:
+            counts[match.rsplit("/", 1)[0]] = counts.get(match.rsplit("/", 1)[0], 0) + 1
+        body = "\n".join(f"{directory}: {count} files" for directory, count in sorted(counts.items()))
+        return ToolResult(True, f"{len(matches)} files match in {len(counts)} directories:\n{body}\n"
+                                f"Search again as `{pattern} in <dir>` for the matching lines of one directory.")
+    return ToolResult(True, "\n".join(matches))
