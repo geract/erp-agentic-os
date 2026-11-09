@@ -5402,6 +5402,50 @@ def test_the_cli_session_is_rebased_on_a_compacted_transcript_when_it_grows():
     assert router.rebase(history, "verify") is not None
 
 
+def test_review_reads_the_neighbours_the_written_files_lean_on_and_names_the_three_checks():
+    # b7162acf's review ($0.12) saw InventoryPage.tsx but not the InventorySidebar.tsx it renders, and found nothing:
+    # no way back to the global view, a silent 100-row cap, tests that only ran as super_admin.
+    import subprocess
+    from agentic_os_harness.reflect import review
+    root = fake_root()
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    (root / "frontend/src/views/inventory").mkdir(parents=True)
+    (root / "frontend/src/services").mkdir(parents=True)
+    (root / "api/app/controllers").mkdir(parents=True)
+    (root / "api/app/policies").mkdir(parents=True)
+    (root / "api/app/serializers").mkdir(parents=True)
+    page = "frontend/src/views/inventory/InventoryPage.tsx"
+    (root / page).write_text("import InventorySidebar from './InventorySidebar'\n"
+                             "import { apiSearchStock } from '@/services/StockService'\n")
+    (root / "frontend/src/views/inventory/InventorySidebar.tsx").write_text("export default () => null\n")
+    (root / "frontend/src/views/inventory/StockTable.tsx").write_text("export default () => null\n")
+    (root / "frontend/src/services/StockService.ts").write_text("export const apiSearchStock = 1\n")
+    controller = "api/app/controllers/branch_stocks_controller.rb"
+    (root / controller).write_text("class BranchStocksController\n  def index\n    policy_scope(BranchStock)\n"
+                                   "    BranchStockSerializer.new(x)\n  end\nend\n")
+    (root / "api/app/policies/branch_stock_policy.rb").write_text("class BranchStockPolicy\nend\n")
+    (root / "api/app/serializers/branch_stock_serializer.rb").write_text("class BranchStockSerializer\nend\n")
+    (root / "api/app/policies/other_policy.rb").write_text("class OtherPolicy\nend\n")
+    read = {"frontend/src/views/inventory/InventorySidebar.tsx", "frontend/src/views/inventory/StockTable.tsx",
+            "frontend/src/services/StockService.ts", "api/app/policies/branch_stock_policy.rb",
+            "api/app/serializers/branch_stock_serializer.rb", "api/app/policies/other_policy.rb"}
+    bundle = review.collect([page, controller], read)
+    assert "## context frontend/src/views/inventory/InventorySidebar.tsx\nexport default" in bundle
+    assert "## context frontend/src/services/StockService.ts" in bundle
+    assert "StockTable.tsx" not in bundle, "read, but the written files do not lean on it"
+    assert "## context api/app/policies/branch_stock_policy.rb" in bundle, "policy_scope(BranchStock) leans on its policy"
+    assert "## context api/app/serializers/branch_stock_serializer.rb" in bundle
+    assert "other_policy.rb" not in bundle
+    assert bundle.index("## diff api/app/controllers") < bundle.index("## context") < bundle.index("## file frontend"), \
+        "diffs, then context, then the whole files: the cut at BUNDLE_LIMIT drops the files first"
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("seed_prompts", Path(__file__).resolve().parents[1] / "seed_prompts.py")
+    source = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    for phrase in ("no control to leave it", "a limit or cap the user is not told about", "super_admin"):
+        assert phrase in source, phrase
+    assert spec is not None
+
+
 def test_the_gates_step_reruns_only_the_stale_gates():
     # Run 827f6a25: after the edits verify made on review findings, the model re-ran rubocop, the named test, the
     # whole suite and was still refused "run self_check first" — 20 rounds, and the budget ran out there. Run
