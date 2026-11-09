@@ -12,9 +12,8 @@ def load(name: str) -> dict:
 
 
 def repos(root: str) -> list[tuple[str, Path]]:
-    """erp/ is not a repository: api/ and frontend/ are, and paths are named from erp/ with that prefix."""
-    return [(prefix, Path(root) / prefix) for prefix in (layout.API_DIR, layout.FRONTEND_DIR)
-            if (Path(root) / prefix / ".git").exists()]
+    """erp/ itself, or api/ and frontend/ as siblings; paths are named from erp/ with the repository's prefix."""
+    return layout.repos(Path(root))
 
 
 def status(root: str) -> list[str]:
@@ -24,7 +23,8 @@ def status(root: str) -> list[str]:
     for prefix, repo in repos(root):
         out = subprocess.run(["git", "-C", str(repo), "status", "--short"], capture_output=True, text=True, check=True).stdout
         # The erp API ignores /coverage/ but still tracks 33 files there, and every `rails test` rewrites them.
-        lines += [f"{line[:3]}{prefix}/{line[3:]}" for line in out.splitlines() if not line[3:].startswith("coverage/")]
+        lines += [f"{line[:3]}{prefix}/{line[3:]}" if prefix else line
+                  for line in out.splitlines() if not line[3:].startswith(("coverage/", f"{layout.API_DIR}/coverage/"))]
     return lines
 
 

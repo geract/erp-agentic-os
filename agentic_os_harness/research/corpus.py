@@ -102,12 +102,11 @@ def markdown_chunks(path: Path, label: str | None = None) -> list[dict]:
 
 def commits(root: str) -> list[dict]:
     out = []
-    for prefix in (layout.API_DIR, layout.FRONTEND_DIR):
-        if not (Path(root) / prefix / ".git").exists():
-            continue
-        log = subprocess.run(["git", "-C", str(Path(root) / prefix), "log", "--format=%x1e%h %ci%n%B"],
+    for prefix, repo in layout.repos(Path(root)):
+        log = subprocess.run(["git", "-C", str(repo), "log", "--format=%x1e%h %ci%n%B"],
                              capture_output=True, text=True, check=True).stdout
-        out += [{"source": f"commit:{prefix}:{entry.split()[0]}", "content": entry.strip()}
+        out += [{"source": f"commit:{prefix}:{entry.split()[0]}" if prefix else f"commit:{entry.split()[0]}",
+                 "content": entry.strip()}
                 for entry in log.split("\x1e") if entry.strip()]
     return out
 

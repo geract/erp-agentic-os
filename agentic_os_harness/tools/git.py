@@ -16,15 +16,17 @@ def _git(cwd: Path, *args: str) -> ToolResult:
 
 
 def repo_for(path: str) -> tuple[str, Path, str] | None:
-    """(prefix, repository, path inside it) for a path named from erp/; None outside both repositories."""
+    """(prefix, repository, path inside it) for a path named from erp/; None outside the repositories."""
     for prefix, cwd in files.repos():
+        if not prefix:
+            return "", cwd, path
         if path.startswith(prefix + "/"):
             return prefix, cwd, path[len(prefix) + 1:]
     return None
 
 
 def git_status() -> ToolResult:
-    # erp/ itself is not a repository: api/ and frontend/ each are, and their paths come back prefixed.
+    # Paths come back named from erp/: prefixed with the sibling repository they sit in, bare when erp/ is the repository.
     parts, duration = [], 0.0
     for prefix, cwd in files.repos():
         status = _git(cwd, "status", "--short")
@@ -32,9 +34,9 @@ def git_status() -> ToolResult:
             return status
         stat = _git(cwd, "diff", "--stat")
         duration += status.duration + stat.duration
-        lines = [f"{line[:3]}{prefix}/{line[3:]}" for line in status.content.splitlines() if line.strip()]
+        lines = [f"{line[:3]}{prefix}/{line[3:]}" if prefix else line for line in status.content.splitlines() if line.strip()]
         parts.append("\n".join(lines))
-        parts.append(STAT_LINE.sub(rf" {prefix}/\1\2", stat.content))
+        parts.append(STAT_LINE.sub(rf" {prefix}/\1\2", stat.content) if prefix else stat.content)
     content = "\n".join(p for p in parts if p.strip()).strip() or "working tree clean"
     return ToolResult(True, content, duration=duration)
 

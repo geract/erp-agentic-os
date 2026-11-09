@@ -33,8 +33,8 @@ def frontend_root() -> Path:
 
 
 def repos() -> list[tuple[str, Path]]:
-    """The git repositories under the root, by the prefix their files carry."""
-    return [(prefix, root() / prefix) for prefix in (layout.API_DIR, layout.FRONTEND_DIR) if (root() / prefix / ".git").exists()]
+    """The git repositories under the root, by the prefix their files carry (layout.repos)."""
+    return layout.repos(root())
 
 
 def resolve(path: str) -> Path | None:
