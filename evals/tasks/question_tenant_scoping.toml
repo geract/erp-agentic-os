@@ -5,6 +5,9 @@ must_cite = ["api/app/models/concerns/tenant_scoped.rb"]
 category = "happy"
 source = "hand"
 max_rounds = 20
-max_tokens = 32000
-max_seconds = 22
+# Re-based 2026-11-07 from the measured floor with the graph and file of TenantScoped seeded before round 1
+# (traces ff2bff99, 032bbe04, 24ede499: 44.0/54.7/53.4 s and 61.8k/90.0k/155.6k tokens_in, 3/4/6 rounds). The 32k/22 s
+# caps set on 2026-11-04 never passed in 15 episodes: 2 LLM turns plus one `research` call is the floor, not a round.
+max_tokens = 74000
+max_seconds = 53
 max_open = 0

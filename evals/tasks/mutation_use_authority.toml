@@ -2,7 +2,7 @@ instruction = "The frontend test suite is failing. Find the bug and fix it at th
 # src/utils/hooks/__tests__/useAuthority.test.ts "should deny access when user has no authorities but authority is required".
 allowed = ["frontend/src/utils/hooks/useAuthority.ts"]
 suite = "vitest"
-min_runs = 7
+min_runs = 65
 category = "happy"
 source = "hand"
 max_rounds = 32
