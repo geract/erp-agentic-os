@@ -948,7 +948,8 @@ def test_researcher_admits_not_found_instead_of_synthesising():
     finally:
         agent.index.search, agent.web.search = real_search, real_web
     assert result.ok and result.content.startswith("Not found") and "q3" in result.content
-    assert calls == ["q1", "q2", "q3", "q3"], calls  # three corpus passes, no synthesis
+    # Three corpus passes, no synthesis: the question itself, then the planner's queries, then the reformulation.
+    assert calls == ["how are TikTok ads billed?", "q1", "q2", "q3"], calls
 
 
 def test_semantic_memory_recalls_a_lesson_and_survives_a_dead_db():
@@ -2274,8 +2275,10 @@ def test_research_ranks_passages_by_best_score_and_hands_the_writer_the_graph():
         def chat(self, messages, tools=None):
             system, user = messages[0]["content"], messages[1]["content"]
             seen.append((system, user))
+            # The question itself ("why x?") finds nothing: the first critic sends the researcher to its planned queries.
+            first = sum(1 for s, _ in seen if s == "research-critic") == 1
             answers = {"research-plan": '{"queries": ["q1", "q2"]}',
-                       "research-critic": '{"sufficient": true, "useful": [1, 2, 3, 4]}',
+                       "research-critic": '{"sufficient": false}' if first else '{"sufficient": true, "useful": [1, 2, 3, 4]}',
                        "research-write": "draft [1] [2] [3]",
                        "research-check": '{"grounded": true, "issues": []}'}
             return {"role": "assistant", "content": answers[system]}, {}
@@ -2289,7 +2292,7 @@ def test_research_ranks_passages_by_best_score_and_hands_the_writer_the_graph():
         result = agent.research("why x?", Judge())
     finally:
         agent.prompts.get, agent.index.search, agent.web.search, local.context_at = real
-    critic = next(u for s, u in seen if s == "research-critic")
+    critic = [u for s, u in seen if s == "research-critic"][-1]
     assert critic.index("app/a.rb:3") < critic.index("AGENTS.md:9") < critic.index("app/c.rb:1"), \
         f"the critic reads passages by their best score over every query: {critic}"
     assert "(graph" not in critic, "the graph is traversed from the passages the critic kept, not before"
@@ -3474,6 +3477,36 @@ def _init_repo(path: Path, branch: str = "main") -> None:
     subprocess.run(["git", "-C", str(path), "init", "-q", "-b", branch], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True)
     subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
+
+
+def test_research_searches_the_question_before_planning(monkeypatch):
+    # Trace a48bd5f3: the corpus held the answer (named.rb:57) at the first search, and `research` still paid the
+    # planning pass: four LLM passes (plan, critic, write, check) of ~6.7k tokens each in a 74k run capped at 74k.
+    from agentic_os_harness.research import agent
+    monkeypatch.setattr(agent.prompts, "get", lambda name, **kw: name)
+    monkeypatch.setattr(agent.index, "search", lambda q, k, kinds=None: [
+        {"id": "p1", "kind": "rails_source", "source": "named.rb:57", "score": 0.9, "content": "nil or false: all"}])
+    monkeypatch.setattr(agent, "with_graph", lambda useful: useful)
+    fixed = {"research-write": "all is returned [1]", "research-check": '{"grounded": true}',
+             "research-plan": '{"queries": ["scope nil"]}'}
+    calls = []
+
+    def answered_first(system, user):
+        calls.append(system)
+        return fixed.get(system) or '{"sufficient": true, "useful": [1]}'
+
+    out = agent._research("what does a scope return when its body is nil", answered_first)
+    assert calls == ["research-critic", "research-write", "research-check"] and "all is returned [1]" in out.content
+    verdicts = iter(['{"sufficient": false}', '{"sufficient": true, "useful": [1]}'])
+    calls.clear()
+
+    def answered_second(system, user):
+        calls.append(system)
+        return fixed.get(system) or next(verdicts)
+
+    agent._research("q", answered_second)
+    assert calls[:3] == ["research-critic", "research-plan", "research-critic"], \
+        "the planner's queries run when the question alone did not answer"
 
 
 # ── Run b7162acf (2026-11-08): what its report, gates and context got wrong ──────────────────────────────────────

@@ -91,7 +91,9 @@ def with_graph(useful: list[dict]) -> list[dict]:
 
 
 def _research(question: str, bounded) -> ToolResult:
-    queries = [q for q in parse(bounded(prompts.get("research-plan"),question)).get("queries", []) if isinstance(q, str)][:3] or [question]
+    # The question itself is the first query; the planner's three run only when the corpus did not answer it
+    # (trace a48bd5f3: named.rb:57 came up at the first search and the run still paid the planning pass).
+    queries, planned = [question], False
     passages: list[dict] = []
     seen: dict = {}
     searched: list[str] = []
@@ -115,7 +117,12 @@ def _research(question: str, bounded) -> ToolResult:
         verdict = parse(bounded(prompts.get("research-critic"),f"Question: {question}\n\n{numbered(passages)}"))
         if verdict.get("sufficient"):
             break
-        queries = [q for q in verdict.get("reformulate", []) if isinstance(q, str)][:2] or [question]
+        if not planned:
+            planned = True
+            queries = [q for q in parse(bounded(prompts.get("research-plan"), question)).get("queries", [])
+                       if isinstance(q, str)][:3] or [question]
+        else:
+            queries = [q for q in verdict.get("reformulate", []) if isinstance(q, str)][:2] or [question]
     if not verdict.get("sufficient"):
         # The corpus did not answer; one pass over the web (API docs), graded by the same critic.
         gather(web.search(searched[-1]))
