@@ -12,8 +12,12 @@ from opentelemetry import trace
 from phoenix.otel import SpanAttributes
 
 from agentic_os_harness import telemetry
+from agentic_os_harness.memory import working
 
 ROOT = Path(__file__).resolve().parents[2]
+# Characters a live session has been sent before the next step boundary restarts it on the compacted transcript:
+# about 50k tokens. Run b7162acf's build ended at 117k tokens a call, 2.89M cache-read tokens over the task.
+REBASE_CHARS = 200_000
 
 RESULT_LABEL = "tool result:"
 # Measured on the locate step of trace 878d3cd9: one call per round took 34 rounds and 1.6M input
@@ -23,6 +27,21 @@ CALL_RULE = ("To use a tool, write exactly <function=NAME{json arguments}></func
              "on each other; all of them are executed and all their results come back together. "
              "Do not write anything after the last block: tool results come from the tools, never from you. "
              "When the step's goal is met, call finish_step with the evidence.")
+
+
+def assistant_line(message: dict) -> str:
+    """An earlier assistant turn replayed to a rebased session: its text and the calls it made, by name and subject."""
+    calls = []
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        try:
+            args = json.loads(function.get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        subject = next((str(args[k]) for k in ("path", "pattern", "name", "question", "table", "paths") if args.get(k)), "")
+        calls.append(f"{function.get('name', '')} {subject}".strip())
+    content = (message.get("content") or "").strip()
+    return "assistant (earlier turn): " + " ".join(part for part in (content, ", ".join(calls)) if part)
 
 
 def result_line(message: dict) -> str:
@@ -115,6 +134,8 @@ class ClaudeCLI:
         self.events = None
         self.stderr = []
         self.sent = 0
+        self.sent_chars = 0  # what the live session has been sent since it started: rebase() reads it
+        self.replay = False  # the next turn replays the compacted transcript to a session that has not seen it
         self.tools_sent = None
         self.guidance_sent = None
         self.plan_sent = None
@@ -204,8 +225,12 @@ class ClaudeCLI:
                 parts.append(f"user: {m['content']}")
             elif m["role"] == "tool":
                 parts.append(result_line(m))
+            elif m["role"] == "assistant" and self.replay:
+                parts.append(assistant_line(m))  # a live session has its own turns; a rebased one has not
+        self.replay = False
         self.sent = len(history)
         self.last_sent = "\n\n".join(parts)
+        self.sent_chars += len(self.last_sent)
         try:
             self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": self.last_sent}}) + "\n")
             self.proc.stdin.flush()
@@ -251,6 +276,22 @@ class ClaudeCLI:
         models = list(data.get("modelUsage") or {})
         usage = {**usage, "cost_usd": cost, "model": models[0] if len(models) == 1 else self.model}
         return {"role": "assistant", "content": cut_fabricated(data.get("result") or "")}, usage
+
+    def rebase(self, history, step: str) -> tuple[int, int] | None:
+        """Restart the live session once it has been sent more than REBASE_CHARS: the next turn replays the compacted
+        transcript (working.compact, every long result summarised) instead of the whole one the session held.
+        Returns (characters held, characters the replay will carry), or None when the session stays."""
+        if self.proc is None or self.sent_chars < REBASE_CHARS:
+            return None
+        before = self.sent_chars
+        self.close()
+        self.sent = self.sent_chars = 0
+        self.guidance_sent = self.plan_sent = self.tools_sent = None
+        self.replay = True
+        view = working.compact(history, len(history))
+        after = sum(len(f"user: {m['content']}" if m["role"] == "user" else result_line(m) if m["role"] == "tool"
+                        else assistant_line(m)) for m in view if m["role"] != "system")
+        return before, after
 
     def close(self):
         if self.proc is None:
@@ -347,6 +388,14 @@ class Router:
         for candidate in self.candidates:
             if hasattr(candidate, "warm"):
                 candidate.warm(system)
+
+    def rebase(self, history, step: str):
+        for candidate in self.candidates:
+            if hasattr(candidate, "rebase"):
+                done = candidate.rebase(history, step)
+                if done:
+                    return done
+        return None
 
     def close(self):
         for candidate in self.candidates:

@@ -3512,6 +3512,56 @@ def test_research_searches_the_question_before_planning(monkeypatch):
 # ── Run b7162acf (2026-11-08): what its report, gates and context got wrong ──────────────────────────────────────
 
 
+def test_the_cli_session_is_rebased_on_a_compacted_transcript_when_it_grows():
+    # backends.py sends only the delta, so working.compact never reached the live session: 117k tokens a call at
+    # the end of b7162acf's build, 2.89M cache-read tokens in all.
+    import io
+    import queue
+    from agentic_os_harness.engine import backends
+
+    class Proc:
+        def __init__(self):
+            self.stdin = io.StringIO()
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+    cli = backends.ClaudeCLI("sonnet")
+    cli.proc, cli.events = Proc(), queue.Queue()
+    cli.sent, cli.sent_chars, cli.guidance_sent, cli.plan_sent, cli.tools_sent = 3, 10, "g", "p", "t"
+    history = [{"role": "user", "content": "the instruction"},
+               {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {
+                   "name": "read_file", "arguments": '{"path": "api/a.rb"}'}}]},
+               {"role": "tool", "tool_call_id": "1", "name": "read_file", "subject": "api/a.rb",
+                "content": "\n".join(f"{i:5d}\tline {i}" for i in range(1, 200))},
+               {"role": "assistant", "content": "", "tool_calls": [{"id": "2", "type": "function", "function": {
+                   "name": "edit_file", "arguments": '{"path": "api/a.rb", "old": "x", "new": "y"}'}}]},
+               {"role": "tool", "tool_call_id": "2", "name": "edit_file", "subject": "api/a.rb", "content": "edited"}]
+    assert cli.rebase(history, "verify") is None and cli.proc is not None, "a session under the threshold stays"
+    cli.sent_chars = 300_000
+    before, after = cli.rebase(history, "verify")
+    assert before == 300_000 and 0 < after < 1_000, (before, after)
+    assert cli.proc is None and cli.sent == 0 and cli.sent_chars == 0 and cli.replay is True
+    assert cli.guidance_sent is None and cli.plan_sent is None and cli.tools_sent is None
+    cli.proc, cli.events = Proc(), queue.Queue()
+    cli.events.put(json.dumps({"type": "result", "result": "ok", "usage": {}, "total_cost_usd": 0.0}))
+    messages = [{"role": "system", "content": "s"}, {"role": "system", "content": "g"}, {"role": "system", "content": "p"},
+                {"role": "system", "content": "Round 9 of 40."}] + working.compact(history, len(history))
+    cli._turn(messages, registry.tools_for_step("verify"))
+    assert "[compacted] read_file api/a.rb lines 1-199" in cli.last_sent and "line 150" not in cli.last_sent
+    assert "assistant (earlier turn): read_file api/a.rb" in cli.last_sent and "edit_file api/a.rb" in cli.last_sent
+    assert cli.replay is False and cli.sent == len(history) and cli.sent_chars == len(cli.last_sent)
+    assert cli.rebase(history, "verify") is None, "just rebased: nothing to do"
+    router = backends.Router([cli])
+    cli.sent_chars = 300_000
+    assert router.rebase(history, "verify") is not None
+
+
 def test_graph_nodes_carry_their_end_line():
     from agentic_os_harness.engine.tracking import PATH_LINE
     from agentic_os_harness.graph import build, local
