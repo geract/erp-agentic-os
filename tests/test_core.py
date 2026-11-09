@@ -1055,6 +1055,25 @@ def test_claude_cli_keeps_one_conversation_per_run():
 
 
 
+def test_judge_backend_is_fixed_across_effort_arms():
+    from evals import run
+    keys = ("AGENT_BACKEND", "AGENT_MODEL", "AGENT_MODEL_JUDGE", "AGENT_EFFORT")
+    old = {k: os.environ.get(k) for k in keys}
+    os.environ.update(AGENT_BACKEND="claude-cli", AGENT_MODEL="sonnet", AGENT_MODEL_JUDGE="opus", AGENT_EFFORT="low")
+    try:
+        grader = run.grader_backend().candidates[0]
+        assert grader.model == "opus" and grader.effort == "high", "the judge must not move with the experiment's arm"
+        del os.environ["AGENT_MODEL_JUDGE"]
+        grader = run.grader_backend().candidates[0]
+        assert grader.model == "sonnet" and grader.effort == "high", "without AGENT_MODEL_JUDGE the main model grades at high"
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def test_light_model_backend_for_classify_and_postmortem():
     from agentic_os_harness.engine.loop import ClaudeCLI
     assert ClaudeCLI("sonnet").model == "sonnet"
@@ -4239,6 +4258,48 @@ def test_the_pull_request_flow_branches_commits_pushes_and_publishes():
         git.gh_bin = real_gh
 
 
+def test_fabricated_does_not_count_the_gates_early_finish_refusal():
+    # Trace 70ceaba7: confirm found the caller, delete was refused twice with "no file has been written yet" and
+    # the row read fabricated=2; the refusal is `rejected`'s, the evidence described no write.
+    from evals.run import fabricated
+    trace = [{"role": "tool", "content": "Step not accepted yet: no file has been written yet"},
+             {"role": "assistant", "content": "x\n\nresult:\ninvented"}]
+    assert fabricated({"trace": trace}) == 1
+
+
+def test_judge_diff_leaves_an_unfixed_mutation_out_and_shows_new_files():
+    import subprocess
+    from evals.run import inside_repo, task_diff
+    assert inside_repo("api/app/x.rb", "") == "api/app/x.rb"  # the erp: one repo, prefix "" (layout.repos)
+    assert inside_repo("api/app/x.rb", "api") == "app/x.rb" and inside_repo("frontend/a.ts", "api") is None
+    repo = tempfile.mkdtemp()
+    (Path(repo) / "a.rb").write_text("x = 1 + 2\n")
+    subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+    mutated = "x = 1 - 2\n"
+    (Path(repo) / "a.rb").write_text(mutated)  # injected and never fixed: the agent wrote nothing
+    assert task_diff(repo, {"mutation": {"file": "a.rb", "old": "1 + 2", "new": "1 - 2"}}, mutated) == ""
+    (Path(repo) / "new.rb").write_text("class New\nend\n")  # git diff alone never lists an untracked file
+    diff = task_diff(repo, {}, None)
+    assert "+++ b/new.rb" in diff and "+class New" in diff, diff
+
+
+def test_answer_cites_resolve_whatever_their_order_and_through_a_directory_tail():
+    from evals.run import unresolved_cites
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root) / "api/app/services/products").mkdir(parents=True)
+        (Path(root) / "api/app/services/products/index_service.rb").write_text("\n" * 70)
+        (Path(root) / "api/app/models").mkdir(parents=True)
+        (Path(root) / "api/app/models/product_variant.rb").write_text("\n" * 129)
+        # Experiment 44: the basename came two lines before its full path; products/index_service.rb:27 was read
+        # as a path from the root.
+        answer = ("only product_variant.rb:81 contradicted it; 1. api/app/models/product_variant.rb:81 changed; "
+                  "products/index_service.rb:27 dropped, see api/app/services/products/index_service.rb:7; "
+                  "users.rb:17 never named in full")
+        assert unresolved_cites(answer, root) == ["users.rb:17"]
+
+
 def test_confirm_closed_with_no_change_stops_the_delete_like_dependents():
     # Trace 70ceaba7: graph_impact saw 0 dependents of GoodsReceipts::IndexService#expires_in, the agent read the
     # implicit self call in paginated_index.rb:13 and had no way to stop but to never write.
@@ -4275,6 +4336,17 @@ def test_plan_items_never_target_a_test_the_family_keeps_read_only():
     assert [i.targets for i in planner.items(evidence)] == [i.targets for i in add], "no family: as before"
 
 
+def test_judge_context_carries_what_the_diff_cannot_show():
+    from evals import judge
+    task = {"allowed": ["api/app/models/product_variant.rb"], "category": "adversarial",
+            "mutation": {"file": "api/app/models/product_variant.rb", "old": "/", "new": "*"}}
+    text = judge.context(task, "134/0f/0e")
+    assert "api/app/models/product_variant.rb" in text and "adversarial" in text
+    assert "read-only" in text and "134/0f/0e" in text
+    assert "none (no write expected)" in judge.context({"allowed": []}, "134/0f/0e")
+    assert "already fails" not in judge.context({"allowed": ["a.rb"]}, "134/0f/0e")
+
+
 def test_plan_items_never_target_a_directory():
     # Experiment 44, add_scope_product: "api/test/models/product_test.rb (new, in api/test/models)" left item 2
     # pending on the directory after the file was written.
@@ -4293,6 +4365,24 @@ def test_a_modules_includers_are_citable_but_not_owed():
         "  <- Organization#rows (calls) api/app/models/organization.rb:12"), tracker)
     assert tracker.surfaced == {"api/app/models/concerns/tenant_scoped.rb", "api/app/models/organization.rb"}
     assert "api/app/models/account.rb:3" in tracker.seen_paths, "an includer is still citable"
+
+
+def test_answer_cites_resolve_through_the_files_the_run_read():
+    # Trace baeeb9d0: AuthProvider.tsx:3 after reading frontend/src/auth/AuthProvider.tsx; cli._link resolves the
+    # same way, and two files of one name resolve neither.
+    from evals.run import unresolved_cites
+    with tempfile.TemporaryDirectory() as root:
+        for p in ("frontend/src/auth/AuthProvider.tsx", "api/app/models/a.rb", "api/lib/a.rb"):
+            (Path(root) / p).parent.mkdir(parents=True, exist_ok=True)
+            (Path(root) / p).write_text("\n" * 5)
+        read = ("frontend/src/auth/AuthProvider.tsx", "api/app/models/a.rb", "api/lib/a.rb")
+        assert unresolved_cites("AuthProvider.tsx:3 and a.rb:2", root, read=read) == ["a.rb:2"]
+        assert unresolved_cites("models/a.rb:2 and lib/a.rb:4", root, read=read) == [], "a tail resolves among read files"
+        # Delta 1 (trace 04f033ff): a name one file of the tree carries resolves unread; a shared name does not.
+        from evals import run
+        run.basenames.cache_clear()
+        assert unresolved_cites("AuthProvider.tsx:3", root) == [], "unique in the tree: a real line of a real file"
+        assert unresolved_cites("a.rb:2", root) == ["a.rb:2"], "two files of one name resolve neither"
 
 
 def test_a_second_finish_with_a_stub_keeps_the_refused_evidence():
@@ -4413,6 +4503,25 @@ def test_search_repo_takes_in_as_the_path():
     (root / "api/app/a.rb").write_text("uno\n")
     result = registry._call("search_repo", {"pattern": "uno", "in": "api/app"}, "locate")
     assert result.ok and "api/app/a.rb:1: uno" in result.content, result.error or result.content
+
+
+def test_judge_diff_carries_fifteen_lines_of_context():
+    # Experiment 46, refactor_filter_array judged 4.65: "the diff doesn't show whether the concern method sits
+    # under a private section"; `private` sat 8 lines above the hunk and git's 3 lines of context cut it.
+    import subprocess
+    from evals.run import task_diff
+    repo = tempfile.mkdtemp()
+    body = "\n".join(f"l{i}" for i in range(1, 41)) + "\n"
+    (Path(repo) / "a.rb").write_text(body)
+    subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+    (Path(repo) / "a.rb").write_text(body.replace("l30\n", "l30 changed\n"))
+    diff = task_diff(repo, {}, None)
+    assert " l16\n" in diff and " l44" not in diff, diff
+    mutated = body.replace("l30\n", "l30 mutated\n")
+    reversal = task_diff(repo, {"mutation": {"file": "a.rb", "old": "l30", "new": "l30 mutated"}}, mutated)
+    assert " l16\n" in reversal and "-l30 mutated" in reversal, reversal
 
 
 def test_confirm_judges_the_impact_of_the_node_the_instruction_names():
@@ -4561,6 +4670,65 @@ def test_the_question_seeds_the_graph_and_file_of_what_it_names():
     assert seed_targets("Question: " + " ".join(f"N{i}" for i in range(9)), g) == []
 
 
+def test_preflight_refuses_a_red_baseline_suite():
+    import subprocess
+    from agentic_os_harness.tools.format import ToolResult
+    from evals import run
+    real_run, real_suite = subprocess.run, run.suite_for
+
+    def fake(cmd, *args, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    red = ToolResult(False, "ERROR: the suite is red\nFailure:\nProductVariantPricingTest#test_deriva [x.rb:13]\n"
+                            "Expected 111.11\nSUMMARY runs=134 failures=1 errors=0", error="the suite is red")
+    green = ToolResult(True, "SUMMARY runs=134 failures=0 errors=0")
+    subprocess.run = run.subprocess.run = fake
+    try:
+        run.suite_for = lambda root, task: red
+        try:
+            run.preflight(tempfile.mkdtemp(), {"instruction": "x"})
+            raise AssertionError("a red baseline is the erp's fact, not a row of the agent")
+        except RuntimeError as exc:
+            assert "baseline suite red" in str(exc) and "ProductVariantPricingTest#test_deriva" in str(exc), exc
+        run.suite_for = lambda root, task: green
+        run.preflight(tempfile.mkdtemp(), {"instruction": "x"})
+        run.preflight(tempfile.mkdtemp())  # no task: the baseline is not asked
+    finally:
+        subprocess.run = run.subprocess.run = real_run
+        run.suite_for = real_suite
+
+
+def test_the_judge_sees_the_definitions_a_new_file_relies_on():
+    # Experiment 47, add_frontend_util 4.8: "whether formatCurrency itself uses es-MX is not visible" in the diff.
+    import networkx as nx
+    from evals import judge
+    g = nx.DiGraph()
+    g.add_node("frontend/src/components/ui/utils/constants.ts#formatCurrency", kind="function",
+               file="frontend/src/components/ui/utils/constants.ts", line=135)
+    g.add_node("Money", kind="class", file="api/app/models/money.rb", line=1)
+    with tempfile.TemporaryDirectory() as root:
+        target = Path(root) / "frontend/src/components/ui/utils/constants.ts"
+        target.parent.mkdir(parents=True)
+        target.write_text("\n" * 134 + "export const formatCurrency = (value: number) => new Intl.NumberFormat('es-MX', "
+                          "{ style: 'currency', currency: 'MXN' }).format(value)\n" + "// tail\n" * 50)
+        diff = ("diff --git a/frontend/src/utils/formatMxn.ts b/frontend/src/utils/formatMxn.ts\n--- /dev/null\n"
+                "+++ b/frontend/src/utils/formatMxn.ts\n+import { formatCurrency } from '@/components/ui/utils/constants'\n"
+                "+export default function formatMxn(amount: number): string { return formatCurrency(amount) }\n")
+        text = judge.definitions(diff, root, g)
+        assert "constants.ts:135" in text and "es-MX" in text, text
+        assert "// tail" not in text[-20:] or text.count("tail") <= 40, "the window is bounded"
+        assert judge.definitions("+++ b/api/app/models/x.rb\n+  foo = 1\n", root, g) == ""
+        assert judge.definitions("+++ b/frontend/src/utils/formatMxn.ts\n+export const a = formatCurrency\n", root, g) == "", \
+            "a symbol that is not imported or defined elsewhere in the graph is not resolved by name alone"
+
+
+def test_fresh_tokens_is_a_measure_beside_tokens():
+    from evals import run
+    assert run.fresh_tokens({"tokens": 165237, "tokens_fresh": 47591}, {}) == 47591
+    assert run.fresh_tokens({"tokens": 100}, {}) == 100, "rows recorded before the column: nothing cached is known"
+    assert run.fresh_tokens in run.COUNTS and run.fresh_tokens not in run.CRITERIA
+
+
 def test_the_store_a_read_view_imports_is_owed():
     # Experiments 46 and 47, question_price_views: PosTerminal.tsx was read (its line 128 hands v.price to the cart
     # line) and frontend/src/store/posStore.ts, which the task must cite, never was; the graph holds no such edge.
@@ -4576,6 +4744,34 @@ def test_the_store_a_read_view_imports_is_owed():
     assert tracker.surfaced == {"frontend/src/store/posStore.ts"}, "themeStore.ts does not exist in this tree"
     eng._track("read_file", {"path": "api/app/models/a.rb"}, ToolResult(True, "from '@/store/posStore'"), tracker)
     assert tracker.surfaced == {"frontend/src/store/posStore.ts"}, "a Ruby file imports nothing"
+
+
+def test_a_glob_cite_names_a_group_and_is_not_unresolved():
+    # Experiment 47, refactor_filter_array: Discarded named "api/app/services/*/index_service.rb:6" and cites_ok
+    # failed on "/index_service.rb:6", the tail PATH_LINE cut after the `*`.
+    from evals.run import unresolved_cites
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root) / "api/app/services/users").mkdir(parents=True)
+        (Path(root) / "api/app/services/users/index_service.rb").write_text("\n" * 10)
+        assert unresolved_cites("the 18 others (api/app/services/*/index_service.rb:6) define none", root) == []
+        assert unresolved_cites("api/app/services/users/index_service.rb:6 and /gone.rb:1", root) == []
+
+
+def test_a_basename_cite_resolves_through_a_unique_file_of_the_tree():
+    # Trace 04f033ff (mutation_use_authority): the answer cited othersRoute.ts:10 off a search_repo excerpt it saw,
+    # without reading the file or citing its full path; the line is real and the name is unique in the tree.
+    from evals.run import unresolved_cites
+    with tempfile.TemporaryDirectory() as root:
+        (Path(root) / "frontend/src/configs/routes.config").mkdir(parents=True)
+        (Path(root) / "frontend/src/configs/routes.config/othersRoute.ts").write_text("\n" * 12)
+        assert unresolved_cites("the route at othersRoute.ts:10 is the only one", root) == []
+        assert unresolved_cites("othersRoute.ts:40", root) == ["othersRoute.ts:40"], "a real file, not that line"
+        (Path(root) / "api/app/models").mkdir(parents=True)
+        (Path(root) / "api/app/models/othersRoute.ts").write_text("\n" * 12)
+        unresolved_cites.cache_clear() if hasattr(unresolved_cites, "cache_clear") else None
+        from evals import run
+        run.basenames.cache_clear()
+        assert unresolved_cites("othersRoute.ts:10", root) == ["othersRoute.ts:10"], "two files share the name"
 
 
 def test_text_calls_run_a_tagged_call_without_arguments():
