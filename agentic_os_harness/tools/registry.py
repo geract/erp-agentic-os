@@ -1,4 +1,5 @@
 import os
+import time
 
 from openinference.instrumentation import get_tool_attributes
 from opentelemetry.trace import Status, StatusCode
@@ -14,13 +15,17 @@ SPECS = {
     "read_file": {
         "fn": files.read_file,
         "description": "Read a repository file: whole when it has 600 lines or fewer, otherwise 300 numbered lines "
-                       "from start_line. A window also closes at 40,000 characters and a line longer than 1,000 is "
+                       "from start_line. With end_line, only start_line..end_line: a dependent the graph lists as "
+                       "path:a-b is read as that range, and so are the lines you will edit (edit_file needs the exact "
+                       "text, not the whole file); the question's own file, or one it says all/every/todas about, is "
+                       "read whole. A window also closes at 40,000 characters and a line longer than 1,000 is "
                        "cut: text inside a minified or generated file is found with search_repo and its path.",
         "parameters": {"type": "object",
                        "properties": {"path": {"type": "string"},
-                                      "start_line": {"type": "integer"}},
+                                      "start_line": {"type": "integer"},
+                                      "end_line": {"type": "integer"}},
                        "required": ["path"]},
-        "steps": {"locate", "diagnose", "fix", "verify", "impact", "delete", "review"},
+        "steps": {"locate", "diagnose", "fix", "impact", "delete", "review", "publish"},
     },
     "git_status": {
         "fn": git.git_status,
@@ -66,7 +71,7 @@ SPECS = {
                                       "old": {"type": "string"},
                                       "new": {"type": "string"}},
                        "required": ["path", "old", "new"]},
-        "steps": {"fix", "verify"},
+        "steps": {"fix"},
     },
     "write_file": {
         "fn": files.write_file,
@@ -92,42 +97,51 @@ SPECS = {
                        "text around each match: that is how a build artifact or a minified file is searched.",
         "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
                        "required": ["pattern"]},
-        "steps": {"locate", "diagnose", "fix", "verify"},
+        "steps": {"locate", "diagnose", "fix"},
     },
     "run_tests": {
         "fn": ruby.run_tests,
         "description": "Run the Rails API's Minitest suite (api/) and report the summary. Without paths the whole "
                        "suite runs; with paths only those files run. Pass paths that list_files or search_repo showed, "
                        "never guessed ones: tests live in api/test/models, api/test/requests, api/test/services, "
-                       "api/test/integration and api/test/channels, and api/test/controllers is empty. verify needs the "
-                       "whole suite.",
+                       "api/test/integration and api/test/channels, and api/test/controllers is empty. In fix, paths are "
+                       "required: the test file of the plan item you just wrote; the gates step runs the whole suite.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
-        "steps": {"reproduce", "verify"},
+        # In fix too, with paths: trace 3d14e304 iterated one red test through finish → verify → whole suite →
+        # replan, twice per run, and stopped "verify red" three runs in a row.
+        "steps": {"reproduce", "fix", "gates"},
     },
     "run_vitest": {
         "fn": node.run_vitest,
         "description": "Run the frontend's vitest suite (frontend/) and report the summary. Without paths the whole "
-                       "suite runs; with paths only those files run. verify needs the whole suite.",
+                       "suite runs; with paths only those files run. In fix, paths are required: the test file of the plan "
+                       "item you just wrote; the gates step runs the whole suite.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
-        "steps": {"reproduce", "verify"},
+        # In fix too, with paths, as run_tests: runs b7162acf and 80f36044 wrote a frontend test in fix, could not run
+        # it there, and met its red in verify (one replan each).
+        "steps": {"reproduce", "fix", "gates"},
     },
     "run_tsc": {
         "fn": node.run_tsc,
         "description": "Type-check the frontend with tsc --noEmit and report the errors in the given files. The project "
                        "has pre-existing type errors, in the files you wrote too: the bar is no new error in them, and "
-                       "the result says when every error shown predates the run.",
+                       "the result says when every error shown predates the run. In fix, paths are required: the files "
+                       "you wrote; the gates step runs it over every file the run wrote.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
-        "steps": {"verify"},
+        # In fix too, with paths: run dcc41ecc's replan asked fix to re-check tsc and eslint and fix had neither tool.
+        "steps": {"fix", "gates"},
     },
     "run_eslint": {
         "fn": node.run_eslint,
-        "description": "Run eslint on the given frontend files.",
+        "description": "Run eslint on the given frontend files. The bar is no new error in the files you wrote: an error "
+                       "they carried before the run is not yours to fix, and the result says when the gate accepts them. "
+                       "In fix, paths are required: the files you wrote.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
-        "steps": {"verify"},
+        "steps": {"fix", "gates"},
     },
     "run_rubocop": {
         "fn": ruby.run_rubocop,
@@ -135,7 +149,7 @@ SPECS = {
                        "the files you wrote: an offence they carried before the run is not yours to fix.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
-        "steps": {"verify"},
+        "steps": {"gates"},
     },
     "graph_query": {
         "fn": graph_tools.graph_query,
@@ -235,7 +249,7 @@ SPECS = {
                        "cache_key_prefix and serializer_class.",
         "parameters": {"type": "object",
                        "properties": {"paths": {"type": "array", "items": {"type": "string"}}}},
-        "steps": {"verify"},
+        "steps": {"gates"},
     },
 }
 
@@ -244,7 +258,7 @@ FINISH_STEP = {
     "function": {
         "name": "finish_step",
         "description": "Declare the current plan step done, with the evidence that satisfies its goal. In the plan step "
-                       "and in verify of a family that writes, the evidence is what the user reads (the plan state says "
+                       "of a family that writes, the evidence is what the user reads (the plan state says "
                        "its shape); elsewhere it is the gate's: paths and one line per fact.",
         "parameters": {"type": "object",
                        "properties": {
@@ -267,15 +281,40 @@ FINISH_STEP = {
     },
 }
 
+# After a refusal that kept the evidence: notes alone close the step, the evidence is sent only when what was read changes it.
+FINISH_STEP_KEPT = {
+    "type": "function",
+    "function": {
+        **FINISH_STEP["function"],
+        "parameters": {
+            **FINISH_STEP["function"]["parameters"],
+            "properties": {
+                **FINISH_STEP["function"]["parameters"]["properties"],
+                "evidence": {"type": "string",
+                             "description": "Your refused evidence is kept and stands: omit this, send notes only. Write it "
+                                            "again only when what you read since changes it."}},
+            "required": []},
+    },
+}
 
-def tools_for_step(step: str) -> list[dict]:
+
+# The whole-codebase tools: a task understood as one area (scope [], not all) has no use for them, and graph_overview
+# is an LLM pass of its own (17 s, $0.056 in run b7162acf, for a change to one screen).
+WIDE_TOOLS = ("graph_overview", "graph_hubs")
+
+
+def tools_for_step(step: str, kept: bool = False, one_area: bool = False) -> list[dict]:
+    """kept: a finish was refused with its evidence kept, so the next one may carry notes alone (run b7162acf re-sent
+    a 3,435-token plan after such a refusal). one_area: the instruction covers one area, no whole-codebase tools."""
     off = set(filter(None, os.environ.get("AGENT_TOOLS_OFF", "").split(",")))  # the harness's control runs
+    if one_area:
+        off |= set(WIDE_TOOLS)
     tools = [{"type": "function",
               "function": {"name": name,
                            "description": spec["description"],
                            "parameters": spec["parameters"]}}
              for name, spec in SPECS.items() if step in spec["steps"] and name not in off]
-    tools.append(FINISH_STEP)
+    tools.append(FINISH_STEP_KEPT if kept else FINISH_STEP)
     return tools
 
 
@@ -286,7 +325,11 @@ def dispatch(name: str, args: dict, step: str, llm=None) -> ToolResult:
         span.set_attributes(get_tool_attributes(name=name, description=spec["description"] if spec else None,
                                                 parameters=spec["parameters"] if spec else ""))
         span.set_input(args)
+        started = time.monotonic()
         result = _call(name, args, step, llm)
+        if not result.duration:
+            # Only run_command timed itself: the log said `graph_overview … 0.0s` of a 17 s call (run b7162acf).
+            result.duration = time.monotonic() - started
         span.set_output(result.render())
         if not result.ok:
             span.set_status(Status(StatusCode.ERROR, result.error))
@@ -297,10 +340,16 @@ def _call(name: str, args: dict, step: str, llm=None) -> ToolResult:
     spec = SPECS.get(name)
     if spec is None or step not in spec["steps"]:
         return ToolResult(False, error=f"unknown tool {name} in step {step}")
+    if name in ("run_tests", "run_vitest", "run_tsc", "run_eslint") and step == "fix" and not args.get("paths"):
+        return ToolResult(False, error=f"in fix {name} takes the paths of the files you wrote; "
+                                       "the gates step runs it over everything the run wrote")
     # These two run their own LLM passes. Handing them the run's backend keeps their tokens on the
     # episode's counters and their turns on the warm session, instead of a cold process per call.
     if spec.get("wants_llm") and llm is not None:
         args = {**args, "llm": llm}
+    if name == "search_repo" and "in" in args:
+        # The prompts spell the scope as `in <dir>`; experiment 46 sent it as an argument and got "bad arguments".
+        args = {("path" if key == "in" else key): value for key, value in args.items()}
     try:
         return spec["fn"](**args)
     except TypeError as exc:

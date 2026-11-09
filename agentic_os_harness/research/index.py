@@ -59,6 +59,12 @@ def replace(kind: str, chunks: list[dict]) -> int:
     return len(chunks)
 
 
+def counts() -> dict[str, int]:
+    """Chunks per kind, to tell a stale index from the tree (675 comments indexed of 997 in it on 2026-11-08)."""
+    with connect() as conn:
+        return dict(conn.execute("select kind, count(*) from chunks group by kind").fetchall())
+
+
 def document_attributes(rows: list[dict]) -> dict:
     return get_retriever_attributes(documents=[
         Document(id=str(r["id"]), content=r["content"], score=r["score"],
