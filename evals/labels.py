@@ -41,6 +41,7 @@ GATES = (
     ("search_repo listed files", "surfaced_not_read"),  # the wording until 2026-11, still in recorded episodes
     ("search_repo or the graph listed files", "surfaced_not_read"),
     ("named in notes without being read", "dismissed_carries_term"),
+    ("the plan edits files it has not read", "plan_edits_unread"),
     ("evidence must cite a file", "cite_missing"),
     ("run the test suite after the last write", "suite_stale"),
     ("the last test run is red", "suite_red"),

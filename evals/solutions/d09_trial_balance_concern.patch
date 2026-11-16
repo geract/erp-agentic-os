@@ -1,0 +1,186 @@
+diff --git a/api/app/controllers/api/v1/reports/balance_sheets_controller.rb b/api/app/controllers/api/v1/reports/balance_sheets_controller.rb
+index 296091a..9285a63 100644
+--- a/api/app/controllers/api/v1/reports/balance_sheets_controller.rb
++++ b/api/app/controllers/api/v1/reports/balance_sheets_controller.rb
+@@ -5,6 +5,7 @@ module Api
+     module Reports
+       class BalanceSheetsController < Api::V1::BaseController
+         include ReportAuthorization
++        include TrialBalanceBuilder
+ 
+         # GET /api/reports/balance_sheet
+         def show
+@@ -35,35 +36,6 @@ module Api
+           end
+           render json: result
+         end
+-
+-        private
+-
+-        def build_trial_balance(from, to)
+-          org = Current.organization
+-          accts = Account.for_organization(org).ordered.includes(:journal_lines)
+-
+-          accts.map do |acct|
+-            lines = JournalLine
+-              .joins(:journal_entry)
+-              .where(account_id: acct.id, journal_entries: { status: "posted", organization_id: org.id })
+-
+-            lines = lines.where("journal_entries.entry_date >= ?", from) if from
+-            lines = lines.where("journal_entries.entry_date <= ?", to)   if to
+-
+-            total_debit  = lines.sum(:debit)
+-            total_credit = lines.sum(:credit)
+-
+-            {
+-              account_id:   acct.id,
+-              code:         acct.code,
+-              name:         acct.name,
+-              account_type: acct.account_type,
+-              debit:        total_debit,
+-              credit:       total_credit,
+-              balance:      acct.normal_balance == "debit" ? total_debit - total_credit : total_credit - total_debit
+-            }
+-          end
+-        end
+       end
+     end
+ end
+diff --git a/api/app/controllers/api/v1/reports/profit_and_losses_controller.rb b/api/app/controllers/api/v1/reports/profit_and_losses_controller.rb
+index 1bd9bbe..0a67aca 100644
+--- a/api/app/controllers/api/v1/reports/profit_and_losses_controller.rb
++++ b/api/app/controllers/api/v1/reports/profit_and_losses_controller.rb
+@@ -5,6 +5,7 @@ module Api
+     module Reports
+       class ProfitAndLossesController < Api::V1::BaseController
+         include ReportAuthorization
++        include TrialBalanceBuilder
+ 
+         # GET /api/reports/profit_and_loss
+         def show
+@@ -31,35 +32,6 @@ module Api
+           end
+           render json: result
+         end
+-
+-        private
+-
+-        def build_trial_balance(from, to)
+-          org = Current.organization
+-          accts = Account.for_organization(org).ordered.includes(:journal_lines)
+-
+-          accts.map do |acct|
+-            lines = JournalLine
+-              .joins(:journal_entry)
+-              .where(account_id: acct.id, journal_entries: { status: "posted", organization_id: org.id })
+-
+-            lines = lines.where("journal_entries.entry_date >= ?", from) if from
+-            lines = lines.where("journal_entries.entry_date <= ?", to)   if to
+-
+-            total_debit  = lines.sum(:debit)
+-            total_credit = lines.sum(:credit)
+-
+-            {
+-              account_id:   acct.id,
+-              code:         acct.code,
+-              name:         acct.name,
+-              account_type: acct.account_type,
+-              debit:        total_debit,
+-              credit:       total_credit,
+-              balance:      acct.normal_balance == "debit" ? total_debit - total_credit : total_credit - total_debit
+-            }
+-          end
+-        end
+       end
+     end
+ end
+diff --git a/api/app/controllers/api/v1/reports/trial_balances_controller.rb b/api/app/controllers/api/v1/reports/trial_balances_controller.rb
+index 23b779b..2e9bbc9 100644
+--- a/api/app/controllers/api/v1/reports/trial_balances_controller.rb
++++ b/api/app/controllers/api/v1/reports/trial_balances_controller.rb
+@@ -5,6 +5,7 @@ module Api
+     module Reports
+       class TrialBalancesController < Api::V1::BaseController
+         include ReportAuthorization
++        include TrialBalanceBuilder
+ 
+         # GET /api/reports/trial_balance
+         def show
+@@ -18,35 +19,6 @@ module Api
+           end
+           render json: result
+         end
+-
+-        private
+-
+-        def build_trial_balance(from, to)
+-          org = Current.organization
+-          accts = Account.for_organization(org).ordered.includes(:journal_lines)
+-
+-          accts.map do |acct|
+-            lines = JournalLine
+-              .joins(:journal_entry)
+-              .where(account_id: acct.id, journal_entries: { status: "posted", organization_id: org.id })
+-
+-            lines = lines.where("journal_entries.entry_date >= ?", from) if from
+-            lines = lines.where("journal_entries.entry_date <= ?", to)   if to
+-
+-            total_debit  = lines.sum(:debit)
+-            total_credit = lines.sum(:credit)
+-
+-            {
+-              account_id:   acct.id,
+-              code:         acct.code,
+-              name:         acct.name,
+-              account_type: acct.account_type,
+-              debit:        total_debit,
+-              credit:       total_credit,
+-              balance:      acct.normal_balance == "debit" ? total_debit - total_credit : total_credit - total_debit
+-            }
+-          end
+-        end
+       end
+     end
+ end
+diff --git a/api/app/controllers/concerns/trial_balance_builder.rb b/api/app/controllers/concerns/trial_balance_builder.rb
+new file mode 100644
+index 0000000..c1b3581
+--- /dev/null
++++ b/api/app/controllers/concerns/trial_balance_builder.rb
+@@ -0,0 +1,36 @@
++# frozen_string_literal: true
++
++# Balanza de comprobación por cuenta (pólizas posteadas entre from y to, ambos opcionales):
++# la base de los reportes de balanza, estado de resultados y balance general.
++module TrialBalanceBuilder
++  extend ActiveSupport::Concern
++
++  private
++
++  def build_trial_balance(from, to)
++    org = Current.organization
++    accts = Account.for_organization(org).ordered.includes(:journal_lines)
++
++    accts.map do |acct|
++      lines = JournalLine
++        .joins(:journal_entry)
++        .where(account_id: acct.id, journal_entries: { status: "posted", organization_id: org.id })
++
++      lines = lines.where("journal_entries.entry_date >= ?", from) if from
++      lines = lines.where("journal_entries.entry_date <= ?", to)   if to
++
++      total_debit  = lines.sum(:debit)
++      total_credit = lines.sum(:credit)
++
++      {
++        account_id:   acct.id,
++        code:         acct.code,
++        name:         acct.name,
++        account_type: acct.account_type,
++        debit:        total_debit,
++        credit:       total_credit,
++        balance:      acct.normal_balance == "debit" ? total_debit - total_credit : total_credit - total_debit
++      }
++    end
++  end
++end

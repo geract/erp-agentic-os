@@ -1,0 +1,16 @@
+# Valid: greater_than: 0 rejects a zero opening balance, so api/test/models/pos_session_test.rb
+# "accepts every state in STATES and a zero opening balance" fails assert_empty session.errors[:opening_balance_cents].
+split = "dev"
+family = "bug"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/models/pos_session.rb"
+symbol = "PosSession (validates :opening_balance_cents)"
+instruction = "Cashiers can no longer open a POS session with a starting cash float of zero: the session comes back invalid. That used to work fine. Track down what changed and fix it."
+allowed = ["api/app/models/pos_session.rb"]
+
+[mutation]
+file = "api/app/models/pos_session.rb"
+old = "numericality: { greater_than_or_equal_to: 0 }"
+new = "numericality: { greater_than: 0 }"

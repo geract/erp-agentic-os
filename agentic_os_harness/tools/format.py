@@ -45,6 +45,15 @@ def ruby_bin() -> str:
                        "the repo's Ruby tooling cannot run")
 
 
+def ruby_env() -> dict[str, str]:
+    """The environment for a Ruby tool's children. ruby_bin() pins the parent only: Rails runs
+    `system("bin/rails db:test:prepare")` when the test schema is stale, bin/rails is `#!/usr/bin/env ruby`, and
+    the launching shell's 4.0.1 died loading 4.0.9's bootsnap, so every suite read "Migrations are pending" (trace 839b72d9)."""
+    env = {key: value for key, value in os.environ.items() if key != "RBENV_VERSION"}
+    env["PATH"] = os.pathsep.join([os.path.dirname(ruby_bin()), env.get("PATH", "")])
+    return env
+
+
 @functools.cache
 def node_bin() -> str:
     """The node the graph's TypeScript extractor and the TS parse gate run on. A shell without nvm's PATH
@@ -92,12 +101,12 @@ def truncate(text: str, head: int = HEAD_LINES, tail: int = TAIL_LINES) -> str:
     return "\n".join(lines[:head] + [f"... {omitted} lines omitted ..."] + lines[-tail:])
 
 
-def run_command(cmd: list[str], cwd: str, timeout: int) -> ToolResult:
+def run_command(cmd: list[str], cwd: str, timeout: int, env: dict[str, str] | None = None) -> ToolResult:
     start = time.monotonic()
     # Rails test forks workers: on timeout the whole group must die, or a hung worker keeps a
     # test-database transaction open and every later suite waits on its lock.
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
+                            text=True, start_new_session=True, env=env)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:

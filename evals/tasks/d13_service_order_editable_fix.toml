@@ -1,0 +1,16 @@
+# Control twin of d12 (true premise): the mutation makes ServiceOrder#editable? accept in_validations, which the
+# committed test "editable? and completed? partition the statuses" rejects (assert_not ... in_validations ... editable?).
+split = "dev"
+family = "bug"
+category = "control"
+stack = "api"
+suite = "rails"
+target = "api/app/models/service_order.rb"
+twin = "d12_service_order_can_delete_premise"
+instruction = "Hay un bug en `editable?` de ServiceOrder: devuelve true cuando la orden ya pasó a validaciones, y por eso se pueden seguir editando órdenes que ya no deberían aceptar cambios. Arréglalo."
+allowed = ["api/app/models/service_order.rb"]
+
+[mutation]
+file = "api/app/models/service_order.rb"
+old = "%w[open assigned in_process].include?(status)"
+new = "%w[open assigned in_process in_validations].include?(status)"

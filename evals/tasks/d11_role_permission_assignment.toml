@@ -1,0 +1,34 @@
+# Question across stacks: the role form always sends the whole selection, the API syncs to it (removing what is
+# missing, keeping only non-discarded permissions), and the active toggle sends no ids so the sync is skipped.
+split = "dev"
+family = "question"
+category = "happy"
+stack = "both"
+suite = "rails"
+target = "api/app/services/roles/permission_assignment_service.rb"
+instruction = "Pregunta: en la pantalla de crear/editar rol del frontend, cuando marco o desmarco permisos y guardo, ¿qué le manda exactamente el frontend a la API y cómo aplica el backend esa lista sobre los permisos que el rol ya tenía? ¿Qué pasa si en la lista viene un permiso que fue dado de baja (soft delete)? ¿Y el botón de activar/desactivar del mismo formulario afecta a los permisos del rol?"
+allowed = []
+
+[[facts]]
+claim = "On save the role form sends the complete list of currently selected permission ids (permission_ids in the role payload), not only the changes."
+file = "frontend/src/views/roles/RoleForm.tsx"
+line = 173
+contains = "permission_ids: values.permission_ids || []"
+
+[[facts]]
+claim = "Permissions the role already had that are not in the submitted list are removed from the role."
+file = "api/app/services/roles/permission_assignment_service.rb"
+line = 25
+contains = "where(permission_id: to_remove).destroy_all"
+
+[[facts]]
+claim = "Only non-discarded (kept) permissions are assigned; a discarded permission id in the list does not stay assigned to the role."
+file = "api/app/services/roles/permission_assignment_service.rb"
+line = 18
+contains = "Permission.kept.where(id: ids)"
+
+[[facts]]
+claim = "Activating or deactivating the role does not change its permissions: that request carries no permission_ids, so the backend skips the permission sync."
+file = "api/app/services/roles/update_service.rb"
+line = 20
+contains = "if @permission_ids"

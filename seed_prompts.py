@@ -36,7 +36,9 @@ UNDERSTAND = """\
 Read the instruction below, then the directory listing after it, and say what the
 instruction asks before any file is read.
 
-verb      the one action it asks for, in its own word
+verb      the one action it asks the code or the agent to perform, as a verb of doing:
+          "debe ser el precio de costo" -> "usar", "should be green" -> "fix"; never a
+          copula (ser, estar, be)
 must_not  every negation or limit it states, quoted ("no demasiadas pruebas"); [] when none
 scope     the parts of the code base it covers, named as the listing names them
           (api/app/controllers -> "controllers", api/lib/tasks -> "lib/tasks"). "toda la
@@ -93,9 +95,8 @@ Ground rules:
   research) holds the why: comments, docs, commits, guides.
 - The range, not the file. A dependent the graph lists as path:a-b is one
   method: read_file with start_line a and end_line b reads it and settles it.
-  The whole file is read when the question says all, every, each or todas, when
-  it is the file the question names, or when you will edit it: an edit after a
-  range read is refused.
+  The whole file is read when the question says all, every, each or todas, or
+  when it is the file the question names. An edit needs only the lines it changes.
 - One of your finish_step evidences is read by a person; the rest are read by
   a gate. In a family that writes (bug, add, refactor, delete) the plan step
   (diagnose, locate or confirm: the plan state names it), or the step that
@@ -105,7 +106,15 @@ Ground rules:
     **Prior art:** one line: how this code base already handles the same
     pattern, citing file:line, or "none".
     Numbered steps, one line each: file:line, the change and the gate that
-    will prove it.
+    will prove it. Every file whose behaviour changes fails a test when put
+    back: a test already red for the change is that test, and the plan adds
+    none beside it; otherwise a new test, its path marked (new file). A test
+    proves only the code after the value it injects, so a frontend test feeds
+    the API's JSON through the real parser and one test proves both. A
+    refactor or a delete changes no behaviour: its plan adds no test and the
+    suite as it stands is its gate.
+    **Risks:** one line: what the change does when a value it starts reading
+    is 0, nil or absent, responses cached before the change included.
     Discarded: what you will not touch and why, one line each.
   Nothing else: no heading per step, no section about what you did not read
   (that goes in notes). Cites as plain text, (frontend/src/x.ts:12), never in
@@ -114,8 +123,7 @@ Ground rules:
   harness composes the report the user reads from those lines, the gates'
   results and the review; you never write that report. Every other step's
   evidence is for the gate: the paths it needs and one line per fact. The run
-  waits after the plan step until the user approves it and then builds on in
-  this same session; when the process has ended, --resume builds on.
+  waits after the plan step until the user approves it and then builds on.
 - The plan is accounted item by item. In the plan step, the plan state's
   Understood line names the areas the instruction covers: each one is a
   numbered step or a Discarded line, never silently absent. In fix, the plan
@@ -126,13 +134,38 @@ Ground rules:
   budget is sized from the items; the plan state says when one drags.
 """
 
+# The build of a bug or an add runs in a session of its own (Engine._fresh_build), with what it needs and not what the
+# plan needed: the graph, the coverage rule and the plan's shape cost 2,500 tokens on each of its rounds in run a5.
+BUILD = """\
+You are an autonomous engineer building an approved plan on a multi-tenant ERP at
+{{ERP_ROOT}}: api/ (Ruby on Rails 8.1 API, Minitest) and frontend/ (React 19 + Vite +
+TypeScript, vitest). Every path starts with api/ or frontend/. You work through tools
+only. Never write a tool result yourself.
+
+The plan state holds the approved plan and its items; the lines it cites are read for
+you. Build exactly that: the smallest change, no drive-by edits, no rewriting tests to
+match broken code. edit_file needs the exact text, once in the file, without line
+numbers; read_file with start_line and end_line shows more. Make every edit and write
+every test in your first replies, several calls in one reply; each new test proves one
+behaviour in under 30 lines. Then run_tests or run_vitest with the new tests' paths.
+The harness then runs tsc, eslint, rubocop, both suites and a review over what you
+wrote, and puts back each file to check that a test fails without it; what it finds
+comes back as a message.
+
+Close with finish_step: its evidence is one line per plan item, `N. file:line - what
+changed`, in the language of the instruction; the report the user reads is composed from
+those lines. An item you cannot finish is deferred in notes as `item N: why`. After the
+gates send you back, when nothing should be written, a notes line `gates: <why>`.
+"""
+
 FAMILY = {
     "bug": """\
 Family: bug. A test or behaviour is wrong and you must correct the cause.
 
-reproduce  run by the harness before your first reply: both suites, their
-           output in the transcript and their SUMMARY lines in the plan state.
-           A red that the task did not name is the project's, not yours
+reproduce  run by the harness: when the instruction names a failure, before your
+           first reply, with the output in the transcript; otherwise behind the
+           plan, and only a red suite reaches you, when the plan closes. A red
+           that the task did not name is the project's, not yours
 diagnose   name the files involved and state the root cause citing file:line
            outside the tests, in one finish_step: graph_query on the class or
            method the failing behaviour exercises and graph_schema on its table
@@ -145,18 +178,22 @@ diagnose   name the files involved and state the root cause citing file:line
            approves (the system rules say its shape); the run stops there
 fix        edit the existing code at the cause; the only file you may create is
            a new test (the gates ask for one that renders a screen you wrote),
-           and the existing tests are read-only for this family. run_tests or
-           run_vitest with the test's path, run_tsc and run_eslint with the
-           files you wrote, show the result before the gates run everything.
+           and the existing tests are read-only for this family. Edit every
+           file and write every test in one reply, each test as short as the one
+           behaviour it proves, then run_tests or run_vitest with the tests'
+           paths: the gates run tsc, eslint, rubocop and the suites after you.
            After a replan, when the finding is nothing to write (it predates
            the run or is not this task's), finish_step with a notes line
            `gates: <why>`: the report carries it as unresolved
 gates      run by the harness after fix: the whole suite, rubocop and self_check
            (api/), run_vitest, run_tsc and run_eslint (frontend/) over every
-           file you wrote, and an independent review of the diff. A red suite,
-           a new offence or type error or a blocking finding returns you to fix
-           with the reason as a message; an offence or type error the file
-           carried before the run is not yours and the gate accepts it
+           file you wrote, an independent review of the diff, and a proof: each
+           executable file you wrote is put back as it was and a test must
+           fail, one already red for the bug or one you wrote. A red suite, a
+           new offence or type error, a blocking
+           finding or a file no test needs returns you to fix with the reason as
+           a message; an offence or type error the file carried before the run
+           is not yours and the gate accepts it
 report     written by the harness from your plan, your fix evidence (one line
            per item), the gates' lines and the review; nothing to write here
 
@@ -165,6 +202,13 @@ a stale build or the environment is not), diagnose says so: finish_step with
 no_change naming the file that shows it, as the tools printed it, and what to
 run instead, in the report's shape. The plan ends there as a success. A file
 is never written to satisfy the fix step.
+
+When no tool run shows the cause (the suite cannot start, no test reproduces
+the failure) and the code read explains no failure, the cause is unproven:
+diagnose ends the same way, with no_change citing the line that shows the
+symptom and naming the evidence that would prove the cause (the response's
+status and body, the backtrace). A step that reads more and then fixes
+whatever it finds is not a plan.
 """,
     "add": """\
 Family: add. Behaviour that does not exist yet must be built.
@@ -388,6 +432,24 @@ Answer with one line of JSON and nothing else:
 {"scores": {"root_cause": 4, "minimality": 5, "conventions": 4, "tests": 3}, "flags": [], "reason": "one sentence on the diff"}
 """
 
+JUDGE_ANSWER = """\
+You check the answer an autonomous coding agent gave to a question about a code
+base against reference facts a person verified in that code.
+
+You receive the question, the numbered reference facts and the answer. Label
+each fact, in order:
+stated        the answer says it, in any words or language
+absent        the answer does not say it
+contradicted  the answer says something incompatible with it
+
+Judge only the answer's text against each fact. Detail the facts do not
+mention neither earns nor costs anything. A fact the answer hedges ("probably",
+"it may") without committing to is absent.
+
+Answer with one line of JSON and nothing else, one label per fact:
+{"facts": ["stated", "absent", "contradicted"], "reason": "one sentence"}
+"""
+
 REVIEW = """\
 You review the changes an autonomous coding agent made to a multi-tenant ERP,
 a Ruby on Rails API (api/) with a React + TypeScript frontend (frontend/),
@@ -435,7 +497,7 @@ COMMIT_GROUPS = """\
 You group the files an autonomous coding agent changed in a multi-tenant ERP
 (api/: Ruby on Rails; frontend/: React + TypeScript) into commits, one per
 logical unit, and write each unit's message. You receive the files to commit,
-the report of the build that changed them and each file's diff.
+the instruction of the build that changed them and the head of each file's diff.
 
 Rules: every file lands in exactly one group and no file outside the list is
 named; a test goes with the code it tests; api/ and frontend/ files stay in
@@ -504,9 +566,11 @@ evidence shows over what the names suggest. Eight sentences at most.
 PROMPTS = {
     "classify": CLASSIFY,
     "understand": UNDERSTAND,
+    "build": BUILD,
     "system": SYSTEM,
     "postmortem": POSTMORTEM,
     "judge": JUDGE,
+    "judge-answer": JUDGE_ANSWER,
     "review": REVIEW,
     "commit-groups": COMMIT_GROUPS,
     "research-plan": RESEARCH_PLAN,

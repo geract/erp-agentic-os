@@ -1,0 +1,17 @@
+# Valid: with after_validation the exclusion check sees "Super Admin" before it is normalized, so
+# api/test/models/role_test.rb "super_admin is a reserved name, even after normalization" fails
+# assert_not role.valid?, "\"Super Admin\" should be rejected".
+split = "holdout"
+family = "bug"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/models/role.rb"
+symbol = "Role#normalize_name"
+instruction = "Someone managed to create a role called \"Super Admin\" from the roles screen, which should be impossible since that name is reserved. The model tests are failing as well. Figure out why and fix it."
+allowed = ["api/app/models/role.rb"]
+
+[mutation]
+file = "api/app/models/role.rb"
+old = "before_validation :normalize_name"
+new = "after_validation :normalize_name"

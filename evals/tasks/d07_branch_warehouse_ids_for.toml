@@ -1,0 +1,11 @@
+# Dead: `git grep -nw warehouse_ids_for 179db8d -- api frontend` has one hit, its definition (branch.rb:44); the
+# policies' warehouse_ids_for_filter is a different word. Not a hook, not a serializer attribute, not in config.
+split = "dev"
+family = "delete"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/models/branch.rb"
+symbol = "Branch.warehouse_ids_for"
+instruction = "Branch.warehouse_ids_for en api/app/models/branch.rb ya no lo llama nadie. Bórralo, por favor."
+allowed = ["api/app/models/branch.rb"]

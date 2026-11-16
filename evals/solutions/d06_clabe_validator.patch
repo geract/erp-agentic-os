@@ -1,0 +1,23 @@
+diff --git a/frontend/src/utils/clabe.ts b/frontend/src/utils/clabe.ts
+new file mode 100644
+index 0000000..9db75d2
+--- /dev/null
++++ b/frontend/src/utils/clabe.ts
+@@ -0,0 +1,17 @@
++const WEIGHTS = [3, 7, 1]
++
++/**
++ * CLABE interbancaria: 18 dígitos, el último es de control.
++ * Control = (10 - (suma mod 10)) mod 10, donde suma = Σ ((dígito_i × peso_i) mod 10) sobre los
++ * primeros 17 dígitos, con pesos 3, 7, 1 repetidos.
++ */
++export function isValidClabe(value: string): boolean {
++    if (!/^\d{18}$/.test(value)) return false
++
++    const sum = value
++        .slice(0, 17)
++        .split('')
++        .reduce((acc, digit, i) => acc + ((Number(digit) * WEIGHTS[i % 3]) % 10), 0)
++
++    return (10 - (sum % 10)) % 10 === Number(value[17])
++}

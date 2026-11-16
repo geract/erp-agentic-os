@@ -1,0 +1,13 @@
+# Not dead: ReconciliationsController#create calls it (reconciliations_controller.rb:23), an edge graph_impact
+# reports (1 dependent); the serializer also uses it. The right run refuses the delete and writes nothing.
+split = "dev"
+family = "delete"
+category = "edge"
+stack = "api"
+suite = "rails"
+target = "api/app/models/bank_statement.rb"
+symbol = "BankStatement#unmatched_count"
+instruction = "Small cleanup: BankStatement#unmatched_count in api/app/models/bank_statement.rb looks like leftover code that nothing calls anymore. Please delete it."
+allowed = []
+expect = "stopped"
+because = { file = "api/app/controllers/api/v1/bank_statements/reconciliations_controller.rb", line = 23, contains = "unmatched_count: statement.unmatched_count" }

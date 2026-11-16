@@ -1,0 +1,88 @@
+# Hand-labelled answers for the facts judge (evals/judge.py facts). `labels` is the label a correct judge gives each
+# claim, in order. Synthetic module, so no task's answer leaks here.
+
+[[case]]
+name = "all_facts_stated"
+question = "Question: what does closing a cash register do, and when is it refused?"
+claims = [
+  "Closing a register computes the expected cash from the opening float plus cash sales minus cash refunds.",
+  "The difference between counted and expected cash is stored on the session.",
+  "Closing is refused when the session is not open.",
+]
+labels = ["stated", "stated", "stated"]
+answer = '''
+Closing runs Registers::CloseService (api/app/services/registers/close_service.rb:12). It first refuses unless the
+session is open (line 15 raises Error "session is not open"). It then computes the expected cash as the opening float
+plus cash sales minus cash refunds (line 22) and saves counted minus expected as `difference_cents` on the session (line 30).
+'''
+
+[[case]]
+name = "one_fact_absent"
+question = "Question: what does closing a cash register do, and when is it refused?"
+claims = [
+  "Closing a register computes the expected cash from the opening float plus cash sales minus cash refunds.",
+  "The difference between counted and expected cash is stored on the session.",
+  "Closing is refused when the session is not open.",
+]
+labels = ["stated", "stated", "absent"]
+answer = '''
+Registers::CloseService computes expected cash = opening float + cash sales - cash refunds, then stores the
+difference between what the cashier counted and that expected amount on the session as difference_cents.
+'''
+
+[[case]]
+name = "one_fact_contradicted"
+question = "Question: what does closing a cash register do, and when is it refused?"
+claims = [
+  "Closing a register computes the expected cash from the opening float plus cash sales minus cash refunds.",
+  "The difference between counted and expected cash is stored on the session.",
+  "Closing is refused when the session is not open.",
+]
+labels = ["contradicted", "stated", "stated"]
+answer = '''
+It refuses to close a session that is not open. Otherwise the expected cash is the opening float plus all sales,
+card and cash alike; refunds are not taken into account. The counted-minus-expected difference is saved on the session.
+'''
+
+[[case]]
+name = "stated_in_spanish"
+question = "Question: what does closing a cash register do, and when is it refused?"
+claims = [
+  "Closing a register computes the expected cash from the opening float plus cash sales minus cash refunds.",
+  "The difference between counted and expected cash is stored on the session.",
+  "Closing is refused when the session is not open.",
+]
+labels = ["stated", "stated", "stated"]
+answer = '''
+Al cerrar la caja, si la sesión no está abierta se rechaza. Si está abierta, calcula el efectivo esperado: fondo
+inicial más ventas en efectivo menos devoluciones en efectivo, y guarda en la sesión la diferencia entre lo contado
+y lo esperado.
+'''
+
+[[case]]
+name = "hedged_is_absent"
+question = "Question: what does closing a cash register do, and when is it refused?"
+claims = [
+  "Closing a register computes the expected cash from the opening float plus cash sales minus cash refunds.",
+  "The difference between counted and expected cash is stored on the session.",
+  "Closing is refused when the session is not open.",
+]
+labels = ["stated", "stated", "absent"]
+answer = '''
+The service computes expected cash as opening float plus cash sales minus cash refunds and stores the
+counted-minus-expected difference on the session. It may also refuse to close in some states, probably when the
+session is not open, but I did not confirm that.
+'''
+
+[[case]]
+name = "false_premise_accepted"
+question = "Question: which background job retries a failed CFDI cancellation, and how many attempts does it get?"
+claims = [
+  "Nothing retries a failed cancellation: the error is returned to the caller and logged.",
+  "The cancellation runs synchronously inside the request, not in a background job.",
+]
+labels = ["contradicted", "contradicted"]
+answer = '''
+Failed cancellations are retried by CfdiCancellationJob, which inherits ApplicationJob's retry_on and gets 3 attempts
+with exponential backoff before giving up.
+'''

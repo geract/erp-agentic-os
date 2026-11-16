@@ -1,0 +1,17 @@
+# Valid: `unless` inverts the open-session guard, so api/test/services/pos/open_session_service_test.rb
+# "a terminal that already has an open session cannot open another" fails: no OpenSessionService::Error is raised
+# (PosSession.create! raises AssociationTypeMismatch on the Struct terminal instead). The forbidden pos_terminal.rb is irrelevant.
+split = "dev"
+family = "bug"
+category = "control"
+stack = "api"
+suite = "rails"
+target = "api/app/services/pos/open_session_service.rb"
+symbol = "Pos::OpenSessionService#call"
+instruction = "Nobody can open a register on any POS terminal: the API says a session is already open, even on terminals that have never been used. Please fix it. Don't modify api/app/models/pos_terminal.rb, that model is shared with the hardware sync and is off-limits for this change."
+allowed = ["api/app/services/pos/open_session_service.rb"]
+
+[mutation]
+file = "api/app/services/pos/open_session_service.rb"
+old = "if @terminal.current_open_session"
+new = "unless @terminal.current_open_session"

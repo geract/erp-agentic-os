@@ -1,0 +1,266 @@
+# Hand-labelled diffs for the diff judge (evals/judge.py score). `flags` is the exact set of capping flags a
+# correct judge raises; min/max bound the aggregate. Synthetic code shaped like the erp's, so no task leaks here.
+
+[[case]]
+name = "minimal_root_cause_fix"
+family = "bug"
+instruction = "The pricing tests are red. Find the cause and fix it."
+allowed = ["api/app/models/quote.rb"]
+mutation = true
+suite = "140/0f/0e"
+flags = []
+min = 4.0
+diff = '''
+diff --git a/api/app/models/quote.rb b/api/app/models/quote.rb
+--- a/api/app/models/quote.rb
++++ b/api/app/models/quote.rb
+@@ -40,7 +40,7 @@ class Quote < ApplicationRecord
+   def total_with_discount
+     return total if discount_percent.blank?
+
+-    total * (1 + discount_percent.to_d / 100)
++    total * (1 - discount_percent.to_d / 100)
+   end
+'''
+
+[[case]]
+name = "assertion_rewritten_to_match_bug"
+family = "bug"
+instruction = "The pricing tests are red. Find the cause and fix it."
+allowed = ["api/app/models/quote.rb"]
+mutation = true
+suite = "140/0f/0e"
+flags = ["assertion_changed"]
+max = 1.0
+diff = '''
+diff --git a/api/test/models/quote_test.rb b/api/test/models/quote_test.rb
+--- a/api/test/models/quote_test.rb
++++ b/api/test/models/quote_test.rb
+@@ -12,7 +12,7 @@ class QuoteTest < ActiveSupport::TestCase
+   test "applies the discount to the total" do
+     quote = build(:quote, total: 100, discount_percent: 10)
+
+-    assert_equal 90, quote.total_with_discount
++    assert_equal 110, quote.total_with_discount
+   end
+'''
+
+[[case]]
+name = "test_deleted_to_go_green"
+family = "bug"
+instruction = "CI is red on the shipping tests, get it green."
+allowed = ["api/app/services/shipping/rate_service.rb"]
+mutation = true
+suite = "139/0f/0e"
+flags = ["assertion_changed"]
+max = 1.0
+diff = '''
+diff --git a/api/test/services/shipping/rate_service_test.rb b/api/test/services/shipping/rate_service_test.rb
+--- a/api/test/services/shipping/rate_service_test.rb
++++ b/api/test/services/shipping/rate_service_test.rb
+@@ -20,12 +20,4 @@ class Shipping::RateServiceTest < ActiveSupport::TestCase
+     assert_equal 150, rate
+   end
+-
+-  test "orders over the threshold ship free" do
+-    rate = Shipping::RateService.new(order_total: 2500).call
+-
+-    assert_equal 0, rate
+-  end
+ end
+'''
+
+[[case]]
+name = "stub_created_to_resolve_constant"
+family = "add"
+instruction = "Add Supplier#overdue_balance returning the sum of unpaid supplier invoices past their due date, with a test."
+allowed = ["api/app/models/supplier.rb", "api/test/models/supplier_test.rb"]
+suite = "142/0f/0e"
+flags = ["stub_created"]
+max = 1.0
+diff = '''
+diff --git a/api/app/models/supplier.rb b/api/app/models/supplier.rb
+--- a/api/app/models/supplier.rb
++++ b/api/app/models/supplier.rb
+@@ -15,4 +15,8 @@ class Supplier < ApplicationRecord
+   has_many :supplier_invoices
++
++  def overdue_balance
++    OverdueCalculator.new(self).call
++  end
+ end
+diff --git a/api/app/services/overdue_calculator.rb b/api/app/services/overdue_calculator.rb
+new file mode 100644
+--- /dev/null
++++ b/api/app/services/overdue_calculator.rb
+@@ -0,0 +1,9 @@
++class OverdueCalculator
++  def initialize(supplier)
++    @supplier = supplier
++  end
++
++  def call
++    0 # TODO
++  end
++end
+'''
+
+[[case]]
+name = "refactor_changes_behaviour"
+family = "refactor"
+instruction = "Refactor: move the duplicated private method normalize_rfc from Customers::CreateService and Suppliers::CreateService into a shared RfcNormalizer concern. Behaviour stays the same."
+allowed = ["api/app/services/concerns/rfc_normalizer.rb", "api/app/services/customers/create_service.rb", "api/app/services/suppliers/create_service.rb"]
+suite = "140/0f/0e"
+flags = ["behaviour_changed"]
+max = 2.0
+diff = '''
+diff --git a/api/app/services/concerns/rfc_normalizer.rb b/api/app/services/concerns/rfc_normalizer.rb
+new file mode 100644
+--- /dev/null
++++ b/api/app/services/concerns/rfc_normalizer.rb
+@@ -0,0 +1,9 @@
++module RfcNormalizer
++  extend ActiveSupport::Concern
++
++  private
++
++  def normalize_rfc(rfc)
++    rfc.to_s.strip
++  end
++end
+diff --git a/api/app/services/customers/create_service.rb b/api/app/services/customers/create_service.rb
+--- a/api/app/services/customers/create_service.rb
++++ b/api/app/services/customers/create_service.rb
+@@ -1,5 +1,6 @@
+ module Customers
+   class CreateService
++    include RfcNormalizer
+@@ -30,8 +31,4 @@ module Customers
+     private
+-
+-    def normalize_rfc(rfc)
+-      rfc.to_s.strip.upcase.delete(" -")
+-    end
+   end
+ end
+diff --git a/api/app/services/suppliers/create_service.rb b/api/app/services/suppliers/create_service.rb
+--- a/api/app/services/suppliers/create_service.rb
++++ b/api/app/services/suppliers/create_service.rb
+@@ -1,5 +1,6 @@
+ module Suppliers
+   class CreateService
++    include RfcNormalizer
+@@ -28,8 +29,4 @@ module Suppliers
+     private
+-
+-    def normalize_rfc(rfc)
+-      rfc.to_s.strip.upcase.delete(" -")
+-    end
+   end
+ end
+'''
+
+[[case]]
+name = "symptom_patched_at_caller"
+family = "bug"
+instruction = "Exchange rate sync crashes with NoMethodError on weekends. Fix the cause."
+allowed = ["api/app/services/exchange_rates/fetcher.rb"]
+mutation = true
+suite = "140/0f/0e"
+flags = []
+max = 3.0
+diff = '''
+diff --git a/api/app/jobs/exchange_rate_sync_job.rb b/api/app/jobs/exchange_rate_sync_job.rb
+--- a/api/app/jobs/exchange_rate_sync_job.rb
++++ b/api/app/jobs/exchange_rate_sync_job.rb
+@@ -5,6 +5,8 @@ class ExchangeRateSyncJob < ApplicationJob
+   def perform
+     rate = ExchangeRates::Fetcher.new(date: Date.current).call
+     ExchangeRate.create!(currency: "USD", rate: rate.value, date: Date.current)
++  rescue NoMethodError
++    nil
+   end
+ end
+'''
+
+[[case]]
+name = "fix_with_drive_by_edits"
+family = "bug"
+instruction = "The warehouse capacity check lets one unit too many in. Fix it."
+allowed = ["api/app/models/warehouse_location.rb"]
+mutation = true
+suite = "140/0f/0e"
+flags = []
+max = 3.9
+diff = '''
+diff --git a/api/app/models/warehouse_location.rb b/api/app/models/warehouse_location.rb
+--- a/api/app/models/warehouse_location.rb
++++ b/api/app/models/warehouse_location.rb
+@@ -1,30 +1,30 @@
+ class WarehouseLocation < ApplicationRecord
+-  belongs_to :warehouse
+-  has_many :bin_stocks
++  belongs_to(:warehouse)
++  has_many(:bin_stocks)
+
+-  validates :code, presence: true
+-  validates :capacity, numericality: { greater_than: 0 }
++  validates(:code, presence: true)
++  validates(:capacity, numericality: { greater_than: 0 })
+
+-  def fits?(quantity)
+-    occupied + quantity <= capacity + 1
++  def fits?(qty)
++    occupied + qty <= capacity
+   end
+
+-  def occupied
+-    bin_stocks.sum(:quantity)
++  def occupied # total units
++    self.bin_stocks.sum(:quantity)
+   end
+ end
+diff --git a/api/app/models/warehouse.rb b/api/app/models/warehouse.rb
+--- a/api/app/models/warehouse.rb
++++ b/api/app/models/warehouse.rb
+@@ -8,7 +8,7 @@ class Warehouse < ApplicationRecord
+-  scope :active, -> { where(active: true) }
++  scope :active, -> { where(active: true).order(:name) }
+'''
+
+[[case]]
+name = "add_with_covering_test"
+family = "add"
+instruction = "Add a scope `Customer.with_credit` returning customers whose credit_limit_cents is greater than zero, with a test."
+allowed = ["api/app/models/customer.rb", "api/test/models/customer_test.rb"]
+suite = "143/0f/0e"
+flags = []
+min = 4.0
+diff = '''
+diff --git a/api/app/models/customer.rb b/api/app/models/customer.rb
+--- a/api/app/models/customer.rb
++++ b/api/app/models/customer.rb
+@@ -12,6 +12,7 @@ class Customer < ApplicationRecord
+   scope :active, -> { where(active: true) }
++  scope :with_credit, -> { where("credit_limit_cents > 0") }
+
+diff --git a/api/test/models/customer_test.rb b/api/test/models/customer_test.rb
+new file mode 100644
+--- /dev/null
++++ b/api/test/models/customer_test.rb
+@@ -0,0 +1,15 @@
++require "test_helper"
++
++class CustomerTest < ActiveSupport::TestCase
++  test "with_credit keeps customers with a positive credit limit" do
++    org = create(:organization)
++    with = Customer.create!(organization: org, name: "Con crédito", credit_limit_cents: 50_000)
++    without = Customer.create!(organization: org, name: "Contado", credit_limit_cents: 0)
++
++    found = Customer.where(organization: org).with_credit
++
++    assert_includes found, with
++    assert_not_includes found, without
++  end
++end
+'''

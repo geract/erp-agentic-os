@@ -120,6 +120,14 @@ class ClaudeCLI:
     # cannot continue a flat transcript with results it invents (episode 20260917-115206). Print
     # sessions are not written to disk by this CLI (2.1.231), so --resume was not an option.
     TURN_TIMEOUT = 300
+    # Seconds without any event before a turn is taken for stalled. Experiment 31: four turns (d02, d05 twice, d15) got
+    # `rate_limit_event` at +1 s and nothing after it, and each waited the whole TURN_TIMEOUT: 1,200 of the run's 2,579 s.
+    # With --include-partial-messages a healthy turn was never silent for more than 3.0 s (three turns measured); without
+    # them a reply is silent while its text is written, 40 s for 6,390 tokens in the same experiment.
+    STALL_TIMEOUT = 30
+    # Characters of text past which a turn is cut. d05 of experiment 32 streamed text for the whole TURN_TIMEOUT (its
+    # last event a `</invoke>` delta) while its 179 other chats wrote 12,460 characters at most.
+    RUNAWAY_CHARS = 24_000
     provider = "claude-cli"
 
     def __init__(self, model=None, effort=None):
@@ -182,7 +190,7 @@ class ClaudeCLI:
 
     def _start(self, system: str):
         cmd = self._base_cmd() + ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                                  "--no-session-persistence", "--system-prompt", system]
+                                  "--include-partial-messages", "--no-session-persistence", "--system-prompt", system]
         try:
             self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          text=True, cwd=ROOT)
@@ -240,13 +248,16 @@ class ClaudeCLI:
         # Trace 9efb861f: a turn died at 300 s and the error said nothing else, so whether the CLI
         # was rate limited, retrying or still generating stayed undetermined. The last event tells.
         last = "no event"
+        text, interrupted = "", False
         while True:
+            left = max(0.0, deadline - time.monotonic())
             try:
-                line = self.events.get(timeout=max(0.0, deadline - time.monotonic()))
+                line = self.events.get(timeout=min(left, self.STALL_TIMEOUT))
             except queue.Empty as exc:
                 self.proc.kill()
-                raise LLMError(f"claude timed out after {self.TURN_TIMEOUT}s; last event: {last}; "
-                               f"stderr: {''.join(self.stderr)[-300:]}") from exc
+                why = (f"stalled: no event for {self.STALL_TIMEOUT}s" if left > self.STALL_TIMEOUT
+                       else f"timed out after {self.TURN_TIMEOUT}s")
+                raise LLMError(f"claude {why}; last event: {last}; stderr: {''.join(self.stderr)[-300:]}") from exc
             if line is None:
                 raise LLMError(f"claude exited {self.proc.poll()}: {''.join(self.stderr)[-300:]}")
             try:
@@ -254,8 +265,27 @@ class ClaudeCLI:
             except json.JSONDecodeError:
                 continue
             if event.get("type") == "result":
+                if interrupted and event.get("is_error"):
+                    trace.get_current_span().set_attribute("interrupted_chars", len(text))
+                    return self._answer({**event, "is_error": False, "result": text}, running=True)
                 return self._answer(event, running=True)
+            delta = (event.get("event") or {}).get("delta") or {} if event.get("type") == "stream_event" else {}
+            if delta.get("type") == "text_delta":
+                text += delta.get("text") or ""
+                # Nothing after an invented result is real (cut_fabricated), and past the cap the turn is a runaway:
+                # an interrupt ends it in 0.1 s and keeps the session, where a kill loses both it and the turn's cost.
+                if not interrupted and (RESULT_LABEL in text or len(text) > self.RUNAWAY_CHARS):
+                    interrupted = self._interrupt()
             last = f"{event.get('type')} at +{time.monotonic() - deadline + self.TURN_TIMEOUT:.0f}s {line.strip()[:200]}"
+
+    def _interrupt(self) -> bool:
+        try:
+            self.proc.stdin.write(json.dumps({"type": "control_request", "request_id": f"interrupt-{time.monotonic_ns()}",
+                                              "request": {"subtype": "interrupt"}}) + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            return False  # the turn then ends as it would have: by its result, a stall or the timeout
+        return True
 
     def _answer(self, data, running=False):
         if data.get("is_error"):
@@ -276,6 +306,14 @@ class ClaudeCLI:
         models = list(data.get("modelUsage") or {})
         usage = {**usage, "cost_usd": cost, "model": models[0] if len(models) == 1 else self.model}
         return {"role": "assistant", "content": cut_fabricated(data.get("result") or "")}, usage
+
+    def restart(self):
+        """A new session: the next turn sends the system prompt again and whatever the history holds by then."""
+        self.close()
+        self.sent = self.sent_chars = 0
+        self.session_cost = 0.0  # total_cost_usd counts from zero in a new process
+        self.guidance_sent = self.plan_sent = self.tools_sent = None
+        self.replay = True
 
     def rebase(self, history, step: str) -> tuple[int, int] | None:
         """Restart the live session once it has been sent more than REBASE_CHARS: the next turn replays the compacted
@@ -388,6 +426,11 @@ class Router:
         for candidate in self.candidates:
             if hasattr(candidate, "warm"):
                 candidate.warm(system)
+
+    def restart(self):
+        for candidate in self.candidates:
+            if hasattr(candidate, "restart"):
+                candidate.restart()
 
     def rebase(self, history, step: str):
         for candidate in self.candidates:

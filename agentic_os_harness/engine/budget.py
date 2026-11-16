@@ -49,6 +49,7 @@ class BudgetTracker:
         self.last_failure = ""
         self.failing_tests: list[str] = []  # the test files run_tests/run_vitest reported red, in order: seeded before diagnose
         self.carry_nudged: set[str] = set()  # steps refused once for a file dismissed unread that carries the question's term
+        self.edit_nudged: set[str] = set()  # plan steps refused once for a file the plan edits without having read it
         self.impact: list | None = None
         self.impacts: dict[str, list] = {}  # graph_impact per node asked; `impact` is the last one
         self.graph_calls = 0  # graph_query/impact/schema/hubs that answered: the episode says whether the graph was used
@@ -64,6 +65,8 @@ class BudgetTracker:
         # written file, not zero. Trace 0d3684f7 spent rounds 19-28 fixing three type errors of jsonApi.ts that
         # predated it; run dcc41ecc deleted a line for an eslint offence that predated it.
         self.baselines = Baselines()
+        self.pre_write: dict[str, str | None] = {}  # each file as it was before this run's first write to it
+        self.baselines.old = self.pre_write
         self.rejections: list[str] = []  # every finish_step refusal, in order: the postmortem reads them off the episode
         self.status_seen = False
         self.status_paths: set[str] = set()
@@ -91,6 +94,15 @@ class BudgetTracker:
         # Files the plan run read (resume): the review's neighbours come from them too, never an edit's guard.
         self.read_before: set[str] = set()
         self.commit_diffs: dict[str, str] = {}  # the commit family's review step: each scope file's diff
+        self.reproducing: list = []  # (suite, future) of a reproduce running behind the plan
+        # bug and add: an unscoped search is a map, not a debt. Run e6ff15da's plan was refused for five files such a search
+        # listed, and the five read whole (38,222 tokens) were re-sent on all its seven later rounds.
+        self.owes_listings = True
+        self.plan_trace: list[dict] = []  # the plan's transcript, once the build goes on in a session of its own
+        self.outlined: set[str] = set()  # files that already answered with their outline: asked again, they come whole
+        self.proof_at = -1  # the writes count the last proof read
+        self.proof_nudged = False  # fix was sent back once for a file no test needs
+        self.proof_survivors: list[str] = []  # files whose revert left every test green
         self._evidence = False
         self.calls_seen: set[tuple[str, str]] = set()
 
@@ -171,6 +183,10 @@ class BudgetTracker:
             self.max_rounds = self.rounds + BASE_ROUNDS + ROUNDS_PER_ITEM * items
         if "AGENT_MAX_SECONDS" not in os.environ:
             self.max_seconds = SECONDS_PER_ROUND * self.max_rounds
+
+    def rounds_left(self) -> int:
+        """What the log and the report call the budget: the rounds still to spend, not the total so far."""
+        return self.max_rounds - self.rounds
 
     def extend(self, rounds: int):
         """A replan is work the plan did not count: the budget grows with it, under the same explicit caps."""

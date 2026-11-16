@@ -14,7 +14,7 @@ from opentelemetry.trace import format_span_id, format_trace_id
 from phoenix.otel import using_session
 
 from agentic_os_harness import layout, prompts, telemetry
-from agentic_os_harness.engine import planner, replan
+from agentic_os_harness.engine import planner, proof, replan
 from agentic_os_harness.engine.backends import (CALL_RULE, LLM, RESULT_LABEL, ClaudeCLI, LLMError, Router, backend,
                                                 cli_prompt, cut_fabricated, result_line, traced_chat)
 from agentic_os_harness.engine.budget import ROUNDS_PER_ITEM, BudgetTracker
@@ -25,7 +25,7 @@ from agentic_os_harness.engine.tracking import (GRAPHED, PATH_LINE, STAT_PATH, S
 from agentic_os_harness.memory import episodic, semantic, working
 from agentic_os_harness.reflect import hypothesis, postmortem
 from agentic_os_harness.research.agent import parse
-from agentic_os_harness.tools import files, git, node, registry
+from agentic_os_harness.tools import files, git, node, registry, ruby
 
 # The backends, the finish gates and the tool tracking lived in this file until 2026-11-06; the tests and
 # the evals still import them from here.
@@ -76,7 +76,20 @@ def seed_targets(instruction: str, graph) -> list[tuple[str, str]]:
 
 
 FAILING_TESTS = 2  # red test files seeded at most: the first two name the bug, the rest its ripples
-COMMIT_DIFF_CHARS = 60_000  # what the commit grouping call reads of the diffs, as the review's bundle
+# What the commit grouping call reads of each file's diff: the unit and the message need the gist. Whole diffs and the
+# build's report were 7,129 new tokens of run ef572e63's last call, for two groups.
+COMMIT_FILE_DIFF = 600
+SUITES = ("run_tests", "run_vitest")
+FRONTEND_GATES = ("run_vitest", "run_tsc", "run_eslint")
+# The families whose change a test can tell from the code before it: a refactor keeps behaviour, a delete leaves no file.
+PROVEN_FAMILIES = ("bug", "add")
+PLAN_WINDOW = 60  # lines of a read from start_line while a plan is written, when it names no end_line
+# Rounds of research before a bug's or an add's plan is written, unless the instruction says all/every. The plan's cost is
+# rounds times context: control run 66208fe5 and run fcde00df wrote the same plan after 12 rounds, and the files it
+# rests on were all read by round 6 (run fcde00df: $0.38, 372,220 cached).
+PLAN_ROUNDS = 5
+# The model sometimes closes a string argument late: {"path": "a.rb\",\"start_line\":120}. Run e6ff15da lost two rounds.
+SPILLED = re.compile(r'^(.*?)","(\w+)":(.*)$', re.S)
 PLAN_SEEDS = 12  # files of the approved plan read before the build's first reply; a plan past that reads as it goes
 # The live CLI session can be rebased on the compacted transcript before a step (ClaudeCLI.rebase). No step asks for it
 # now: in run 80f36044 the replay cost 23.4k cache-write tokens and three re-reads, more than the cache reads it saved.
@@ -128,7 +141,9 @@ def text_calls(content: str) -> list[tuple[str, str]]:
     calls = TEXT_CALL.findall(content)
     if calls:
         return calls
-    tagged = [(name, PARAMETER.findall(body)) for name, body in TAG_CALL.findall(content)]
+    # d06 of experiment 32 wrote the arguments as a JSON object inside the tag: no <parameter> to find, and list_files
+    # ran four times with no path before the run stopped for lack of evidence.
+    tagged = [(name, PARAMETER.findall(body) or list(json_object(body).items())) for name, body in TAG_CALL.findall(content)]
     for name, key, value, body in HYBRID_CALL.findall(content):
         try:
             value = json.loads(f'"{value}"')  # the first value was started as a JSON string: \n is a newline
@@ -147,11 +162,36 @@ def text_calls(content: str) -> list[tuple[str, str]]:
         for key, value in parameters:
             kind = (spec.get(key) or {}).get("type")
             try:
-                args[key] = int(value) if kind == "integer" else json.loads(value) if kind == "array" else value
+                args[key] = (value if not isinstance(value, str) else int(value) if kind == "integer"
+                             else json.loads(value) if kind == "array" else value)
             except ValueError:
                 args[key] = value
         calls.append((name, json.dumps(args)))
     return calls
+
+
+def json_object(body: str) -> dict:
+    """The body of a tagged call when it is a JSON object, else {}."""
+    try:
+        found = json.loads(body.strip())
+    except ValueError:
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def repair_args(args):
+    """The arguments a late-closed string swallowed, put back where they belong; anything else as it came."""
+    if not isinstance(args, dict):
+        return args
+    for key, value in args.items():
+        spilled = SPILLED.match(value) if isinstance(value, str) else None
+        if spilled:
+            tail = spilled.group(3).rstrip().removesuffix("}")
+            try:
+                return {**args, key: spilled.group(1), **json.loads(f'{{"{spilled.group(2)}":{tail}}}')}
+            except ValueError:
+                return args
+    return args
 
 
 def subject_of(args: dict) -> str:
@@ -171,9 +211,10 @@ class Engine(FinishGates, Tracking):
         self.defer_postmortem = defer_postmortem
         self.llm = backend()
         light = os.environ.get("AGENT_MODEL_LIGHT")
-        # classify and postmortem are one-word / three-line answers; the judge and researcher keep the main model.
-        # Fixed at high, not AGENT_EFFORT: that is the experiment's arm and must not move classify and postmortem.
-        self.light = backend(light, effort="high") if light else self.llm
+        # classify, understand, the commit groups and postmortem are one line to three; the judge and researcher keep the main
+        # model. Fixed, not AGENT_EFFORT: that is the experiment's arm and must not move them. Low: understand wrote 556
+        # tokens and took 9 s of run a3 for one line of JSON, with every run waiting for it.
+        self.light = backend(light, effort="low") if light else self.llm
         self.on_event = on_event or (lambda kind, text: None)
         self.session = str(uuid.uuid4())  # the REPL reuses one Engine: its episodes share a session
 
@@ -323,9 +364,12 @@ class Engine(FinishGates, Tracking):
                 if plan.items:
                     tracker.size_for(len(planner.pending_items(plan)))
                     tracker.item_started_at = tracker.rounds
-                    self.on_event("note", f"plan items: {planner.items_line(plan)}; budget {tracker.max_rounds} rounds")
+                    self.on_event("note", f"plan items: {planner.items_line(plan)}; budget {tracker.rounds_left()} more rounds")
 
             guidance = prompts.get(f"family-{family}")
+            if family in PROVEN_FAMILIES and not resume:
+                guidance += "\n\n" + planner.test_map()
+                tracker.owes_listings = False
             if recalled:
                 guidance += "\n\nLessons from earlier episodes (nearest first):\n" + "\n".join(
                     f"- {r['content']} ({r['source']})" for r in recalled)
@@ -353,6 +397,13 @@ class Engine(FinishGates, Tracking):
                 step = plan.steps[i]
                 step.status = "running"
                 self.on_event("step", f"-> {step.name}")
+                if step.name == "fix" and family in PROVEN_FAMILIES and tracker.rounds and not tracker.plan_trace \
+                        and not prior and hasattr(self.llm, "restart") and planner.pending_items(plan):
+                    seeded = self._fresh_build(history, tracker, plan)
+                    system = prompts.get("build", ERP_ROOT=os.environ["ERP_ROOT"])
+                    guidance = ("The lines the plan cites are read below: do not read them again. There is no search here."
+                                + (" The existing tests are read-only for a bug; the only new file you may create is a test."
+                                   if family == "bug" else ""))
                 if step.name in REBASE_STEPS and hasattr(self.llm, "rebase"):
                     # Run b7162acf's verify ran 7 chats at 108-117k tokens each on a session that held every file read
                     # and every edit of the build; the report needs the gates' lines, which the plan state carries.
@@ -451,6 +502,7 @@ class Engine(FinishGates, Tracking):
 
     def _run_step(self, step, plan, history, tracker, system, guidance, boundary=0) -> str:
         rejected, refusals = "", []
+        began = tracker.rounds
         while True:
             reason = tracker.exhausted()
             if reason:
@@ -463,10 +515,16 @@ class Engine(FinishGates, Tracking):
             messages = [{"role": "system", "content": system},
                         {"role": "system", "content": guidance},
                         {"role": "system", "content": self._plan_state(plan, step, tracker)},
-                        {"role": "system", "content": f"Round {tracker.rounds} of {tracker.max_rounds}."}]
+                        {"role": "system", "content": f"Round {tracker.rounds} of {tracker.max_rounds}."
+                         + self._research_line(self._research_left(step, plan, tracker, began))
+                         + self._plan_status(plan, step, tracker)}]
             messages.extend(working.compact(history, boundary))
-            message, _ = self.llm.chat(messages, registry.tools_for_step(
-                step.name, kept=step.name in tracker.kept_evidence, one_area=self._one_area(plan)))
+            research_over = self._research_left(step, plan, tracker, began) < 0
+            offered = registry.tools_for_step(step.name, kept=step.name in tracker.kept_evidence, one_area=self._one_area(plan),
+                                              gates_later=not tracker.replans,
+                                              bounded=self._research_left(step, plan, tracker, began) < PLAN_ROUNDS + 1)
+            message, _ = self.llm.chat(messages, [t for t in offered if t["function"]["name"] == "finish_step"]
+                                       if research_over else offered)
             calls = message.get("tool_calls") or []
             if not calls:
                 calls = [{"id": f"text_{i}", "type": "function",
@@ -499,12 +557,13 @@ class Engine(FinishGates, Tracking):
             for call in calls:
                 name = call["function"]["name"]
                 try:
-                    args = json.loads(call["function"]["arguments"] or "{}")
+                    args = repair_args(json.loads(call["function"]["arguments"] or "{}"))
                 except json.JSONDecodeError:
                     args = None
                 if name == "finish_step":
                     args = args or {}
-                    verdict = self._accept_finish(step, args, tracker, plan.family, plan)
+                    verdict = (self._settle_reproduce(step, args, plan, tracker)
+                               or self._accept_finish(step, args, tracker, plan.family, plan))
                     if verdict is True:
                         step.status = "done"
                         step.evidence = self._final_evidence(step, args, tracker)
@@ -519,7 +578,7 @@ class Engine(FinishGates, Tracking):
                             tracker.item_started_at = tracker.rounds
                             if plan.items:
                                 self.on_event("note", f"plan items: {planner.items_line(plan)}; "
-                                                      f"budget {tracker.max_rounds} rounds")
+                                                      f"budget {tracker.rounds_left()} more rounds")
                         tracker.note_step_done()
                         done = True
                         # A confirm closed with no_change names a caller the graph missed: the same stop as impact's.
@@ -547,7 +606,9 @@ class Engine(FinishGates, Tracking):
                         blocked = step.name == "confirm" and bool(self.target_impact(tracker, plan))
                 elif args is None:
                     content = "ERROR: the arguments were not valid JSON"
-                elif why := refused(plan.family, name, args, plan.forbidden, red_suites(tracker)):
+                elif research_over:
+                    content = "ERROR: research is over: write the plan with finish_step, and name what you did not read in Discarded"
+                elif why := refused(plan.family, name, args, plan.forbidden, red_suites(tracker), tracker.created):
                     content = f"ERROR: {why}"
                 elif name == "edit_file" and args.get("path") not in tracker.files_read | tracker.ranges_read:
                     # The finish gates check reads after the fact; this stops the blind edit itself. A range read
@@ -557,13 +618,18 @@ class Engine(FinishGates, Tracking):
                                "edits to files this run has not read are refused")
                 else:
                     surfaced = set(tracker.surfaced)
+                    args = self._read_args(name, args, plan, step, tracker)
+                    if name in SUITES:
+                        self._join_reproduce(plan, history, tracker)
                     if name in ("edit_file", "write_file", "remove_method"):
-                        tracker.baselines.measure(args.get("path", ""), lambda text: self.on_event("note", text))
+                        self._keep_before(args.get("path", ""), tracker)
                     result = registry.dispatch(name, args, step.name, llm=self._backend_for(name))
                     rejected = ""  # a tool ran: the next rejection is a fresh one, not a repeat
                     self._track(name, args, result, tracker)
                     planner.refresh_items(plan, tracker)
-                    content = (result.render() + self._owed_note(step, tracker, surfaced)
+                    # Green, a suite's output is its count: run a5's two new tests sent back 6,538 tokens of log.
+                    green = TEST_SUMMARY.search(result.content) if name in SUITES and result.ok else None
+                    content = (green.group(0) if green else result.render() + self._owed_note(step, tracker, surfaced)
                                + self._baseline_note(name, result, tracker))
                     # Without the subject, sixteen distinct reads in one step print as the same line
                     # and exploration is indistinguishable from a stuck loop (run 20260920-203815).
@@ -573,6 +639,8 @@ class Engine(FinishGates, Tracking):
             if tracker.owed_reads:
                 self._read_owed(history, tracker)
             tracker.end_round()
+            if not done and self._close_build(step, plan, history, tracker):
+                return "done"
             if blocked:
                 return "dependents found"
             if done:
@@ -580,9 +648,191 @@ class Engine(FinishGates, Tracking):
             if repeated:
                 return f"finish rejected twice: {rejected}"
 
+    def _close_build(self, step, plan, history, tracker) -> bool:
+        """The first pass of a bug's or an add's fix closes itself once every item is written: the harness runs the new
+        tests and, green, writes fix's evidence from the items. Run a5 paid two rounds after its last write to run two tests
+        and restate the plan. A red test stays in the transcript and the model goes on."""
+        if (step.name not in planner.BUILD_STEPS or plan.family not in PROVEN_FAMILIES or tracker.replans or not plan.items
+                or planner.pending_items(plan)):
+            return False
+        tests = sorted(p for p in tracker.written if layout.is_test(p))
+        runs = [(name, {"paths": paths}) for name, paths in
+                (("run_tests", [p for p in tests if layout.in_api(p)]), ("run_vitest", [p for p in tests if layout.in_frontend(p)]))
+                if paths]
+        if not runs:
+            return False
+        # The checks the gates would send back, beside the tests: run a9's gates found a type the build had not changed
+        # and the replan cost a second fix and gates pass (38 s). Accepted here, the gates do not run them again.
+        ts_files = sorted(p for p in tracker.written if layout.in_frontend(p) and p.endswith((".ts", ".tsx")))
+        ruby_files, _ = self._ruby_files(tracker)
+        new_ruby = [p for p in ruby_files if p in tracker.created]
+        if new_ruby and not tracker.rubocop_ok:
+            # Style in a file the run created is the project's to settle, not a round's: run a10 spent two replans on the
+            # quotes of its new test. Only safe corrections (-a), only files nobody else wrote.
+            ruby.run_rubocop(new_ruby, autocorrect=True)
+        checks = ([("run_tsc", {"paths": ts_files})] if ts_files and not tracker.tsc_ok and node.tsc_installed() else []) \
+            + ([("run_eslint", {"paths": ts_files})] if ts_files and not tracker.eslint_ok else []) \
+            + ([("run_rubocop", {"paths": ruby_files})] if ruby_files and not tracker.rubocop_ok else [])
+        self._join_reproduce(plan, history, tracker)
+        results = self._dispatch_gates(runs + checks, history, tracker, "gates", parallel=True)
+        accepted = {"run_tsc": tracker.tsc_ok, "run_eslint": tracker.eslint_ok, "run_rubocop": tracker.rubocop_ok}
+        if not all(result.ok or accepted.get(name) for (name, _), result in zip(runs + checks, results, strict=True)):
+            history.append({"role": "user", "content": "The checks above are red: fix what they name in the files you "
+                                                       "wrote; they run again when your next reply ends."})
+            return False
+        step.status = "done"
+        step.evidence = "\n".join(f"{item.n}. {', '.join(item.targets)} - written; " + item.text
+                                   for item in plan.items if item.status == "done")
+        tracker.note_step_done()
+        self.on_event("step", f"<- {step.name} done: every item written, its new tests green")
+        return True
+
+    @staticmethod
+    def _research_left(step, plan, tracker, began: int) -> int:
+        """Rounds of research left to this plan step, this one not counted; past the last it is negative."""
+        understood = plan.understood or {}
+        if plan.family not in PROVEN_FAMILIES or step.name != planner.PLAN_STEP.get(plan.family) or understood.get("all") \
+                or planner.ALL_OF_IT.search(plan.instruction or ""):
+            return PLAN_ROUNDS
+        return PLAN_ROUNDS - (tracker.rounds - began)
+
+    @staticmethod
+    def _research_line(left: int) -> str:
+        if left > 1:
+            return ""
+        return (" Last round of research: ask for everything still missing in this one reply." if left == 1
+                else " Research is over: this reply is finish_step with the plan.")
+
+    @staticmethod
+    def _read_args(name, args, plan, step, tracker) -> dict:
+        """A long file the plan step or a bug's fix asks for whole answers first with its outline; asked again, it comes
+        whole. Not in a question: its answer stands on what it read. Run a3 read a 750-line view in fix to edit one line."""
+        outlined_here = step.name == planner.PLAN_STEP.get(plan.family) or (step.name == "fix" and plan.family in PROVEN_FAMILIES)
+        if name != "read_file" or plan.family not in WRITING_FAMILIES or not outlined_here:
+            return args
+        path = args.get("path", "")
+        start = int(args.get("start_line") or 1)
+        if start > 1 and not args.get("end_line"):
+            return {**args, "end_line": start + PLAN_WINDOW - 1}
+        if (args.get("end_line") or path in tracker.outlined or layout.is_test(path)
+                or path.rsplit("/", 1)[-1] in plan.instruction or not files.long_enough_for_outline(path)):
+            return args
+        tracker.outlined.add(path)
+        return {**args, "outline": True}
+
+    def _fresh_build(self, history, tracker, plan) -> list[str]:
+        """The plan is the build's context: a new session with the instruction, the approved plan and the lines it cites.
+        Run e6ff15da's build sent 580,000 cached tokens over five rounds, nearly all of them what the plan had read to
+        decide. REBASE_STEPS replayed that transcript compacted and cost more than it saved (run 80f36044); this drops it."""
+        tracker.plan_trace = list(history)
+        del history[1:]
+        tracker.outlined.clear()  # the session that saw those outlines is gone
+        self.llm.restart()
+        self.on_event("note", "build in a session of its own")
+        return self._seed(history, tracker, [("read_file", args) for args in planner.cited_windows(plan)[:PLAN_SEEDS]],
+                          "cited by the approved plan")
+
+    @staticmethod
+    @staticmethod
+    def _keep_before(path: str, tracker):
+        """The file as it was before the run's first write: what proof puts back. HEAD is not it on a tree already dirty,
+        as an eval's injected mutation."""
+        if path not in tracker.pre_write:
+            target = files.resolve(path)
+            tracker.pre_write[path] = target.read_text(errors="replace") if target is not None and target.is_file() else None
+
+    def _prove(self, tracker, family: str) -> str:
+        """Every executable file the run wrote is put back, and a test must notice (engine/proof.py). The first time one
+        does not, fix hears it; after that it is the report's: a line no test can reach is not worth a third pass."""
+        if family not in PROVEN_FAMILIES or os.environ.get("AGENT_PROOF", "on") == "off" or tracker.proof_at == tracker.writes:
+            return ""
+        tracker.proof_at = tracker.writes
+        before = {path: tracker.pre_write[path] if path in tracker.pre_write else proof.text_at(path)
+                  for path in tracker.written}
+        checks = proof.prove(sorted(tracker.written), before, tuple(tracker.failing_tests))
+        for check in checks:
+            self.on_event("note", f"proof: {check.path} red without the change ({check.said})" if check.red
+                          else f"proof: {check.path} no test fails without it ({check.said})")
+        tracker.proof_survivors = [check.path for check in checks if not check.red]
+        if checks:
+            tracker.gates["proof"] = f"{len(checks) - len(tracker.proof_survivors)} of {len(checks)} files fail a test when put back"
+        if not tracker.proof_survivors or tracker.proof_nudged:
+            return ""
+        tracker.proof_nudged = True
+        return ("proof: every test stays green with these files put back as they were: " + ", ".join(tracker.proof_survivors)
+                + ". write_file a new test for each that fails without its change and exercises the real code, not a value a "
+                "fixture injects; or finish_step with a notes line `gates: <why>` when no test can reach it")
+
+    def _start_reproduce(self, step, tracker) -> str:
+        """Both suites behind the plan: nothing the instruction says is red, so diagnose has nothing to wait for. A red
+        one reopens the plan at its finish (_settle_reproduce)."""
+        pool = ThreadPoolExecutor(len(SUITES))
+        tracker.reproducing = [(name, pool.submit(contextvars.copy_context().run, registry.dispatch, name, {}, step.name))
+                               for name in SUITES]
+        pool.shutdown(wait=False)
+        step.status, step.evidence = "done", "both suites are running behind the plan; a red one reopens it"
+        tracker.note_step_done()
+        self.on_event("step", f"<- {step.name} behind the plan")
+        return "done"
+
+    def _settle_reproduce(self, step, args, plan, tracker) -> str:
+        """Before the plan closes: what the suites behind it said. Green is a line in reproduce's evidence, with nothing in
+        the transcript; red refuses the plan once, with the failing tests read for the model."""
+        if not tracker.reproducing or step.name != planner.PLAN_STEP.get(plan.family):
+            return ""
+        if not all(future.done() for _, future in tracker.reproducing):
+            # Still running: the plan is not held for it (run 9e6bcfde waited 48 s). It is joined before the next suite
+            # starts, since two Rails runs share the test databases (_join_reproduce).
+            return ""
+        outcomes = self._reproduced(plan, tracker)
+        red = [result for _, result in outcomes if result.error == "the suite is red"]
+        if not red:
+            return ""
+        tracker.kept_evidence[step.name] = (args.get("evidence") or "").strip()
+        tracker.owed_reads += [{"path": path} for path in tracker.failing_tests[:FAILING_TESTS]
+                               if (target := files.resolve(path)) is not None and target.is_file()]
+        return ("the suites running behind the plan came back red: " + (tracker.last_failure or "a suite is red")
+                + ". The failing tests are read for you below. A red test your fix turns green is its gate: rewrite the "
+                "plan without a new test for that file. A red this task did not name is the project's: say so in notes "
+                "and reply with finish_step; if it changes the cause, rewrite the plan. Your evidence is kept")
+
+    def _reproduced(self, plan, tracker) -> list:
+        """Join the suites behind the plan and track what they said; reproduce's evidence is their SUMMARY lines."""
+        outcomes = [(name, future.result()) for name, future in tracker.reproducing]
+        tracker.reproducing = []
+        known = len(tracker.test_summaries)
+        for name, result in outcomes:
+            self._track(name, {}, result, tracker)
+            self.on_event("tool", f"{name} ok={result.ok} {result.duration:.1f}s {result.error}".replace("  ", " "))
+        for summary in tracker.test_summaries[known:]:
+            # They ran on the tree before any write: never the gates' fresh suite. Run a10's gates took this 71 s run, joined
+            # after the build's edits, for the suite of the new code and never ran it.
+            summary["writes_at"] = -1
+            summary["before_run"] = True
+        lines = [f"{s.get('suite', 'rails')}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
+                 for s in tracker.test_summaries if s.get("before_run")] + [
+            f"{name}: {why}" for name, why in tracker.runner_errors.items()]
+        next(s for s in plan.steps if s.name == "reproduce").evidence = "\n".join(lines)
+        return outcomes
+
+    def _join_reproduce(self, plan, history, tracker):
+        """Before any suite runs after the plan: the suites behind it end first. A red one is the project's unless the
+        build's tests say otherwise; the model hears it once, as a message."""
+        if not tracker.reproducing:
+            return
+        outcomes = self._reproduced(plan, tracker)
+        red = [name for name, result in outcomes if result.error == "the suite is red"]
+        if red:
+            history.append({"role": "user", "content": (
+                "Before this change the suites were already red (" + ", ".join(red) + "): " + (tracker.last_failure or "")
+                + ". A red the task did not name is the project's: when the gates report it, finish_step with a notes line "
+                "`gates: <why>`.")})
+
     def _read_owed(self, history, tracker) -> list[str]:
         """The files a coverage refusal named, read into the transcript as a round the model asked for."""
-        seeds = [("read_file", args) for args in tracker.owed_reads]
+        # Not owed a listing, the plan is owed the shape of what the graph says depends on it, not its text.
+        seeds = [("read_file", {**args, "outline": True} if not tracker.owes_listings and not args.get("end_line")
+                  and files.long_enough_for_outline(args["path"]) else args) for args in tracker.owed_reads]
         tracker.owed_reads = []
         return self._seed(history, tracker, seeds, "listed and left unread")
 
@@ -610,8 +860,10 @@ class Engine(FinishGates, Tracking):
             return self._run_commit_review(step, history, tracker)
         if step.name == "commit":
             return self._run_commit(step, plan, history, tracker)
+        if step.name == "reproduce" and plan is not None and plan.family == "bug" and not planner.names_failure(plan.instruction):
+            return self._start_reproduce(step, tracker)
         calls, results = [], []
-        for i, name in enumerate(("run_tests", "run_vitest")):
+        for i, name in enumerate(SUITES):
             result = registry.dispatch(name, {}, step.name)
             self._track(name, {}, result, tracker)
             self.on_event("tool", f"{name} ok={result.ok} {result.duration:.1f}s {result.error}".replace("  ", " "))
@@ -637,7 +889,8 @@ class Engine(FinishGates, Tracking):
         b7162acf's verify had the model make 12 gate calls in two passes; run 80f36044's second pass re-ran the whole
         Rails suite for frontend-only edits and reviewed the same 60k-character bundle twice. A red suite, a new
         offence or type error, a missing render test or a blocking finding is the step's verdict: replan returns to fix."""
-        self._dispatch_gates(self._stale_gates(tracker), history, tracker, step.name)
+        self._join_reproduce(plan, history, tracker)
+        self._dispatch_gates(self._stale_gates(tracker), history, tracker, step.name, parallel=True)
         lines = [f"{s.get('suite', 'rails')}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
                  for s in tracker.test_summaries if s["writes_at"] == tracker.writes_for(s.get("suite", "rails"))
                  and not s.get("paths")]
@@ -649,17 +902,28 @@ class Engine(FinishGates, Tracking):
         verdict = self._gate_verdict(tracker, plan.family)
         if verdict is not True:
             return verdict
-        if os.environ.get("AGENT_REVIEW", "on") != "off":
+        unproved = {}
+
+        def prove():
+            unproved["said"] = self._prove(tracker, plan.family)
+        if os.environ.get("AGENT_REVIEW", "on") == "off":
+            prove()
+        else:
             if tracker.review_at != tracker.writes:
-                self._review(tracker, plan.family)
+                self._review(tracker, plan.family, beside=prove)  # the proof's reverts take as long as the review reads
+            else:
+                prove()
             lines.append("review: unavailable" if tracker.review is None else f"review: {len(tracker.review)} findings"
                          + "".join(f"\n  [{f['category']}] {f['file']}:{f['line']} - {f['description']}" for f in tracker.review))
             step.evidence = "\n".join(lines)
             blocking = [f for f in tracker.review or [] if f["category"] in ("critical", "bug_risk")]
             if blocking:
                 tracker.review_sent += blocking
-                return "review findings: " + "; ".join(f"[{f['category']}] {f['file']}:{f['line']} - {f['description']}"
-                                                       for f in blocking[:3])
+                return ("review findings: " + "; ".join(f"[{f['category']}] {f['file']}:{f['line']} - {f['description']}"
+                                                        for f in blocking[:3])
+                        + (f"; {unproved['said']}" if unproved.get("said") else ""))
+        if unproved.get("said"):
+            return unproved["said"]
         step.status = "done"
         tracker.note_step_done()
         self.on_event("step", f"<- {step.name} done")
@@ -681,6 +945,7 @@ class Engine(FinishGates, Tracking):
         def labelled(label: str) -> str:
             return next((line.strip() for line in plan_text.splitlines() if f"**{label}:**" in line), "")
         lines = [labelled("Goal") or f"**Goal:** {plan.instruction}", labelled("Prior art") or "**Prior art:** none"]
+        lines += [labelled("Risks")] if labelled("Risks") else []
         counted = [i for i in plan.items if i.status != "gate"]
         for item in counted:
             what = done_lines.get(item.n)
@@ -736,9 +1001,7 @@ class Engine(FinishGates, Tracking):
         took 3 rounds for the same three groups; a reply that fails the check is asked once more, then the units are
         the code bases."""
         scope = sorted(tracker.commit_scope or tracker.status_paths)
-        diffs = "\n".join(f"## diff {path}\n{text}" for path, text in tracker.commit_diffs.items())[:COMMIT_DIFF_CHARS]
-        user = ("Files to commit, each in exactly one group:\n" + "\n".join(scope) + "\n\nContext:\n" + history[0]["content"]
-                + "\n\n" + diffs)
+        user = self._commit_context(scope, history, tracker.commit_diffs)
         groups, error = None, ""
         for _attempt in range(2):
             message, _ = self.light.chat([{"role": "system", "content": prompts.get("commit-groups")},
@@ -769,6 +1032,13 @@ class Engine(FinishGates, Tracking):
         self.on_event("step", f"<- {step.name} done")
         return "done"
 
+    @staticmethod
+    def _commit_context(scope: list[str], history, diffs: dict[str, str]) -> str:
+        """What the grouping call reads: the files, what was asked, and the head of each diff, without the build's report."""
+        asked = history[0]["content"].split("\n\nand reported:", 1)[0]
+        shown = "\n".join(f"## diff {path}\n{text[:COMMIT_FILE_DIFF]}" for path, text in diffs.items())
+        return "Files to commit, each in exactly one group:\n" + "\n".join(scope) + "\n\nContext:\n" + asked + "\n\n" + shown
+
     def _await_approval(self, instruction, family, plan, tracker, started, history, recalled, prior, approval, on_planned):
         """The plan is written: record it as the planned episode, hand it to the caller and wait for the user's word.
         Returns (answer, seconds waited, the planned episode or None); the wait is not the run's time. None: the run
@@ -798,13 +1068,27 @@ class Engine(FinishGates, Tracking):
         ruby_files = sorted(p for p in tracker.written if layout.in_api(p) and p.endswith(".rb"))
         return ruby_files, [p for p in ruby_files if p.startswith((f"{layout.API_DIR}/app/", f"{layout.API_DIR}/lib/"))]
 
-    def _dispatch_gates(self, runs, history, tracker, step_name: str) -> list:
-        """Run the named tools and put them in the transcript as a round the model asked for; their results, in order."""
+    def _dispatch_gates(self, runs, history, tracker, step_name: str, parallel: bool = False) -> list:
+        """Run the named tools and put them in the transcript as a round the model asked for; their results, in order.
+        parallel: the gates only read the tree, so none waits for another; what they said is tracked here, in order."""
         if not runs:
             return []
+        ran = None
+        if parallel:
+            # One code base at a time: run a3's Rails suite took 37.9 s beside tsc against 7.7 s alone. Inside one, side by side.
+            ran = [None] * len(runs)
+            for inside in (layout.API_DIR, layout.FRONTEND_DIR):
+                batch = [i for i, (name, _) in enumerate(runs) if (name in FRONTEND_GATES) == (inside == layout.FRONTEND_DIR)]
+                if not batch:
+                    continue
+                with ThreadPoolExecutor(len(batch)) as pool:
+                    said = {i: pool.submit(contextvars.copy_context().run, registry.dispatch, runs[i][0], runs[i][1], step_name)
+                            for i in batch}
+                for i, future in said.items():
+                    ran[i] = future.result()
         calls, results, outcomes = [], [], []
         for i, (name, args) in enumerate(runs):
-            result = registry.dispatch(name, args, step_name)
+            result = ran[i] if ran is not None else registry.dispatch(name, args, step_name)
             self._track(name, args, result, tracker)
             self.on_event("tool", self._tool_line(name, args, result, tracker))
             calls.append({"id": f"gate_{tracker.rounds}_{i}", "type": "function",
@@ -919,7 +1203,9 @@ class Engine(FinishGates, Tracking):
         # Only the step just finished, because this block is re-sent whenever it changes.
         done = [s for s in plan.steps if s.status == "done" and s.evidence]
         if done:
-            lines.append(f"Evidence from {done[-1].name}:\n{done[-1].evidence}")
+            # What the build will not touch was for the person who approved it.
+            shown = planner.without_discarded(done[-1].evidence) if tracker.plan_trace else done[-1].evidence
+            lines.append(f"Evidence from {done[-1].name}:\n{shown}")
         if plan.understood and current.name == planner.PLAN_STEP.get(plan.family):
             lines.append("Understood (the instruction, read before the files; every scope area is a numbered step or a "
                          "Discarded line of the plan): " + planner.understood_line(plan.understood))
@@ -929,6 +1215,13 @@ class Engine(FinishGates, Tracking):
                 lines.append("Assumes: " + ", ".join(plan.understood["assumes"]) + " — settle which reading is right "
                              "with search_repo, list_files and the graph before the first read_file; the Goal names "
                              "the reading chosen")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _plan_status(plan, current, tracker) -> str:
+        """What changes from round to round, kept out of the plan block: the CLI session re-sends that block whenever it
+        changes, and with the item counter inside it run a11's build re-sent the whole approved plan on every round."""
+        lines = []
         if plan.items and current.name in ("fix", "delete"):
             lines.append(f"Plan items: {planner.items_line(plan)}")
             pending = planner.pending_items(plan)
@@ -943,7 +1236,7 @@ class Engine(FinishGates, Tracking):
         hypothesis_line = hypothesis.line(tracker)
         if hypothesis_line:
             lines.append(hypothesis_line)
-        return "\n".join(lines)
+        return "".join("\n" + line for line in lines)
 
     def _seed_question(self, instruction, recalled, history, tracker) -> list[str]:
         """Before round 1: graph_query and read_file of every node the question names, then the files its lessons
@@ -1037,7 +1330,11 @@ class Engine(FinishGates, Tracking):
             "error": error,
             "replans": tracker.replans,
             "rejections": list(tracker.rejections),
-            "unchecked": unchecked_writes(tracker),
+            # What no gate exercised, kept from the build into the report of its commits: run ef572e63 closed with
+            # `Unchecked: none` having run neither the serializer on a real record nor the screen.
+            "unchecked": list(dict.fromkeys(
+                unchecked_writes(tracker) + [f"no test fails without {path}" for path in tracker.proof_survivors]
+                + ([planner.APP_NOT_RUN] if tracker.written else []) + list(prior.get("unchecked") or []))),
             "review": tracker.review,
             "hypothesis": hypothesis.line(tracker),
             # Which lessons guided the run: without it, whether recall helps is not in the record (101 episodes, 0 said).
@@ -1054,7 +1351,7 @@ class Engine(FinishGates, Tracking):
             "files_read": sorted(tracker.files_read | set(prior.get("files_read") or [])),
             "ranges_read": sorted(tracker.ranges_read | set(prior.get("ranges_read") or [])),
             "gates": dict(tracker.gates),
-            "trace": history,
+            "trace": tracker.plan_trace + history,
         }
         # The postmortem is the run's last LLM call; deferred, it overlaps the eval's suite run
         # (evals/run.py) instead of adding its 5.5 s to it. An interrupted run skips it anyway.

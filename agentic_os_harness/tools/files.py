@@ -10,9 +10,13 @@ from agentic_os_harness.tools.format import LINE_MAX, ToolResult, VIEW_WINDOW, W
 SEARCH_DIRS = tuple(f"{layout.API_DIR}/{d}" for d in ("app", "lib", "config", "db", "test")) + (f"{layout.FRONTEND_DIR}/src",)
 MAX_LISTED = 50  # matching lines a scoped search shows
 MAX_UNSCOPED = 15  # files a repo-wide search lists; more and it answers with the directories
-EXCERPT = 120  # characters shown on each side of a match when search_repo is given a path
+EXCERPT = 80  # characters shown on each side of a match when search_repo is given a path
 SKIPPED_DIRS = {"node_modules", ".git"}
 TS_PARSE = Path(__file__).resolve().parents[2] / "extract" / "ts_parse.cjs"
+OUTLINE_MIN_LINES = 200  # shorter than this a file costs less whole than an outline and a second round
+OUTLINE_MAX = 80  # declarations an outline lists; past this, only the top-level ones
+OUTLINE_LINE = re.compile(r"^\s{0,2}(?:export\s+|default\s+|async\s+|declare\s+)*"
+                          r"(?:function|class|interface|type|enum|const|let|def|module|attribute|scope)\b")
 
 PARSE_CHECK = (
     'r = Prism.parse($stdin.read); '
@@ -43,13 +47,35 @@ def resolve(path: str) -> Path | None:
     return candidate if candidate.is_relative_to(root()) else None
 
 
-def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> ToolResult:
+def long_enough_for_outline(path: str) -> bool:
+    target = resolve(path)
+    if target is None or not target.is_file():
+        return False
+    with open(target, "rb") as stream:
+        return sum(1 for _ in stream) > OUTLINE_MIN_LINES
+
+
+def _outline(path: str, lines: list[str]) -> ToolResult:
+    """The declarations of a long file with their lines. Whole, the five long files of run ef572e63's plan took about a
+    third of its context, and every later round paid for them again; it edited one line in each."""
+    found = [(i, line) for i, line in enumerate(lines, 1) if OUTLINE_LINE.match(line)]
+    if len(found) > OUTLINE_MAX:
+        found = [(i, line) for i, line in found if not line[0].isspace()][:OUTLINE_MAX]
+    body = "\n".join(f"{i:5d}: {_cut(line, path)[:160]}" for i, line in found)
+    head = (f"(outline of {path}: {len(lines)} lines. Read what you need with start_line and end_line, several in one reply, "
+            "or search_repo with this path; read_file without a range gives the whole file.)")
+    return ToolResult(True, f"{head}\n{body}", size=len(body))
+
+
+def read_file(path: str, start_line: int = 1, end_line: int | None = None, outline: bool = False) -> ToolResult:
     target = resolve(path)
     if target is None:
         return ToolResult(False, error=f"{path} is outside the repository")
     if not target.is_file():
         return _not_a_file(path, target)
     lines = target.read_text(errors="replace").splitlines()
+    if outline:
+        return _outline(path, lines)
     start = max(int(start_line), 1)
     if end_line is not None:
         # The range the graph showed for one method or symbol: the lines of that definition, nothing around it.

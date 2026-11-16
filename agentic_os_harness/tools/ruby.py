@@ -6,7 +6,7 @@ import subprocess
 from agentic_os_harness import layout
 from agentic_os_harness.reflect.selfcheck import COULD_NOT_RUN, check_paths
 from agentic_os_harness.tools import files
-from agentic_os_harness.tools.format import ToolResult, run_command, ruby_bin
+from agentic_os_harness.tools.format import ToolResult, run_command, ruby_bin, ruby_env
 
 SUMMARY = re.compile(r"(\d+) runs, (\d+) assertions, (\d+) failures, (\d+) errors")
 
@@ -42,7 +42,7 @@ def run_tests(paths: list[str] | None = None) -> ToolResult:
     reaped = reap_orphan_workers()
     # bin/rails takes paths relative to the Rails root; the model names them from erp/ (api/test/...).
     result = run_command([ruby_bin(), "bin/rails", "test", *(layout.api_relative(p) for p in paths or [])],
-                         cwd=str(files.api_root()), timeout=300)
+                         cwd=str(files.api_root()), timeout=300, env=ruby_env())
     if reaped:
         result.content = f"Killed orphaned test workers before this run: {'; '.join(reaped)}\n{result.content}"
     # A suite that printed its summary and then never exited still hangs, which verify must not call green.
@@ -61,9 +61,9 @@ def run_tests(paths: list[str] | None = None) -> ToolResult:
     return result
 
 
-def run_rubocop(paths: list[str] | None = None) -> ToolResult:
-    return run_command([ruby_bin(), "bin/rubocop", *(layout.api_relative(p) for p in paths or [])],
-                       cwd=str(files.api_root()), timeout=120)
+def run_rubocop(paths: list[str] | None = None, autocorrect: bool = False) -> ToolResult:
+    return run_command([ruby_bin(), "bin/rubocop", *(["-a"] if autocorrect else []), *(layout.api_relative(p) for p in paths or [])],
+                       cwd=str(files.api_root()), timeout=120, env=ruby_env())
 
 
 def self_check(paths: list[str] | None = None) -> ToolResult:

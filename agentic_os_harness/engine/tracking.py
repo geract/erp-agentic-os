@@ -82,14 +82,15 @@ class Tracking:
             # in 7 windows for one edit, an edit too (edit_file's exact-once match is the guard against a blind one).
             # A range that covers the file (run b5f461aa asked for 1-600 of a 1,437-line view) is a whole read.
             shown = RANGE_TRAILER.search(result.content)
-            partial = args.get("end_line") and not (shown and shown.group(1) == "1" and shown.group(2) == shown.group(3))
+            partial = args.get("outline") or (args.get("end_line") and not (
+                shown and shown.group(1) == "1" and shown.group(2) == shown.group(3)))
             (tracker.note_range if partial else tracker.note_read)(args.get("path", ""))
             if layout.in_frontend(args.get("path", "")):
                 # A view hands what it shows to a store (PosTerminal.tsx:128 `unitPrice: v.price` into posStore.ts:13);
                 # the graph has no edge for it (graph_impact PosTerminal: 5 lines, no store), so experiments 46 and
                 # 47 read the view and never the store the question needed. The store the view imports is owed.
                 imports = result.content
-                if int(args.get("start_line") or 1) > 1 or args.get("end_line"):
+                if int(args.get("start_line") or 1) > 1 or args.get("end_line") or args.get("outline"):
                     # Read from line 105 (traces 27223ec6, 479251ae), the window never shows the import on line 24.
                     target = files.resolve(args.get("path", ""))
                     if target is not None and target.is_file():
@@ -106,9 +107,9 @@ class Tracking:
             tracker.seen_paths.update(hit.group(1) for hit in HIT_PATH.finditer(result.content))
         elif name == "search_repo" and result.ok:
             # A line with a space is the directory map ("api/app/models: 10 files"), not a file.
-            tracker.surfaced.update(line for line in result.content.splitlines()
-                                    if SURFACED.match(line) and " " not in line and not layout.is_test(line)
-                                    and "/locales/" not in line)
+            listed = [line for line in result.content.splitlines()
+                      if SURFACED.match(line) and " " not in line and not layout.is_test(line) and "/locales/" not in line]
+            (tracker.surfaced if tracker.owes_listings else tracker.seen_paths).update(listed)
         elif name in ("graph_query", "graph_impact", "graph_schema", "graph_hubs") and result.ok:
             # Every node shown carries file=path:line or a trailing path:line; confirm can cite it like any shown path.
             cites = PATH_LINE.findall(result.content)

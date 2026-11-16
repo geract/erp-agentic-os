@@ -1,0 +1,22 @@
+diff --git a/api/app/services/positions/index_service.rb b/api/app/services/positions/index_service.rb
+index 5afaa8a..7ab55e6 100644
+--- a/api/app/services/positions/index_service.rb
++++ b/api/app/services/positions/index_service.rb
+@@ -25,9 +25,17 @@ module Positions
+ 
+     def apply_filters(scope)
+       scope = scope.ransack(@params[:q]).result if @params[:q].present?
++      if @params[:product_category_id].present?
++        scope = scope.where(id: PositionCommissionRuleCategory.where(product_category_id: @params[:product_category_id]).select(:position_id))
++      end
+       scope
+     end
+ 
++    def cache_params_for_key
++      return @params.slice(:q, :product_category_id, :page, :per_page) if @params.is_a?(Hash)
++      @params.permit(:q, :product_category_id, :page, :per_page).to_h
++    end
++
+     def cache_key_prefix
+       "positions_index"
+     end

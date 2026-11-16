@@ -20,6 +20,15 @@ ESLINT_LINE = re.compile(r"^\s+(\d+:\d+)\s+error\s+(.*?)\s{2,}(\S+)$")
 GATE_OK = {"run_rubocop": "rubocop_ok", "run_tsc": "tsc_ok", "run_eslint": "eslint_ok"}
 # An offence is the same one wherever the edit moved it: keyed by (rule, message), its position kept for the verdict.
 Offences = dict[str, dict[tuple[str, str], str]]
+DIGITS = re.compile(r"\d+")
+
+
+def placeless(offence: tuple[str, str]) -> tuple[str, str]:
+    """An offence without the numbers of its message. rubocop writes the line into some ("end at 52, 0 is not aligned
+    with module at 4, 2."): d09 of experiment 31 deleted 28 lines above two such `end`s its controllers already had, the
+    gate read them as six new offences and the replan re-indented lines the task never named."""
+    rule, why = offence
+    return rule, DIGITS.sub("#", why)
 
 
 def tsc_errors(lines) -> set[tuple[str, str]]:
@@ -61,6 +70,7 @@ class Baselines:
         self.rubocop: dict[str, set[tuple[str, str]]] = {}
         self.eslint: dict[str, set[tuple[str, str]]] = {}
         self.new: dict[str, list[str]] = {}  # per gate tool: the lines of what is new in the written files
+        self.old: dict[str, str | None] = {}  # each file as it was before the run wrote it (BudgetTracker.pre_write)
 
     def start_tsc(self):
         # The whole-project tsc (11-19 s in trace 0d3684f7) overlaps the diagnosis; the gate joins it when it first judges.
@@ -105,6 +115,26 @@ class Baselines:
         if store[path]:
             note(f"{label} baseline: {len(store[path])} offences already in {path}")
 
+    def _before(self, name: str, path: str) -> set[tuple[str, str]]:
+        """What the file carried before the run, asked only of a file the gate found something in. Measured before every
+        first write it blocked the build, 20 s of run fcde00df's fix, for files that came back clean. The gates have ended
+        when this runs (they are tracked after they all finish), so nothing else reads the file while it is put back."""
+        rubocop = name == "run_rubocop"
+        store, tool, parse, label = ((self.rubocop, ruby.run_rubocop, rubocop_offences, "rubocop") if rubocop
+                                     else (self.eslint, node.run_eslint, eslint_errors, "eslint"))
+        target = files.resolve(path)
+        if path in store or self.old.get(path) is None or target is None or not target.is_file():
+            return store.get(path, set())
+        kept = target.read_bytes()
+        try:
+            target.write_text(self.old[path])
+            store[path] = set(parse(tool([path]).content).get(path, {}))
+        except Exception:  # no ruby with prism, no node: the gate then judges as before, against zero
+            store[path] = set()
+        finally:
+            target.write_bytes(kept)
+        return store[path]
+
     def judge(self, name: str, result, written: set[str]) -> bool:
         """Whether the gate accepts the tool's result for the files the run wrote: red on pre-existing offences only,
         or on files the run did not write, is green here. What is new is kept in `new[name]` for the verdict."""
@@ -115,10 +145,11 @@ class Baselines:
             fresh = (mine - self.tsc_before()) if mine else set()
             self.new[name] = sorted(f"{p}: {m}" for p, m in fresh)
             return (result.ok or bool(mine)) and not fresh
-        parse, before = (rubocop_offences, self.rubocop) if name == "run_rubocop" else (eslint_errors, self.eslint)
+        parse = rubocop_offences if name == "run_rubocop" else eslint_errors
         found = parse(result.content)
         self.new[name] = sorted(f"{p}:{pos} {why} ({rule})" for p in written
-                                for (rule, why), pos in found.get(p, {}).items() if (rule, why) not in before.get(p, set()))
+                                for (rule, why), pos in found.get(p, {}).items()
+                                if placeless((rule, why)) not in map(placeless, self._before(name, p)))
         return result.ok or (bool(found) and not self.new[name])
 
     def accepted(self, name: str, result, tracker) -> bool:

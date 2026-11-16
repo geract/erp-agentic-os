@@ -1,0 +1,40 @@
+# Open question on RefundOrderService: refund = mirror order with negative lines, stock re-entered, negative
+# payments, original marked refunded, and per-line quantity capped by the original line.
+split = "holdout"
+family = "question"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/services/pos/refund_order_service.rb"
+instruction = "Question: what happens when a cashier refunds a POS sale? Walk me through how the refund is represented, what it does to inventory, how the money paid back is recorded, what becomes of the original order, and what limit applies to the quantity refunded per line."
+allowed = []
+
+[[facts]]
+claim = "A refund creates a new, separate POS order that mirrors the original with negative quantities for the refunded lines."
+file = "api/app/services/pos/refund_order_service.rb"
+line = 4
+contains = "Genera una PosOrder espejo con cantidades negativas"
+
+[[facts]]
+claim = "The refunded quantities are put back into inventory."
+file = "api/app/services/pos/refund_order_service.rb"
+line = 72
+contains = "Reingresa inventario"
+
+[[facts]]
+claim = "The money paid back is recorded as payments with negative amounts on the refund order."
+file = "api/app/services/pos/refund_order_service.rb"
+line = 66
+contains = "amount_cents: -((p[:amount_cents]"
+
+[[facts]]
+claim = "The original order's state is changed to refunded."
+file = "api/app/services/pos/refund_order_service.rb"
+line = 76
+contains = "@original.update!(state: \"refunded\")"
+
+[[facts]]
+claim = "The quantity refunded on a line cannot exceed the quantity of the original order line."
+file = "api/app/services/pos/refund_order_service.rb"
+line = 46
+contains = "if refund_qty > orig_line.quantity"

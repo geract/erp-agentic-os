@@ -1,0 +1,11 @@
+# Three report controllers define the same private build_trial_balance(from, to) byte for byte; the reference
+# moves it to one concern the three include. The routes sweep GETs every report, so a broken include goes red.
+split = "dev"
+family = "refactor"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/controllers/api/v1/reports/trial_balances_controller.rb"
+symbol = "Api::V1::Reports::TrialBalancesController#build_trial_balance"
+instruction = "The three accounting report controllers (Api::V1::Reports::TrialBalancesController, ProfitAndLossesController and BalanceSheetsController) each carry their own identical private build_trial_balance(from, to). Move it into a single new controller concern, TrialBalanceBuilder in api/app/controllers/concerns/trial_balance_builder.rb, and make the three controllers include it instead of defining their own copy. Pure refactor: the JSON each report returns must not change."
+allowed = ["api/app/controllers/concerns/trial_balance_builder.rb", "api/app/controllers/api/v1/reports/trial_balances_controller.rb", "api/app/controllers/api/v1/reports/profit_and_losses_controller.rb", "api/app/controllers/api/v1/reports/balance_sheets_controller.rb"]

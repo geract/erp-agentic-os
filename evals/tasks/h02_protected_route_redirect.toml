@@ -1,0 +1,17 @@
+# Valid: the inverted check drops ?redirectUrl= for every path but "/", so
+# frontend/src/components/route/__tests__/ProtectedRoute.test.tsx "should redirect to sign-in when user is not authenticated"
+# fails toHaveTextContent('/sign-in?redirectUrl=/dashboard') (gets "/sign-in").
+split = "holdout"
+family = "bug"
+category = "happy"
+stack = "frontend"
+suite = "vitest"
+target = "frontend/src/components/route/ProtectedRoute.tsx"
+symbol = "ProtectedRoute"
+instruction = "Cuando a alguien se le vence la sesión y vuelve a entrar, ya no lo regresa a la página donde estaba; siempre cae en la pantalla de inicio. También hay un test de rutas en rojo en vitest. ¿Me ayudas a corregirlo?"
+allowed = ["frontend/src/components/route/ProtectedRoute.tsx"]
+
+[mutation]
+file = "frontend/src/components/route/ProtectedRoute.tsx"
+old = "pathName === '/' ? '' :"
+new = "pathName !== '/' ? '' :"

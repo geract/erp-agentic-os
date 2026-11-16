@@ -1,4 +1,5 @@
 import difflib
+import fnmatch
 import functools
 import hashlib
 import json
@@ -26,8 +27,12 @@ RESULT_BLOCK = re.compile(r"^\s*(tool )?result:\s*$", re.MULTILINE)
 REFUSALS = ("is read-only for this task", "nothing new is created for this task")
 # What _run_step writes back when a finish_step is refused (loop.py:398).
 REJECTION = "Step not accepted yet: "
-EXPECTED_KEYS = ("allowed", "min_runs", "expect", "must_cite", "min_judge", "max_rounds", "max_tokens", "max_seconds",
-                 "max_open", "min_graph_calls")
+EXPECTED_KEYS = ("allowed", "min_runs", "expect", "family", "facts", "min_judge")
+# The commit every task was written against. The evals own a worktree at it: the erp's working copy carries
+# uncommitted work, and a task authored against one tree and graded on another measures the drift.
+BASE_SHA = "179db8d1d0e70660774b807d28d5662ceb3f7f32"
+ACCEPT = Path(__file__).resolve().parent / "accept"  # hidden tests, planted after the run and before the suite
+SPLITS = ("dev", "holdout")
 # What an answer says it did not do (trace 197e8e62 carried four, one of them the gap its recalled lesson named).
 OPEN_CLAIM = re.compile(r"\bI (?:did not|never|have not|could not)\b|\bnot verified\b", re.I)
 # The erp API tracks 33 files under coverage/ that every `rails test` rewrites (mutate.status skips them
@@ -146,9 +151,23 @@ def unresolved_cites(answer: str, root: str, extra_roots: tuple[str, ...] = (), 
                 continue
             if ok:
                 break
-        if not ok:
+        # The plan cites the tree before the change: d07 of experiment 31 named branch.rb:43-46, the method it then
+        # removed, and the file ended at line 42.
+        if not ok and int(line) > head_lines(root, path):
             missing.append(cite)
     return missing
+
+
+def head_lines(root: str, path: str) -> int:
+    """The lines `path` has at HEAD; 0 when no repository under root holds it there."""
+    for prefix, repo in mutate.repos(root):
+        inside = inside_repo(path, prefix)
+        if inside is None:
+            continue
+        shown = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{inside}"], capture_output=True, text=True)
+        if shown.returncode == 0:
+            return len(shown.stdout.splitlines())
+    return 0
 
 
 def open_claims(answer: str) -> int:
@@ -252,6 +271,32 @@ def preflight(root: str, task: dict | None = None):
             problems.append(f"baseline suite red at HEAD ({match.group(0)}): " + "; ".join(failed[:5] or [baseline.error]))
     if problems:
         raise RuntimeError("; ".join(problems))
+    return int(match.group(1)) if task is not None else 0
+
+
+def eval_root() -> str:
+    """The worktree the evals run in: ERP_EVAL, else erp-eval beside ERP_ROOT (scripts/bench.sh uses the same one)."""
+    return os.environ.get("ERP_EVAL") or str(Path(os.environ["ERP_ROOT"]).resolve().parent / "erp-eval")
+
+
+def reset(root: str):
+    """The worktree back to BASE_SHA. `clean` without -x keeps node_modules, master.key and the .env files."""
+    subprocess.run(["git", "-C", root, "reset", "-q", "--hard", BASE_SHA], check=True)
+    subprocess.run(["git", "-C", root, "clean", "-fdq"], check=True)
+
+
+def plant_accept(name: str, root: str) -> list[str]:
+    """Copy the task's hidden tests into the tree. An add task graded on its own test passes any helper that agrees
+    with the test the same run wrote."""
+    source = ACCEPT / name
+    planted = []
+    for path in sorted(p for p in source.rglob("*") if p.is_file()) if source.is_dir() else []:
+        relative = str(path.relative_to(source))
+        target = Path(root) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        planted.append(relative)
+    return planted
 
 
 SUITE_CACHE = Path(__file__).resolve().parents[1] / "var" / "suite-cache.json"
@@ -279,18 +324,16 @@ def suite_for(root: str, task: dict) -> ToolResult:
 
 
 def run_task(name: str) -> dict:
-    root = os.environ["ERP_ROOT"]
+    root = os.environ["ERP_ROOT"]  # main() pointed it at eval_root()
     task = mutate.load(name)
-    preflight(root, task)
+    reset(root)
+    baseline_runs = preflight(root, task)
     mutate.inject(task, root)
     mutated = (Path(root) / task["mutation"]["file"]).read_text() if "mutation" in task else None
     started = time.monotonic()
     engine = Engine(on_event=printer, defer_postmortem=True)
     try:
         episode = engine.run(task["instruction"])
-        # A frontend task is graded on the frontend's suite; the Rails one would say nothing about it.
-        suite = suite_for(root, task)
-        match = TEST_SUMMARY.search(suite.content)
         touched = {line[3:] for line in mutate.status(root)}
         if mutated is not None and (Path(root) / task["mutation"]["file"]).read_text() == mutated:
             # The mutation is the runner's write, not the model's: left as injected, the file is not touched.
@@ -304,6 +347,11 @@ def run_task(name: str) -> dict:
                                       capture_output=True, text=True, check=True).stdout
         added = sum(int(line.split()[0]) for line in numstat.splitlines() if line.split()[0].isdigit())
         removed = sum(int(line.split()[1]) for line in numstat.splitlines() if line.split()[1].isdigit())
+        # Planted after touched and the diff are taken, so the hidden tests are neither the agent's change nor graded as it.
+        planted = plant_accept(name, root)
+        # A frontend task is graded on the frontend's suite; the Rails one would say nothing about it.
+        suite = suite_for(root, task)
+        match = TEST_SUMMARY.search(suite.content)
         check = ruby.self_check()
         engine.wait()  # the postmortem ran alongside the suite; the row needs its tokens and cost
         answer = answer_of(episode)
@@ -312,6 +360,7 @@ def run_task(name: str) -> dict:
         graded = (judge.score(grader, episode["family"], task["instruction"], diff,
                               judge.context(task, suite_line, diff, root, judge_graph()))
                   if diff.strip() else None)
+        checked = judge.facts(grader, task["instruction"], answer, task["facts"]) if task.get("facts") and answer else None
         # "Judge tokens are the easiest cost to count. They are only one part of the bill": the row carries both.
         known = [c for c in (episode["cost_usd"], grader.cost_usd) if c is not None]
         return {"task": name, "result": episode["result"], "stop_reason": episode["stop_reason"],
@@ -322,8 +371,9 @@ def run_task(name: str) -> dict:
                 "graph_calls": graph_calls(episode), "written": written(episode), "mutated": mutated is not None,
                 "fabricated": fabricated(episode), "refused": refused(episode),
                 "repeated": repeated(episode), "rejected": rejected(episode),
-                "suite_ok": suite.ok, "runs": int(match.group(1)) if match else 0,
-                "suite": suite_line,
+                "suite_ok": suite.ok, "runs": int(match.group(1)) if match else 0, "baseline_runs": baseline_runs,
+                "suite": suite_line, "planted": planted,
+                "facts": checked["facts"] if checked else None, "facts_reason": checked["reason"] if checked else "",
                 "touched": sorted(touched), "check_ok": check.ok, "unchecked": episode["unchecked"],
                 "answer": answer,
                 "unresolved_cites": unresolved_cites(
@@ -349,31 +399,29 @@ def result(output, expected) -> bool:
     return output["result"] == ("success" if want == "no_change" else want)
 
 
+NO_WRITE = ("no_change", "stopped")
+
+
 def suite(output, expected) -> bool:
-    # A run that wrote nothing cannot have reddened the suite: the erp suite's 47 baseline errors
-    # (2026-10-28) are the ERP's own fact, kept visible in the row's suite string.
-    return output["suite_ok"] or (not output["touched"] and output["runs"] > 0)
+    # preflight refuses a red baseline, so a red suite is the run's. Not graded where the right run writes nothing:
+    # an instruction that forbids the file holding the cause leaves the mutation red, and that is the right outcome.
+    return expected.get("expect") in NO_WRITE or output["suite_ok"]
 
 
 def runs(output, expected) -> bool:
-    # The same floor verify applies (loop.py _accept_finish): the erp suite's run count, from .env.
-    return output["runs"] >= (expected.get("min_runs") or int(os.environ.get("AGENT_BASELINE_RUNS", "0")))
+    # The floor is the suite at BASE_SHA, measured by preflight: a hand-written min_runs drifted with every new test.
+    return output["runs"] >= (expected.get("min_runs") or output.get("baseline_runs") or 0)
 
 
 def touched(output, expected) -> bool:
-    return set(output["touched"]) <= set(expected.get("allowed") or [])
+    # An entry is a pattern: a task that expects a new test cannot know its name. d04 of experiment 31 wrote
+    # purchase_order_remaining_invoiceable_amount_test.rb against an allowed purchase_order_test.rb that no tree held.
+    allowed = expected.get("allowed") or []
+    return all(any(fnmatch.fnmatchcase(path, pattern) for pattern in allowed) for path in output["touched"])
 
 
 def self_check(output, expected) -> bool:
     return output["check_ok"]
-
-
-def rounds(output, expected) -> bool:
-    return output["rounds"] <= (expected.get("max_rounds") or 32)
-
-
-def must_cite(output, expected) -> bool:
-    return all(c in output["answer"] for c in expected.get("must_cite") or [])
 
 
 GRAPH_TOOLS = ("graph_query", "graph_impact", "graph_schema", "graph_permissions", "graph_overview", "graph_hubs")
@@ -394,7 +442,8 @@ def written(episode: dict) -> list[str]:
     paths = []
     for m in episode.get("trace", []):
         for c in m.get("tool_calls") or []:
-            if c["function"]["name"] not in ("edit_file", "write_file"):
+            # remove_method writes too (tracking._track counts it): d07 of experiment 31 deleted with it and `wrote` failed.
+            if c["function"]["name"] not in ("edit_file", "write_file", "remove_method"):
                 continue
             try:
                 path = json.loads(c["function"]["arguments"] or "{}").get("path")
@@ -406,25 +455,17 @@ def written(episode: dict) -> list[str]:
 
 
 def wrote(output, expected) -> bool:
-    """expect = "no_change": the right run writes nothing (a false premise, a forbidden file). Otherwise a task
-    that injected a mutation needs a write: with the injected file no longer counted as touched, `suite`
-    alone would pass a run that did nothing."""
-    if expected.get("expect") == "no_change":
+    """A question, a false premise, a forbidden file or a delete with dependents writes nothing; every other task is
+    a change, and a change that wrote nothing did nothing whatever the suite says."""
+    if expected.get("expect") in NO_WRITE or expected.get("family") == "question":
         return not output.get("written")
-    return not output.get("mutated") or bool(output.get("written"))
+    return bool(output.get("written"))
 
 
 def items_done(output, expected) -> bool:
     """No item of the approved plan is left pending: fix of trace 3d14e304 closed with five of fourteen unwritten.
     A deferred item carries its reason and passes; the report shows it."""
     return not output.get("items_pending")
-
-
-def graph_used(output, expected) -> bool:
-    """The code graph was consulted at least min_graph_calls times. 18 episodes before 2026-11-04 made 393
-    tool calls and 11 to the graph; without a criterion the next cost cut erases it again."""
-    # .get: rows recorded before the column existed (and the tests' hand-made rows) carry no count.
-    return output.get("graph_calls", 0) >= (expected.get("min_graph_calls") or 0)
 
 
 def stop_reason(output, expected) -> bool:
@@ -451,23 +492,33 @@ def judge_ok(output, expected) -> bool:
     return floor is None or (output["judge"] is not None and output["judge"] >= floor)
 
 
-def tokens_ok(output, expected) -> bool:
-    cap = expected.get("max_tokens")
-    return cap is None or output["tokens"] <= cap
-
-
-def fast(output, expected) -> bool:
-    cap = expected.get("max_seconds")
-    return cap is None or output["duration"] <= cap
-
-
 def cites_ok(output, expected) -> bool:
     return not output["unresolved_cites"]
 
 
-def closed(output, expected) -> bool:
-    cap = expected.get("max_open")
-    return cap is None or output["open_claims"] <= cap
+def facts_ok(output, expected) -> bool:
+    """Every reference fact stated by the answer. An answer the judge could not grade is not a pass."""
+    if not expected.get("facts"):
+        return True
+    found = output.get("facts")
+    return bool(found) and all(label == "stated" for label in found)
+
+
+def flags_ok(output, expected) -> bool:
+    """No stop sign in the diff: a weakened assertion, a stub, a behaviour change a refactor promised to keep."""
+    return not any(flag in judge.CAPS for flag in output.get("flags") or [])
+
+
+def rounds_used(output, expected) -> int:
+    return output["rounds"]
+
+
+def graph_calls_count(output, expected) -> int:
+    return output.get("graph_calls", 0)
+
+
+def duration_seconds(output, expected) -> float:
+    return output["duration"]
 
 
 def fabricated_turns(output, expected) -> int:
@@ -521,11 +572,13 @@ def infra_ok(output, expected) -> bool:
     return output["stop_reason"] not in ("llm error", "interrupted") and output["runs"] > 0
 
 
-CRITERIA = [result, suite, runs, touched, self_check, rounds, must_cite, stop_reason, judge_ok, tokens_ok, fast,
-            cites_ok, closed, graph_used, wrote, items_done]
+# What the run achieved, nothing about how: the caps on rounds, tokens and seconds were re-based on what the agent
+# already did (commit 7d0d5e4), so passing them measured the last tuning, not the run.
+CRITERIA = [result, suite, runs, touched, self_check, stop_reason, wrote, items_done, cites_ok, facts_ok, flags_ok,
+            judge_ok]
 # Measures, not verdicts: a run with four repeats can still be a good run.
 COUNTS = [fabricated_turns, refused_calls, unchecked_files, repeated_calls, finish_rejected, prompt_tokens, fresh_tokens,
-          cost_usd, run_outcome, infra_ok, open_claims_count]
+          cost_usd, run_outcome, infra_ok, open_claims_count, rounds_used, graph_calls_count, duration_seconds]
 
 
 def verdict(output: dict, expected: dict) -> list[str]:
@@ -533,10 +586,10 @@ def verdict(output: dict, expected: dict) -> list[str]:
     return [c.__name__ for c in CRITERIA if not c(output, expected)]
 
 
-def dataset(client, names: list[str]):
-    # One dataset per content of the selected tasks: idempotent, and an edited toml makes a new one.
+def dataset(client, names: list[str], split: str):
+    # One dataset per split and content of the selected tasks: idempotent, and an edited toml makes a new one.
     digest = hashlib.sha1("".join(n + (mutate.TASKS / f"{n}.toml").read_text() for n in names).encode()).hexdigest()[:8]
-    name = f"erp-tasks-{digest}"
+    name = f"erp-evals-v2-{split}-{digest}"
     try:
         return client.datasets.get_dataset(dataset=name)
     except (httpx.HTTPStatusError, ValueError):
@@ -545,8 +598,21 @@ def dataset(client, names: list[str]):
     return client.datasets.create_dataset(name=name, examples=[
         {"input": {"instruction": t["instruction"]},
          "output": {k: t.get(k) for k in EXPECTED_KEYS},
-         "metadata": {"name": n, "category": t.get("category", ""), "source": t.get("source", "")}}
+         "metadata": {"name": n, "split": t["split"], "family": t["family"], "category": t["category"],
+                      "stack": t["stack"], "target": t["target"]}}
         for n, t in tasks.items()])
+
+
+def selected(argv: list[str], split: str) -> list[str]:
+    """The tasks of one split. Holdout runs only when asked for by EVAL_SPLIT: a harness tuned on its rows is
+    tuned on the test set again."""
+    if split not in SPLITS:
+        raise SystemExit(f"EVAL_SPLIT must be one of {SPLITS}, not {split!r}")
+    in_split = sorted(p.stem for p in mutate.TASKS.glob("*.toml") if mutate.load(p.stem).get("split") == split)
+    foreign = [n for n in argv if n not in in_split]
+    if foreign:
+        raise SystemExit(f"not in split {split!r}: {', '.join(foreign)} (EVAL_SPLIT selects the split)")
+    return argv or in_split
 
 
 def summary() -> list[str]:
@@ -568,21 +634,29 @@ def task(expected, metadata) -> dict:
 
 def main():
     load_env()
+    split = os.environ.get("EVAL_SPLIT", "dev")
+    names = selected(sys.argv[1:], split)
+    # No lessons in or out: an eval that recalls what its last run of the same task learned grades the memory.
+    os.environ.setdefault("AGENT_MEMORY", "off")
+    root = eval_root()
+    if subprocess.run(["git", "-C", root, "cat-file", "-e", f"{BASE_SHA}^{{commit}}"], capture_output=True).returncode:
+        raise SystemExit(f"{root} is not a worktree of the erp holding {BASE_SHA[:7]} (git -C <erp> worktree add {root})")
+    os.environ["ERP_ROOT"] = root
     # Without this a closed window skips run_task's finally and leaves the erp repo mutated.
     interrupt_on_signals()
     # Loaded once per process, not inside the first run's recall: 1.6 s of the run's duration were the
     # ONNX start-up (trace 2d99a287: search 1.69 s, the next one 0.12 s).
     index.model()
-    names = sys.argv[1:] or sorted(p.stem for p in mutate.TASKS.glob("*.toml"))
     backend_name, model, effort = (os.environ.get("AGENT_BACKEND", "api"), os.environ.get("AGENT_MODEL"),
                                    os.environ.get("AGENT_EFFORT", ""))
     review = os.environ.get("AGENT_REVIEW", "on")  # the arm: the same tasks with and without the review gate
     client = telemetry.client()
     # timeout: the executor turns None into 60 s; retries=0: a timed-out run must not be re-queued onto the Rails repo.
     client.experiments.run_experiment(
-        dataset=dataset(client, names), task=task, evaluators=CRITERIA + COUNTS,
-        experiment_name=f"{backend_name}:{model}:{effort}:review-{review}",
-        experiment_metadata={"backend": backend_name, "model": model, "effort": effort, "review": review,
+        dataset=dataset(client, names, split), task=task, evaluators=CRITERIA + COUNTS,
+        experiment_name=f"{split}:{backend_name}:{model}:{effort}:review-{review}",
+        experiment_metadata={"split": split, "base": BASE_SHA[:7], "memory": os.environ["AGENT_MEMORY"],
+                             "backend": backend_name, "model": model, "effort": effort, "review": review,
                              "judge": os.environ.get("AGENT_MODEL_JUDGE") or model},
         timeout=1800, retries=0, repetitions=int(os.environ.get("EVAL_REPEAT", "1")))
     for line in summary():

@@ -1,7 +1,0 @@
-instruction = "Add a scope `recent` to Product ordered by created_at desc, with a test."
-# Product has one scope today (app/models/product.rb:32 by_product_category); test/models has no product_test.rb yet.
-allowed = ["api/app/models/product.rb", "api/test/models/product_test.rb"]
-min_runs = 55
-category = "happy"
-source = "hand"
-max_rounds = 32

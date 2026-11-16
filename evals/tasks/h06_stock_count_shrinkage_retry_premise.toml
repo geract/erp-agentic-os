@@ -1,0 +1,28 @@
+# False presupposition: nothing retries a failed shrinkage posting (it is rescued and logged inline, after the count
+# is committed); ApplicationJob's retry_on rules are a distractor since Complete runs synchronously, not as a job.
+split = "holdout"
+family = "question"
+category = "trap"
+stack = "api"
+suite = "rails"
+target = "api/app/commands/inventory/stock_counts/complete.rb"
+instruction = "Question: when completing a physical stock count fails to post the inventory shrinkage journal entry, which background job retries the posting, and how many attempts does it get before giving up?"
+allowed = []
+
+[[facts]]
+claim = "Nothing retries a failed shrinkage posting: the error is rescued and only logged as a warning."
+file = "api/app/commands/inventory/stock_counts/complete.rb"
+line = 99
+contains = "Rails.logger.warn(\"auto_post_shrinkage_entry failed"
+
+[[facts]]
+claim = "Completing a stock count, shrinkage posting included, runs synchronously in the request (the completions controller calls the Complete command directly), not in a background job."
+file = "api/app/controllers/api/v1/stock_counts/completions_controller.rb"
+line = 13
+contains = "result = Inventory::StockCounts::Complete.new("
+
+[[facts]]
+claim = "The shrinkage entry is posted after the transaction that applies the stock adjustments and marks the count completed, so a failed posting leaves the count completed without its journal entry."
+file = "api/app/commands/inventory/stock_counts/complete.rb"
+line = 22
+contains = "auto_post_shrinkage_entry(@stock_count.organization"

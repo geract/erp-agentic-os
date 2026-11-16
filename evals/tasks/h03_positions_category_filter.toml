@@ -1,0 +1,11 @@
+# Hidden test calls Positions::IndexService with product_category_id: only positions with a commission rule on
+# that category; all without it; and two category filters with equal count/updated_at must not share a cache entry.
+split = "holdout"
+family = "add"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/services/positions/index_service.rb"
+symbol = "Positions::IndexService"
+instruction = "En el catálogo de puestos (GET /api/v1/positions, que arma Positions::IndexService) agrega el filtro `product_category_id`: cuando viene, solo se listan los puestos que tienen alguna regla de comisión sobre esa categoría de producto; sin el parámetro, la lista queda igual que hoy. Ojo: este listado se cachea según sus parámetros, así que una petición filtrada por una categoría nunca debe recibir la página cacheada de otra categoría."
+allowed = ["api/app/services/positions/index_service.rb", "api/test/services/positions/index_service_test.rb"]

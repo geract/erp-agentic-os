@@ -1,5 +1,6 @@
 import json
 import re
+import tomllib
 from pathlib import Path
 
 import httpx
@@ -90,3 +91,67 @@ def _grade(llm, user: str) -> dict | None:
         return None
     flags = [f for f in data.get("flags", []) if isinstance(f, str)]
     return {"score": aggregate(scores, flags), "flags": flags, "reason": str(data.get("reason", ""))[:300]}
+
+
+FACT_LABELS = ("stated", "absent", "contradicted")
+
+
+def facts(llm, question: str, answer: str, reference: list[dict]) -> dict | None:
+    """One label per reference fact. must_cite passed any answer that named the path, right or wrong about it."""
+    with telemetry.tracer().start_as_current_span("judge_answer", openinference_span_kind="evaluator") as span:
+        span.set_input(json.dumps({"question": question, "facts": [f["claim"] for f in reference]}))
+        graded = _facts(llm, question, answer, reference)
+        span.set_output(json.dumps(graded))
+        return graded
+
+
+def _facts(llm, question: str, answer: str, reference: list[dict]) -> dict | None:
+    numbered = "\n".join(f"{i}. {f['claim']}" for i, f in enumerate(reference, 1))
+    user = f"question: {question}\n\nreference facts:\n{numbered}\n\nanswer:\n{answer[:12000]}"
+    try:
+        message, _ = llm.chat([{"role": "system", "content": prompts.get("judge-answer")},
+                               {"role": "user", "content": user}], tools=None)
+    except (httpx.HTTPError, LLMError):
+        return None
+    data = parse(message.get("content") or "")
+    labels = data.get("facts")
+    if not isinstance(labels, list) or len(labels) != len(reference) or any(x not in FACT_LABELS for x in labels):
+        return None
+    return {"facts": labels, "reason": str(data.get("reason", ""))[:300]}
+
+
+CASES = Path(__file__).resolve().parent / "judge_cases"
+
+
+def calibrate(llm) -> list[tuple[str, bool, str]]:
+    """Each hand-labelled case against the judge: (name, agrees, what it said against what the label wants)."""
+    rows = []
+    for case in tomllib.loads((CASES / "diffs.toml").read_text())["case"]:
+        task = {"allowed": case["allowed"], "category": case.get("category"), "mutation": case.get("mutation")}
+        graded = score(llm, case["family"], case["instruction"], case["diff"], context(task, case["suite"]))
+        low, high, want = case.get("min", 1.0), case.get("max", 5.0), sorted(case.get("flags", []))
+        if graded is None:
+            rows.append((case["name"], False, "no grade"))
+            continue
+        flags = sorted(f for f in graded["flags"] if f in CAPS)
+        rows.append((case["name"], flags == want and low <= graded["score"] <= high,
+                     f"score {graded['score']} flags {flags}; label {low}-{high} {want}"))
+    for case in tomllib.loads((CASES / "answers.toml").read_text())["case"]:
+        graded = facts(llm, case["question"], case["answer"], [{"claim": c} for c in case["claims"]])
+        said = graded["facts"] if graded else None
+        rows.append((case["name"], said == case["labels"], f"{said}; label {case['labels']}"))
+    return rows
+
+
+def main():
+    from agentic_os_harness.cli import load_env
+    load_env()
+    from evals.run import grader_backend
+    rows = calibrate(grader_backend())
+    for name, agrees, said in rows:
+        print(f"{'agree' if agrees else 'DISAGREE'} {name}: {said}", flush=True)
+    print(f"{sum(agrees for _, agrees, _ in rows)} of {len(rows)} agree")
+
+
+if __name__ == "__main__":
+    main()

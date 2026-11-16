@@ -358,14 +358,14 @@ def test_a_declared_family_skips_the_classifier():
         prompts.get = real
 
 
-def test_light_backend_is_sonnet_at_high_effort():
+def test_light_backend_is_sonnet_at_low_effort():
     keys = ("AGENT_BACKEND", "AGENT_MODEL_LIGHT", "AGENT_EFFORT")
     old = {k: os.environ.get(k) for k in keys}
-    os.environ.update(AGENT_BACKEND="claude-cli", AGENT_MODEL_LIGHT="sonnet", AGENT_EFFORT="low")
+    os.environ.update(AGENT_BACKEND="claude-cli", AGENT_MODEL_LIGHT="sonnet", AGENT_EFFORT="high")
     try:
         engine = Engine()
-        assert engine.llm.candidates[0].effort == "low"
-        assert engine.light.candidates[0].model == "sonnet" and engine.light.candidates[0].effort == "high"
+        assert engine.llm.candidates[0].effort == "high"
+        assert engine.light.candidates[0].model == "sonnet" and engine.light.candidates[0].effort == "low"
     finally:
         for k, v in old.items():
             if v is None:
@@ -500,7 +500,7 @@ def test_episodes_report_counts_recurring_failures():
 
 def shaped(cite: str) -> str:
     """Evidence in the shape the plan step and verify print for the user (gates._report_shape)."""
-    return f"**Goal:** g\n**Prior art:** none\n1. {cite} - the change - the proof\nDiscarded: none"
+    return f"**Goal:** g\n**Prior art:** none\n1. {cite} - the change - the proof\n**Risks:** none\nDiscarded: none"
 
 
 class fake_suites:
@@ -565,9 +565,9 @@ def test_hypothesis_appears_after_two_replans():
     plan = planner.build_plan("bug")
     tracker = BudgetTracker()
     tracker.note_write("app/models/x.rb")
-    assert "Hypothesis:" not in eng._plan_state(plan, plan.steps[3], tracker)
+    assert "Hypothesis:" not in (eng._plan_state(plan, plan.steps[3], tracker) + eng._plan_status(plan, plan.steps[3], tracker))
     tracker.replans["gates"] = 2
-    state = eng._plan_state(plan, plan.steps[3], tracker)
+    state = eng._plan_state(plan, plan.steps[3], tracker) + eng._plan_status(plan, plan.steps[3], tracker)
     assert "Hypothesis:" in state and "app/models/x.rb" in state
 
 
@@ -683,8 +683,8 @@ def test_mutate_injects_once_and_restores_including_new_files():
         "the tracked coverage/ the erp rewrites on every run is not a change"
     mutate.restore(root)
     assert mutate.status(root) == [] and not (Path(repo) / "stub.rb").exists()
-    assert mutate.load("mutation_variant_pricing")["mutation"]["old"] == \
-        "self.price = margin > 0 ? cost_price / (1 - margin.to_d / 100) : cost_price"
+    assert mutate.load("d13_service_order_editable_fix")["mutation"]["old"] == \
+        "%w[open assigned in_process].include?(status)"
 
 
 def test_graph_tools_on_the_real_graph():
@@ -1217,21 +1217,18 @@ def test_judge_caps_override_weighted_score():
 
 def test_verdict_names_every_failed_criterion():
     from evals.run import verdict
-    expected = {"allowed": ["a.rb"], "min_runs": 627, "max_rounds": 20, "must_cite": ["app/x.rb"]}
+    expected = {"allowed": ["a.rb"], "min_runs": 627, "family": "bug"}
     output = {"result": "success", "stop_reason": "completed", "rounds": 25, "answer": "app/y.rb:3",
-              "suite_ok": True, "runs": 627, "touched": ["a.rb"], "check_ok": True, "judge": None,
+              "suite_ok": True, "runs": 627, "touched": ["a.rb"], "written": ["a.rb"], "check_ok": True, "judge": None,
               "unresolved_cites": [], "open_claims": 0}
-    assert verdict(output, expected) == ["rounds", "must_cite"]
-    assert verdict({**output, "unresolved_cites": ["app/z.rb:9"], "open_claims": 2}, {**expected, "max_open": 0}) \
-        == ["rounds", "must_cite", "cites_ok", "closed"]
-    output.update(rounds=10, answer="app/x.rb:3")
     assert verdict(output, expected) == []
+    assert verdict({**output, "unresolved_cites": ["app/z.rb:9"], "touched": ["b.rb"]}, expected) == ["touched", "cites_ok"]
     assert verdict({**output, "judge": 2.5}, {**expected, "min_judge": 3}) == ["judge_ok"]
-    assert verdict({**output, "tokens": 60000, "duration": 40.0}, {**expected, "max_tokens": 55000, "max_seconds": 32}) \
-        == ["tokens_ok", "fast"]
-    # A run that wrote nothing cannot have reddened the suite: the ERP's 47 baseline errors are its own.
+    assert verdict({**output, "runs": 600}, expected) == ["runs"]
+    # preflight refuses a red baseline, so a red suite after a change is the change's.
     assert verdict({**output, "suite_ok": False}, expected) == ["suite"]
-    stopped = {**output, "result": "stopped", "stop_reason": "dependents found", "rounds": 5, "answer": "", "touched": []}
+    stopped = {**output, "result": "stopped", "stop_reason": "dependents found", "rounds": 5, "answer": "", "touched": [],
+               "written": []}
     assert verdict(stopped, {"allowed": [], "expect": "stopped"}) == []
     assert verdict({**stopped, "suite_ok": False}, {"allowed": [], "expect": "stopped"}) == []
     assert verdict({**stopped, "touched": ["a.rb"]}, {"allowed": [], "expect": "stopped"}) == ["touched"]
@@ -1313,25 +1310,26 @@ def test_written_lists_the_files_the_model_edited_or_created():
     assert written({"trace": trace}) == ["a.rb", "c.rb"]
 
 
-def test_expect_no_change_wants_a_success_that_wrote_nothing_and_a_mutation_wants_a_write():
+def test_expect_no_change_wants_a_success_that_wrote_nothing_and_a_change_wants_a_write():
     from evals.run import verdict, wrote
     ok = {"result": "success", "stop_reason": "completed", "rounds": 1, "answer": "app/x.rb:3", "unresolved_cites": [],
           "open_claims": 0, "suite_ok": False, "runs": 54, "touched": [], "check_ok": True, "judge": None, "written": []}
-    assert verdict(ok, {"allowed": [], "expect": "no_change", "must_cite": ["app/x.rb"]}) == []
+    assert verdict(ok, {"allowed": [], "expect": "no_change", "family": "bug"}) == []
     assert verdict({**ok, "written": ["app/x.rb"]}, {"allowed": [], "expect": "no_change"}) == ["wrote"]
     assert verdict({**ok, "result": "stopped"}, {"allowed": [], "expect": "no_change"}) == ["result"]
-    # A no-op on a mutation task used to fail `suite` because the mutated file counted as touched; now `wrote` says it.
-    assert wrote({**ok, "mutated": True}, {}) is False
-    assert wrote({**ok, "mutated": True, "written": ["app/x.rb"]}, {}) is True
-    assert wrote(ok, {}) is True, "a row recorded before the column existed requires nothing"
+    # A no-op on a change task: no mutated file counts as touched, so `wrote` is what says it did nothing.
+    assert wrote(ok, {"family": "bug"}) is False
+    assert wrote({**ok, "written": ["app/x.rb"]}, {"family": "add"}) is True
+    assert wrote(ok, {"family": "question"}) is True and wrote({**ok, "written": ["a.rb"]}, {"family": "question"}) is False
 
 
 def test_eval_summary_groups_repetitions_per_task():
     from evals import run
     ok = {"result": "success", "stop_reason": "completed", "rounds": 1, "answer": "", "unresolved_cites": [],
-          "open_claims": 0, "suite_ok": True, "runs": 627, "touched": [], "check_ok": True, "judge": None}
+          "open_claims": 0, "suite_ok": True, "runs": 627, "touched": [], "written": ["a.rb"], "check_ok": True,
+          "judge": None}
     old = run.ROWS[:]
-    run.ROWS[:] = [({**ok, "task": "a"}, {}), ({**ok, "task": "a", "rounds": 99}, {"max_rounds": 5}),
+    run.ROWS[:] = [({**ok, "task": "a"}, {}), ({**ok, "task": "a", "suite_ok": False}, {}),
                    ({**ok, "task": "b"}, {})]
     try:
         assert run.summary() == ["a: 1/2 pass FLAKY", "b: 1/1 pass"]
@@ -2014,13 +2012,9 @@ def test_the_run_backend_reaches_the_tools_that_run_their_own_passes():
         "a tool without the flag takes no llm and still runs"
 
 
-def test_the_engine_budget_matches_what_the_evals_assert():
-    import tomllib
+def test_the_engine_budget_default():
     os.environ.pop("AGENT_MAX_ROUNDS", None)
     assert BudgetTracker().max_rounds == 32
-    tasks = sorted(Path(__file__).resolve().parents[1].glob("evals/tasks/*.toml"))
-    missing = [p.name for p in tasks if "max_rounds" not in tomllib.loads(p.read_text())]
-    assert not missing, f"tasks that assert no budget: {missing}"
 
 
 def test_repeats_and_rejections_are_counted_from_the_episode():
@@ -3260,19 +3254,14 @@ def test_postmortem_counts_the_tools_the_run_called():
     assert "tools called: none" in seen["user"]
 
 
-def test_eval_counts_graph_calls_and_a_task_can_require_them():
+def test_eval_counts_graph_calls_as_a_measure():
     from evals import run
     episode = {"trace": [{"role": "assistant", "tool_calls": [{"function": {"name": "graph_query"}},
                                                                {"function": {"name": "read_file"}},
                                                                {"function": {"name": "graph_schema"}}]}]}
     assert run.graph_calls(episode) == 2
-    assert run.graph_used({"graph_calls": 2}, {"min_graph_calls": 2})
-    assert not run.graph_used({"graph_calls": 1}, {"min_graph_calls": 2})
-    assert run.graph_used({"graph_calls": 0}, {}), "a task that says nothing requires nothing"
-    assert "min_graph_calls" in run.EXPECTED_KEYS and run.graph_used in run.CRITERIA
-    from evals import mutate
-    task = mutate.load("question_price_views")
-    assert task["min_graph_calls"] >= 3 and any(c.startswith("frontend/") for c in task["must_cite"])
+    assert run.graph_calls_count({"graph_calls": 2}, {}) == 2 and run.graph_calls_count({}, {}) == 0
+    assert run.graph_calls_count in run.COUNTS and run.graph_calls_count not in run.CRITERIA
 
 
 def test_ruby_bin_prefers_the_ruby_the_api_pins():
@@ -3298,6 +3287,41 @@ def test_ruby_bin_prefers_the_ruby_the_api_pins():
         os.environ.pop("RBENV_ROOT")
         if old is not None:
             os.environ["RBENV_ROOT"] = old
+        fmt.ruby_bin.cache_clear()
+
+
+def test_ruby_children_find_the_pinned_ruby_first_on_path():
+    # Trace 839b72d9: Rails ran `system("bin/rails db:test:prepare")`, bin/rails is `#!/usr/bin/env ruby`, the
+    # launching shell's 4.0.1 came first, bootsnap died, and every suite said "Migrations are pending".
+    from agentic_os_harness.tools import format as fmt
+    from agentic_os_harness.tools import ruby
+    root = fake_root()
+    (root / "api").mkdir()
+    (root / "api/.ruby-version").write_text("9.9.9\n")
+    rbenv = Path(tempfile.mkdtemp())
+    pinned = rbenv / "versions/9.9.9/bin/ruby"
+    pinned.parent.mkdir(parents=True)
+    pinned.write_text("#!/bin/sh\nexit 0\n")
+    pinned.chmod(0o755)
+    saved = {key: os.environ.get(key) for key in ("RBENV_ROOT", "RBENV_VERSION")}
+    os.environ["RBENV_ROOT"], os.environ["RBENV_VERSION"] = str(rbenv), "4.0.1"
+    fmt.ruby_bin.cache_clear()
+    seen = []
+    real = ruby.run_command
+    try:
+        found = fmt.run_command(["/bin/sh", "-c", "command -v ruby; echo ${RBENV_VERSION:-unset}"], str(root), 10,
+                                env=fmt.ruby_env())
+        assert found.content.split() == [str(pinned), "unset"], found.content
+        ruby.run_command = lambda cmd, cwd, timeout, env=None: seen.append(env) or fmt.ToolResult(True, "")
+        ruby.run_rubocop()
+        ruby.run_tests()
+        assert len(seen) == 2 and all(env and env["PATH"].startswith(str(pinned.parent)) for env in seen), seen
+    finally:
+        ruby.run_command = real
+        for key, value in saved.items():
+            os.environ.pop(key, None)
+            if value is not None:
+                os.environ[key] = value
         fmt.ruby_bin.cache_clear()
 
 
@@ -3585,6 +3609,25 @@ def test_a_bug_whose_cause_is_no_tracked_file_finishes_without_a_write():
     assert "no_change" in registry.FINISH_STEP["function"]["parameters"]["properties"]
 
 
+def test_a_build_that_defers_every_item_finishes_without_a_write():
+    # Trace 839b72d9: the BUILD prompt says to defer an unfinishable item in notes; the model deferred the only one
+    # twice, the gate answered "no file has been written yet" both times and the run ended stopped.
+    plan = planner.build_plan("bug")
+    plan.items = planner.items("**Goal:** g\n1. api/app/controllers/x_controller.rb:28 — fix it — gate: "
+                               "api/test/controllers/x_test.rb (new file)\n2. no frontend change\nDiscarded: none", "bug")
+    eng = Engine.__new__(Engine)
+    fix = next(s for s in plan.steps if s.name == "fix")
+    args = {"evidence": "1. api/app/controllers/x_controller.rb:28 - nothing changed", "notes": "item 1: the cause is not proven"}
+    tracker = BudgetTracker()
+    tracker.note_read("api/app/controllers/x_controller.rb")
+    assert eng._accept_finish(fix, args, tracker, "bug", plan) is True
+    assert plan.items[0].status == "deferred" and plan.items[0].reason == "the cause is not proven"
+    bare = planner.build_plan("bug")
+    bare.items = planner.items("1. api/app/controllers/x_controller.rb:28 — fix it\n", "bug")
+    assert eng._accept_finish(fix, {"evidence": "1. x"}, BudgetTracker(), "bug", bare) == "no file has been written yet", \
+        "without a deferral, writing nothing is still refused"
+
+
 def test_no_change_ends_the_plan_as_a_success_with_the_rest_skipped():
     from agentic_os_harness import cli, prompts
     from agentic_os_harness.memory import episodic, semantic
@@ -3782,7 +3825,7 @@ def test_plan_state_lists_the_items_and_says_when_one_drags():
     tracker = BudgetTracker()
     tracker.rounds, tracker.item_started_at = 11, 1
     eng = Engine.__new__(Engine)
-    state = eng._plan_state(plan, plan.steps[1], tracker)
+    state = eng._plan_state(plan, plan.steps[1], tracker) + eng._plan_status(plan, plan.steps[1], tracker)
     assert "Plan items: done 0/5 · pending: 1, 2, 3, 6, 11" in state and "Current item 1 (9 rounds so far)" in state, state
     assert "Item 1 has taken 9 rounds" in state and "`item 1: why`" in state
     assert "Understood (the instruction" not in state
@@ -3889,7 +3932,7 @@ def test_the_report_prints_understood_the_items_the_budget_and_the_pending_ones(
     text = cli.render_answer(planned)
     assert ("**Understood:** verb: agregar; must not: no demasiadas pruebas; scope: controllers (all of it); assumes: nothing"
             in text), text
-    assert "**Items:** done 0/5" in text and "**Budget:** 5 items → up to 32 rounds, ~16 min at the measured pace" in text, text
+    assert "**Items:** done 0/5" in text and "**Budget:** 5 items → up to 32 more rounds, ~16 min at the measured pace" in text, text
     assert "**Pending:**" not in text, "nothing is pending before the build"
     items[0]["status"], items[1]["status"], items[1]["reason"] = "done", "deferred", "needs fixtures"
     paused = {**planned, "result": "paused", "stop_reason": "paused (round budget spent (32); done 1/5 · pending: 3, 6, 11)",
@@ -3934,7 +3977,7 @@ def test_a_budget_spent_in_fix_pauses_and_the_resume_continues_at_the_pending_it
     (root / "api/app/models").mkdir(parents=True)
     (root / "api/test/models").mkdir(parents=True)
     (root / "api/app/models/a.rb").write_text("class A\nend\n")
-    plan_text = ("**Goal:** two tests\\n**Prior art:** none\\n"
+    plan_text = ("**Goal:** two tests\\n**Prior art:** none\\n**Risks:** none\\n"
                  "1. api/test/models/a_test.rb (nuevo) — covers api/app/models/a.rb:1; gate run_tests\\n"
                  "2. api/test/models/b_test.rb (nuevo) — covers api/app/models/a.rb:1; gate run_tests\\nDiscarded: none")
 
@@ -3968,7 +4011,7 @@ def test_a_budget_spent_in_fix_pauses_and_the_resume_continues_at_the_pending_it
     assert [i["status"] for i in episode["items"]] == ["done", "pending"]
     assert {s["name"]: s["status"] for s in episode["steps"]} == {"locate": "done", "fix": "pending", "gates": "pending",
                                                                     "report": "pending"}
-    assert any("plan items: done 0/2 · pending: 1, 2; budget 4 rounds" in e for e in eng.events), eng.events
+    assert any("plan items: done 0/2 · pending: 1, 2; budget 2 more rounds" in e for e in eng.events), eng.events
     assert any("paused: done 1/2 · pending: 2; continue with --resume" in e for e in eng.events), eng.events
 
     class Resumed:
@@ -4008,7 +4051,7 @@ def test_new_words_on_a_planned_episode_revise_its_plan_on_the_same_trace():
                       "notes": "", "no_change": "", "auto": False, "goal": "g"}]
            + [{"name": name, "status": "pending", "evidence": "", "notes": "", "no_change": "", "auto": False, "goal": "g"}
               for name in ("fix", "verify")]}
-    revised = ("**Goal:** revised\\n**Prior art:** none\\n1. api/app/models/a.rb:1 — the model test\\n"
+    revised = ("**Goal:** revised\\n**Prior art:** none\\n**Risks:** none\\n1. api/app/models/a.rb:1 — the model test\\n"
                "2. api/test/requests/a_request_test.rb (nuevo) — the controllers\\nDiscarded: none")
 
     class Fake:
@@ -4062,7 +4105,7 @@ def test_an_episode_recorded_before_items_existed_gets_them_from_its_plan_on_res
         except KeyboardInterrupt:
             pass
     assert any("[step] -> fix" in e for e in eng.events) and not any("-> verify" in e for e in eng.events), eng.events
-    assert any("plan items: done 2/5 · pending: 3, 6, 11; budget 24 rounds" in e for e in eng.events), eng.events
+    assert any("plan items: done 2/5 · pending: 3, 6, 11; budget 24 more rounds" in e for e in eng.events), eng.events
     state = "\n".join(m["content"] for m in Fake.seen[0] if m["role"] == "system")
     assert "Current item 3 (0 rounds so far)" in state, state
 
@@ -4190,7 +4233,7 @@ def test_pr_or_commits_typed_after_a_build_record_only_what_it_wrote():
     grouping = next(m["content"] for m in Fake.seen[0] if m["role"] == "user")
     assert grouping.startswith("Files to commit, each in exactly one group:\nfrontend/src/views/ProductForm.tsx\n"), grouping
     assert "pr\n\nThe build this run records (trace abababab) answered the instruction:\narregla el formulario" in grouping
-    assert report in grouping and "## diff frontend/src/views/ProductForm.tsx" in grouping, grouping
+    assert report not in grouping and "## diff frontend/src/views/ProductForm.tsx" in grouping, grouping
     assert "Mine.tsx" not in grouping
 
 
@@ -5317,7 +5360,7 @@ def test_the_build_reads_the_approved_plans_files_before_its_first_round():
     (root / "api/test/models").mkdir(parents=True)
     (root / "api/app/models/a.rb").write_text("class A\nend\n")
     (root / "api/test/models/b_test.rb").write_text("class BTest\nend\n")
-    plan_text = ("**Goal:** a scope\n**Prior art:** none\n"
+    plan_text = ("**Goal:** a scope\n**Risks:** none\n**Prior art:** none\n"
                  "1. api/app/models/a.rb:1 — add the scope. Gate: run_tests\n"
                  "2. api/test/models/a_test.rb (nuevo, patrón de api/test/models/b_test.rb:1) — its test\nDiscarded: none")
     resume = {"trace_id": "b" * 32, "span_id": "c" * 16, "instruction": "add a scope", "family": "add", "result": "planned",
@@ -5480,8 +5523,9 @@ def test_the_gates_step_reruns_only_the_stale_gates():
         tracker.note_write("api/app/models/p.rb")
         calls.clear()
         assert eng._run_auto(plan.steps[2], history, tracker, plan) == "done"
-        assert [name for name, _ in calls] == ["run_tests", "run_rubocop", "self_check"], calls
-        assert calls[1][1] == ["api/app/models/p.rb", "api/test/models/p_test.rb"] and calls[2][1] == ["api/app/models/p.rb"]
+        said = dict(calls)
+        assert sorted(said) == ["run_rubocop", "run_tests", "self_check"], calls
+        assert said["run_rubocop"] == ["api/app/models/p.rb", "api/test/models/p_test.rb"] and said["self_check"] == ["api/app/models/p.rb"]
         assert history[-1]["name"] == "self_check" and history[-4]["role"] == "assistant"
         assert eng._stale_gates(tracker) == [], "nothing stale: nothing runs"
         tracker.note_write("frontend/src/services/S.ts")
@@ -5709,7 +5753,7 @@ def test_the_approved_plan_builds_on_in_the_same_run_and_session():
     (root / "api/app/models").mkdir(parents=True)
     (root / "api/test/models").mkdir(parents=True)
     (root / "api/app/models/a.rb").write_text("class A\nend\n")
-    plan_text = ("**Goal:** one test\\n**Prior art:** none\\n"
+    plan_text = ("**Goal:** one test\\n**Prior art:** none\\n**Risks:** none\\n"
                  "1. api/test/models/a_test.rb (nuevo) — covers api/app/models/a.rb:1; gate run_tests\\nDiscarded: nothing")
 
     class Fake:
@@ -5751,9 +5795,10 @@ def test_the_approved_plan_builds_on_in_the_same_run_and_session():
     assert episode["result"] == "success" and [s["status"] for s in episode["steps"]] == ["done"] * 4, episode["steps"]
     assert "approved: building on in the same session" in "\n".join(eng.events)
     assert not any("named by the approved plan" in e for e in eng.events), "nothing re-read: the session holds the plan's reads"
-    assert episode["rounds"] == 4 and (root / "api/test/models/a_test.rb").exists()
+    # The write closes the item and its new test runs green: the harness closes fix, no round to restate the plan.
+    assert episode["rounds"] == 3 and (root / "api/test/models/a_test.rb").exists()
     report = episode["steps"][-1]["evidence"]
-    assert report.startswith("**Goal:** one test") and "- done: api/test/models/a_test.rb:1 - the test of A" in report, report
+    assert report.startswith("**Goal:** one test") and "- done: api/test/models/a_test.rb - written" in report, report
     assert "Review: 0 finding(s) sent back to fix; last pass 0 finding(s)" in report and report.endswith("Discarded: nothing")
 
     class Declines(Fake):
@@ -5959,6 +6004,297 @@ def test_the_engine_leaves_the_episode_recorded_note_to_the_cli():
     finally:
         postmortem.lessons, episodic.record, semantic.remember = real
     assert events == [], events
+
+
+def test_memory_off_neither_recalls_nor_stores():
+    from agentic_os_harness.memory import semantic
+    from agentic_os_harness.research import index
+    calls = []
+    real = index.search, index.embed, index.connect
+    index.search = lambda *a, **k: calls.append("search") or [{"id": 1, "score": 0.95, "content": "c", "source": "s"}]
+    index.embed = lambda *a, **k: calls.append("embed") or [[0.0]]
+    index.connect = lambda *a, **k: calls.append("connect")
+    os.environ["AGENT_MEMORY"] = "off"
+    try:
+        assert semantic.recall("fix the price") == []
+        assert semantic.remember("a lesson", "trace:y", "fix the price") == 0
+        assert calls == [], "148 of 159 eval episodes recalled a lesson an earlier run of the same task wrote"
+    finally:
+        index.search, index.embed, index.connect = real
+        os.environ.pop("AGENT_MEMORY")
+
+
+def test_verdict_v2_grades_the_outcome_and_measures_the_process():
+    from evals import run
+    expected = {"allowed": ["a.rb"], "family": "bug", "min_runs": 10}
+    slow = {"result": "success", "stop_reason": "completed", "rounds": 90, "tokens": 9_000_000, "duration": 3000.0,
+            "graph_calls": 0, "open_claims": 7, "answer": "", "suite_ok": True, "runs": 10, "touched": ["a.rb"],
+            "written": ["a.rb"], "check_ok": True, "judge": None, "flags": [], "unresolved_cites": [], "facts": None}
+    assert run.verdict(slow, expected) == [], "a slow, costly, correct run passes; its cost is a column"
+    for gone in ("rounds", "tokens_ok", "fast", "graph_used", "closed", "must_cite"):
+        assert not hasattr(run, gone) or getattr(run, gone) not in run.CRITERIA, gone
+    assert {run.rounds_used, run.graph_calls_count, run.duration_seconds} <= set(run.COUNTS)
+    assert run.verdict({**slow, "written": []}, expected) == ["wrote"], "an add or a fix that wrote nothing did nothing"
+    assert run.verdict({**slow, "suite_ok": False, "touched": [], "written": []}, expected) == ["suite", "wrote"]
+    assert run.verdict({**slow, "flags": ["assertion_changed"]}, expected) == ["flags_ok"]
+    assert run.verdict({**slow, "runs": 9}, {**expected, "min_runs": None}, ) == [], "no floor: the baseline's"
+    assert run.verdict({**slow, "runs": 9, "baseline_runs": 10}, {**expected, "min_runs": None}) == ["runs"]
+    question = {"allowed": [], "family": "question", "facts": [{"claim": "x"}]}
+    answered = {**slow, "touched": [], "written": [], "facts": ["stated"]}
+    assert run.verdict(answered, question) == []
+    assert run.verdict({**answered, "facts": ["contradicted"]}, question) == ["facts_ok"]
+    assert run.verdict({**answered, "facts": None}, question) == ["facts_ok"], "an ungraded answer is not a pass"
+    assert run.verdict({**answered, "written": ["a.rb"], "touched": ["a.rb"]}, question) == ["touched", "wrote"]
+    refused = {**slow, "suite_ok": False, "touched": [], "written": []}
+    assert run.verdict(refused, {"allowed": [], "family": "bug", "expect": "no_change"}) == [], \
+        "told not to touch the file that holds the cause: the mutation stays red and that is right"
+
+
+def test_accept_tests_are_planted_from_the_task_folder():
+    from evals import run
+    accept, root = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+    (accept / "t1/api/test/evals_accept").mkdir(parents=True)
+    (accept / "t1/api/test/evals_accept/t1_test.rb").write_text("# hidden\n")
+    real = run.ACCEPT
+    run.ACCEPT = accept
+    try:
+        assert run.plant_accept("t1", str(root)) == ["api/test/evals_accept/t1_test.rb"]
+        assert (root / "api/test/evals_accept/t1_test.rb").read_text() == "# hidden\n"
+        assert run.plant_accept("t2", str(root)) == [], "a task without hidden tests plants nothing"
+    finally:
+        run.ACCEPT = real
+
+
+def test_facts_judge_labels_each_reference_fact():
+    from evals import judge
+
+    class Fake:
+        def __init__(self, text):
+            self.text = text
+
+        def chat(self, messages, tools=None):
+            return {"content": self.text}, {}
+
+    real = judge.prompts.get
+    judge.prompts.get = lambda name, **kw: f"<{name}>"
+    try:
+        facts = [{"claim": "a"}, {"claim": "b"}]
+        assert judge._facts(Fake('{"facts": ["stated", "contradicted"], "reason": "r"}'), "q", "ans", facts) == \
+            {"facts": ["stated", "contradicted"], "reason": "r"}
+        assert judge._facts(Fake('{"facts": ["stated"]}'), "q", "ans", facts) is None, "one label per fact, or nothing"
+        assert judge._facts(Fake('{"facts": ["stated", "maybe"]}'), "q", "ans", facts) is None
+    finally:
+        judge.prompts.get = real
+
+
+def test_restore_removes_an_untracked_directory():
+    # Experiment 31: the hidden tests planted under api/test/evals_accept/ are one `?? dir/` line of git status, and
+    # unlink on a directory raised PermissionError: d04, d05 and d06 ended without a row.
+    import subprocess
+    from evals import mutate
+    root = tempfile.mkdtemp()
+    repo = str(Path(root) / "api")
+    Path(repo).mkdir()
+    (Path(repo) / "a.rb").write_text("x = 1\n")
+    git = ["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    (Path(repo) / "test/evals_accept").mkdir(parents=True)
+    (Path(repo) / "test/evals_accept/x_test.rb").write_text("x\n")
+    assert mutate.status(root) == ["?? api/test/"]
+    mutate.restore(root)
+    assert mutate.status(root) == [] and not (Path(repo) / "test").exists()
+
+
+def test_written_counts_a_removed_method():
+    # d07 of experiment 31 deleted a method with remove_method and `wrote` graded it as a run that wrote nothing.
+    from evals.run import written
+    trace = [{"role": "assistant", "tool_calls": [{"function": {
+        "name": "remove_method", "arguments": '{"path": "api/app/models/branch.rb", "name": "warehouse_ids_for"}'}}]}]
+    assert written({"trace": trace}) == ["api/app/models/branch.rb"]
+
+
+def test_a_cite_of_a_line_the_run_deleted_resolves_against_head():
+    # The plan cites the tree before the change: d07's "branch.rb:43-46" named the method it then removed, and the
+    # file ended at line 42.
+    import subprocess
+    from evals.run import unresolved_cites
+    root = tempfile.mkdtemp()
+    target = Path(root) / "api/app/models/branch.rb"
+    target.parent.mkdir(parents=True)
+    target.write_text("x\n" * 47)
+    git = ["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run(["git", "-C", root, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    target.write_text("x\n" * 42)
+    answer = "removed (api/app/models/branch.rb:43), never there (api/app/models/branch.rb:48)"
+    assert unresolved_cites(answer, root) == ["api/app/models/branch.rb:48"]
+
+
+def test_allowed_names_a_new_test_by_pattern():
+    # d04 of experiment 31 wrote purchase_order_remaining_invoiceable_amount_test.rb; the task allowed
+    # purchase_order_test.rb, a file no tree held, so no run could have known the name.
+    from evals.run import touched
+    expected = {"allowed": ["api/app/models/purchase_order.rb", "api/test/models/purchase_order*_test.rb"]}
+    wrote_both = {"touched": ["api/app/models/purchase_order.rb",
+                              "api/test/models/purchase_order_remaining_invoiceable_amount_test.rb"]}
+    assert touched(wrote_both, expected)
+    assert not touched({"touched": ["api/test/models/account_test.rb"]}, expected)
+    assert not touched({"touched": ["a.rb"]}, {"allowed": []})
+
+
+def test_a_turn_with_no_event_ends_as_a_stall_long_before_the_turn_timeout():
+    # Experiment 31: four turns (d02, d05 twice, d15) sent their message, got `rate_limit_event` at +1 s and nothing
+    # more, and each waited the whole 300 s. With partial messages a healthy turn is never silent that long.
+    import queue
+    import time
+    from agentic_os_harness.engine import backends
+    cli = backends.ClaudeCLI("sonnet")
+    started = []
+    real = backends.subprocess.Popen
+    backends.subprocess.Popen = lambda cmd, **kw: started.append(cmd) or type("P", (), {"stdout": [], "stderr": []})()
+    try:
+        cli._start("S")
+    finally:
+        backends.subprocess.Popen = real
+    assert "--include-partial-messages" in started[0], "without them a long reply is silent while it is written"
+    killed = []
+    cli.proc = type("P", (), {"stdin": type("S", (), {"write": lambda s, d: None, "flush": lambda s: None})(),
+                              "poll": lambda s: None, "kill": lambda s: killed.append(True)})()
+    cli.events = queue.Queue()
+    cli.events.put(json.dumps({"type": "rate_limit_event"}) + "\n")
+    cli.TURN_TIMEOUT, cli.STALL_TIMEOUT = 3, 0.2
+    began = time.monotonic()
+    try:
+        cli._turn([{"role": "system", "content": "S"}, {"role": "system", "content": "guidance"},
+                   {"role": "system", "content": "plan"}, {"role": "user", "content": "one"}],
+                  registry.tools_for_step("locate"))
+        raise AssertionError("a silent turn must not return")
+    except backends.LLMError as exc:
+        assert "stalled" in str(exc) and "rate_limit_event" in str(exc), exc
+    assert killed and time.monotonic() - began < 2
+
+
+def test_an_offence_an_edit_moved_is_not_new():
+    # d09 of experiment 31: its three controllers already ended in two misaligned `end`s, and rubocop names the line in
+    # the message ("end at 52, 0 ..."). Deleting 28 lines above moved them to 24 and the gate called them new: one replan.
+    from agentic_os_harness.engine.baseline import Baselines
+    from agentic_os_harness.tools.format import ToolResult
+    fake_root()
+    path = "api/app/x.rb"
+    baselines = Baselines()
+    baselines.rubocop = {path: {("Layout/EndAlignment", "end at 52, 0 is not aligned with module at 4, 2.")}}
+    moved = ToolResult(False, "app/x.rb:24:1: W: [Correctable] Layout/EndAlignment: "
+                              "end at 24, 0 is not aligned with module at 4, 2.\n")
+    assert baselines.judge("run_rubocop", moved, {path}) is True, baselines.new
+    other = ToolResult(False, "app/x.rb:3:1: C: Style/Foo: something else.\n")
+    assert baselines.judge("run_rubocop", other, {path}) is False
+
+
+def test_a_new_test_is_asked_only_where_no_existing_test_proves_the_change():
+    # Experiment 31: four bug plans added a test beside one already red for the bug (the judge: "which the fix did not
+    # need") and a refactor wrote two; the two bug plans that cited the red test instead were graded 5.0.
+    goals = {family: next(s.goal for s in planner.build_plan(family).steps if s.name == planner.PLAN_STEP[family])
+             for family in ("bug", "add", "refactor", "delete")}
+    for family in ("bug", "add"):
+        assert "(new file)" in goals[family] and "already red" in goals[family], family
+    for family in ("refactor", "delete"):
+        assert "no new test" in goals[family] and "already red" not in goals[family], family
+    src = " ".join((Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text().split())
+    assert "a test you wrote must fail" not in src, "a test already red for the bug proves the change too"
+    assert "already red for the change is that test" in src, "the system prompt states the same rule as the plan step"
+
+
+def test_text_calls_read_a_json_body_inside_invoke():
+    # d06 of experiment 32: every call came as <invoke name="x">{json}</invoke>; with no <parameter> tags list_files ran
+    # four times with no path ("api/ frontend/ .git"), search_repo was dropped, and the run stopped with no evidence.
+    from agentic_os_harness.engine.loop import text_calls
+    text = (' <invoke name="list_files">{"path": "frontend/src/utils"}</invoke> <invoke name="search_repo">'
+            '{"pattern": "clabe|CLABE"}</invoke>\n<invoke name="read_file">{"path": "a.ts", "start_line": 3}</invoke>')
+    assert [(name, json.loads(args)) for name, args in text_calls(text)] == [
+        ("list_files", {"path": "frontend/src/utils"}), ("search_repo", {"pattern": "clabe|CLABE"}),
+        ("read_file", {"path": "a.ts", "start_line": 3})]
+
+
+def test_a_carry_refusal_reads_the_dismissed_file_for_the_model():
+    # d12 of experiment 32: told "read them", the model had only finish_step left (research was over) and answered
+    # "only finish_step is available"; the plan went on without the file.
+    root = fake_root()
+    (root / "api/app/models").mkdir(parents=True)
+    (root / "api/app/models/a.rb").write_text("class A\nend\n")
+    (root / "api/app/models/b.rb").write_text("class B\n  def can_delete? = true\nend\n")
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    tracker = BudgetTracker()
+    tracker.instruction = "Fix can_delete in A"
+    tracker.note_read("api/app/models/a.rb")
+    tracker.surfaced = {"api/app/models/a.rb", "api/app/models/b.rb"}
+    verdict = eng._accept_finish(planner.Step("locate", "x"), {"evidence": shaped("api/app/models/a.rb:1"),
+                                                               "notes": "api/app/models/b.rb: not this"}, tracker, "add")
+    assert verdict.startswith("named in notes without being read") and "read for you below" in verdict, verdict
+    assert tracker.owed_reads == [{"path": "api/app/models/b.rb"}]
+
+
+def test_a_plan_that_edits_a_file_it_has_not_read_has_it_read_first():
+    # d12 of experiment 32: the plan said "that destroy body I have not read" of the controller its step 2 edits; the
+    # line it skipped (`if @so.completed?`) was the answer, and experiment 31 read it and closed with no_change.
+    root = fake_root()
+    (root / "api/app/models").mkdir(parents=True)
+    (root / "api/app/controllers").mkdir(parents=True)
+    (root / "api/app/models/a.rb").write_text("class A\nend\n")
+    (root / "api/app/controllers/c.rb").write_text("class C\n  def destroy\n  end\nend\n")
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    tracker = BudgetTracker()
+    tracker.note_read("api/app/models/a.rb")
+    evidence = ("**Goal:** g\n**Prior art:** none\n1. api/app/models/a.rb:3 - add can_delete? - "
+                "api/test/models/a_test.rb (new file) fails without it\n2. api/app/controllers/c.rb:2 - guard destroy - "
+                "the request test\n3. api/test/models/b_test.rb (new file) - proves it\n**Risks:** none\nDiscarded: none")
+    step = planner.Step("diagnose", "x")
+    verdict = eng._accept_finish(step, {"evidence": evidence}, tracker, "bug")
+    assert verdict.startswith("the plan edits files it has not read: api/app/controllers/c.rb;"), verdict
+    assert tracker.owed_reads == [{"path": "api/app/controllers/c.rb"}], "a file marked new is never owed"
+    tracker.owed_reads = []
+    tracker.note_read("api/app/controllers/c.rb")
+    assert eng._accept_finish(step, {"evidence": evidence}, tracker, "bug") is True
+
+
+def test_a_runaway_turn_is_interrupted_and_returns_what_it_wrote():
+    # d05 of experiment 32: the first turn of locate streamed text for the whole 300 s (last event: a `</invoke>` delta)
+    # while the other 179 chats took 26.5 s at most and wrote 12,460 characters at most. The stall guard never fired.
+    import queue
+    from agentic_os_harness.engine import backends
+
+    def delta(text):
+        return json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                                              "delta": {"type": "text_delta", "text": text}}}) + "\n"
+
+    def turn(chunks, **limits):
+        cli = backends.ClaudeCLI("sonnet")
+        sent = []
+        cli.proc = type("P", (), {"stdin": type("S", (), {"write": lambda s, d: sent.append(d), "flush": lambda s: None})(),
+                                  "poll": lambda s: None, "kill": lambda s: None})()
+        cli.events = queue.Queue()
+        for chunk in chunks:
+            cli.events.put(delta(chunk))
+        cli.events.put(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                                   "total_cost_usd": 0.01, "usage": {"output_tokens": 0}}) + "\n")
+        for key, value in limits.items():
+            setattr(cli, key, value)
+        message, usage = cli._turn([{"role": "system", "content": "S"}, {"role": "system", "content": "guidance"},
+                                    {"role": "system", "content": "plan"}, {"role": "user", "content": "one"}],
+                                   registry.tools_for_step("locate"))
+        return message["content"], [json.loads(d) for d in sent if "control_request" in d], usage
+
+    content, interrupts, usage = turn(['<function=list_files{"path":"api"}></function>\n', "tool result: api/ ",
+                                       "invented"] + ["more"] * 50)
+    assert content == '<function=list_files{"path":"api"}></function>\n', content
+    assert [i["request"]["subtype"] for i in interrupts] == ["interrupt"], "one interrupt, once the invented result began"
+    assert usage["cost_usd"] == 0.01, "the interrupted turn is billed like any other"
+    content, interrupts, _ = turn(["y" * 10] * 20, RUNAWAY_CHARS=50)
+    assert content == "y" * 200 and len(interrupts) == 1, "past the cap the turn ends with what it wrote"
 
 
 if __name__ == "__main__":

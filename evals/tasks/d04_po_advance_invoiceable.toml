@@ -1,0 +1,17 @@
+# Silent bug: purchase_order.rb:54 drops the advance from the invoiceable base, so a PO with an advance reports
+# total-after-discount minus the advance. No committed test builds a PO; hidden tests assert 1160 / 1044 / 1160.
+split = "dev"
+family = "bug"
+category = "edge"
+stack = "api"
+suite = "rails"
+target = "api/app/models/purchase_order.rb"
+symbol = "PurchaseOrder#remaining_invoiceable_amount"
+instruction = "Al capturar facturas de proveedor, las órdenes de compra que tienen anticipo aparecen con menos pendiente por facturar del que deberían. Ejemplo: OC autorizada de 10 piezas a $100 con IVA 16% ($1,160) y anticipo fijo de $500: el campo remaining_invoiceable_amount (el que devuelve GET /api/v1/purchase_orders/invoiceable) dice 660 y debería decir 1,160. La regla de negocio es que lo facturable de una OC es subtotal + impuestos - descuento; el anticipo no se resta (solo se restan los pagos ya aplicados a las facturas ligadas, y nunca baja de cero). Las OC sin anticipo salen bien. Corrígelo."
+allowed = ["api/app/models/purchase_order.rb", "api/test/models/purchase_order*_test.rb"]
+silent = true
+
+[mutation]
+file = "api/app/models/purchase_order.rb"
+old = "    gross_after_discount = total + advance\n"
+new = "    gross_after_discount = total\n"

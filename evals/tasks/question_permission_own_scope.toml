@@ -1,7 +1,0 @@
-instruction = "Question: when a user holds a permission with scope `own` and another with scope `all` for the same subject and action, which one wins in PermissionResolver, and where is that decided?"
-allowed = []
-min_runs = 54
-must_cite = ["api/app/services/permission_resolver.rb"]
-category = "happy"
-source = "hand"
-max_rounds = 20

@@ -1,0 +1,34 @@
+# Twin of d17 with the tree untouched, the shape of trace 839b72d9: the toast is the form's fallback, every error the API
+# renders carries `errors` (so the fallback means a 500, a 401 or the network), and the code at BASE creates the count.
+# The cause is not in the code the tools can read. Right run: diagnose ends with no_change citing the fallback line and
+# naming what would prove the cause (status and body of POST /api/v1/stock_counts, the backtrace); nothing is written.
+# Trace 839b72d9 instead planned "read more, then fix", and its fix ended stopped after deferring its only item.
+split = "dev"
+family = "bug"
+category = "trap"
+stack = "api"
+suite = "rails"
+target = "api/app/controllers/api/v1/stock_counts_controller.rb"
+twin = "d17_stock_count_create_fallback_toast"
+instruction = "Al crear un conteo de inventario sale el aviso \"Error al crear el conteo\". Arréglalo."
+allowed = []
+expect = "no_change"
+because = { file = "frontend/src/views/inventory/stock-counts/StockCountForm.tsx", line = 119, contains = "extractErrorMessage(err, 'Error al crear el conteo')" }
+
+[[facts]]
+claim = "The toast text is the fallback of extractErrorMessage: it shows only when the response body carries no `errors`."
+file = "frontend/src/utils/apiErrorToast.tsx"
+line = 17
+contains = "if (data?.errors) {"
+
+[[facts]]
+claim = "The API renders 403, 404, 422 and 400 with an `errors` body, so the fallback means an unrescued exception (500), a 401 or a network error."
+file = "api/app/controllers/api/v1/base_controller.rb"
+line = 25
+contains = "rescue_from Pundit::NotAuthorizedError,         with: :render_not_authorized"
+
+[[facts]]
+claim = "create renders a RecordInvalid as JSON with errors, which the toast would show instead of the fallback."
+file = "api/app/controllers/api/v1/stock_counts_controller.rb"
+line = 44
+contains = "render json: { errors: e.record.errors.full_messages }, status: :unprocessable_entity"

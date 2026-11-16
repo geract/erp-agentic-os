@@ -1,0 +1,11 @@
+# Hidden test asserts Account.leaves returns only accounts nobody has as parent, as a chainable relation
+# (1100 + 2000 out of 1000 > 1100, 2000; then 1100 + 2100 once 2000 gets a child).
+split = "dev"
+family = "add"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/models/account.rb"
+symbol = "Account.leaves"
+instruction = "Add a chainable scope `Account.leaves` to the Account model (api/app/models/account.rb) that returns only detail accounts: accounts that no other account has as its parent (the same rule as Account#leaf?). Example within one organization: 1000 Activo with a child 1100 Bancos, plus 2000 Pasivo with no children -> `Account.for_organization(org).leaves` returns 1100 and 2000 but not 1000; if 2100 Proveedores is then created under 2000, it returns 1100 and 2100. It must stay an ActiveRecord relation so it chains with other scopes such as `ordered`. We need it for the account picker in journal entries."
+allowed = ["api/app/models/account.rb", "api/test/models/account*_test.rb"]

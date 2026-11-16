@@ -1,9 +1,12 @@
+import contextvars
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from agentic_os_harness import layout
 from agentic_os_harness.engine import planner
 from agentic_os_harness.engine.tracking import PATH_LINE, WRITING_FAMILIES
+from agentic_os_harness.memory.working import PATHS
 from agentic_os_harness.reflect import review
 from agentic_os_harness.tools import files, node
 
@@ -23,6 +26,23 @@ def carries(path: str, instruction: str) -> str:
         return ""
     text = target.read_text(errors="replace")
     return next((term for term in dict.fromkeys(IDENTIFIER.findall(instruction)) if term in text), "")
+
+
+def edited(evidence: str) -> list[str]:
+    """The existing files a plan's numbered steps name before their dash: what each step changes. A file marked new
+    is created, not read first."""
+    found = []
+    for line in evidence.splitlines():
+        if not planner.NUMBERED.match(line):
+            continue
+        head = planner.HEAD.split(line, 1)[0]
+        for hit in PATHS.finditer(head):
+            path = re.sub(r":\d+(?:-\d+)?$", "", hit.group(0)).rstrip(".,;")
+            target = files.resolve(path)
+            if (path not in found and not planner.NEW_MARK.match(head, hit.end())
+                    and target is not None and target.is_file()):
+                found.append(path)
+    return found
 
 
 def rendered_by_a_test(view: str) -> bool:
@@ -61,7 +81,9 @@ def red_suites(tracker) -> set[str]:
     return {suite for suite, summary in last.items() if summary["failures"] or summary["errors"]}
 
 
-def refused(family: str, name: str, args: dict, forbidden=(), red=()) -> str:
+def refused(family: str, name: str, args: dict, forbidden=(), red=(), created=()) -> str:
+    """created: the files this run wrote new. Its own test is not an existing one: run a10 could not fix a rubocop offence
+    in the test it had just written, and the gates reported it unresolved after two replans."""
     path = args.get("path", "")
     if name in ("edit_file", "write_file") and path in forbidden:
         # The instruction's negation is a hard constraint, in every family and whatever a lesson or a plan says.
@@ -83,10 +105,10 @@ def refused(family: str, name: str, args: dict, forbidden=(), red=()) -> str:
     # file weakens no assertion, and the render gate asks for one: run dcc41ecc's fix could not write it and stopped.
     if family == "bug" and name == "write_file" and not layout.is_test(path):
         return "a bug fix changes existing files; the only new file is a test"
-    if family == "bug" and name == "edit_file" and layout.is_test(path):
+    if family == "bug" and name == "edit_file" and layout.is_test(path) and path not in created:
         return "the bug is in the code under test; the existing tests are read-only for this task"
     # The runs >= baseline floor in verify catches deleted tests, not weakened assertions.
-    if family == "refactor" and name == "edit_file" and layout.is_test(path):
+    if family == "refactor" and name == "edit_file" and layout.is_test(path) and path not in created:
         return "a refactor preserves behaviour; the existing tests are read-only for this task"
     return ""
 
@@ -177,7 +199,15 @@ class FinishGates:
             waiting = [prefix or "the repository" for prefix in tracker.branches if prefix not in tracker.prs]
             if waiting:
                 return "no pull request opened yet for " + ", ".join(waiting) + ": call gh_pr_create"
-        if step.name in ("fix", "delete") and tracker.writes <= tracker.writes_before_fix and not no_change:
+        # Trace 839b72d9: the BUILD prompt defers an unfinishable item in notes, and fix deferred its only item twice;
+        # refused for writing nothing both times, the run ended stopped and the report lost why. Every item deferred
+        # with its reason is a finished build that wrote nothing, and the report lists the reasons.
+        if step.name in ("fix", "delete") and plan is not None and plan.items:
+            planner.defer_items(plan, args.get("notes") or "")
+        all_deferred = (plan is not None and any(i.status == "deferred" for i in plan.items)
+                        and not any(i.status in ("pending", "done") for i in plan.items))
+        if (step.name in ("fix", "delete") and tracker.writes <= tracker.writes_before_fix and not no_change
+                and not all_deferred):
             # After a replan the finding may be nothing to write (run dcc41ecc: a render test the model judged out of
             # the task): a notes line says why, the report carries it as unresolved, and the gates judge again.
             disputed = GATES_NOTE.search(args.get("notes") or "") if tracker.replans.get("gates") else None
@@ -224,10 +254,12 @@ class FinishGates:
                 tracker.carry_nudged.add(step.name)
                 tracker.dismissed.difference_update(carrying)
                 tracker.kept_evidence[step.name] = evidence
+                # d12 of experiment 32: told to read them with research over, the model had only finish_step to answer.
+                tracker.owed_reads = [{"path": p} for p in carrying][:OWED_READS]
                 return ("named in notes without being read, and their text carries what the question names: "
                         + ", ".join(f"{p} ({term})" for p, term in carrying.items())
-                        + "; read them. Your evidence is kept: the next finish_step needs only notes, and evidence "
-                        "again only when what you read changes it")
+                        + "; they are read for you below. Your evidence is kept: the next finish_step needs only notes, "
+                        "and evidence again only when what you read changes it")
             missing = sorted(tracker.surfaced - tracker.files_read - tracker.ranges_read - tracker.dismissed)
             if missing and step.name not in tracker.coverage_nudged:
                 tracker.coverage_nudged.add(step.name)
@@ -244,6 +276,16 @@ class FinishGates:
                         "that opens with a glob, as frontend/src/services/*Service.ts: why, names a group). Your "
                         "evidence is kept: reply with finish_step carrying notes only, and evidence again only when "
                         "what you read changes it")
+            # d12 of experiment 32: the plan said "that destroy body I have not read" of the controller its step 2 edits,
+            # and the line it skipped (`if @so.completed?`) made the fix unneeded. Once per step, read for the model.
+            unread = [p for p in edited(evidence) if p not in tracker.files_read | tracker.ranges_read]
+            if step.name == planner.PLAN_STEP.get(family) and not no_change and unread \
+                    and step.name not in tracker.edit_nudged:
+                tracker.edit_nudged.add(step.name)
+                tracker.kept_evidence[step.name] = evidence
+                tracker.owed_reads = [{"path": p} for p in unread][:OWED_READS]
+                return ("the plan edits files it has not read: " + ", ".join(unread) + "; they are read for you below. "
+                        "If what they hold changes the plan, rewrite it; else reply with finish_step carrying notes only")
             if not any(path in evidence for path in tracker.files_read | tracker.ranges_read if not layout.is_test(path)):
                 return "cite a file you read outside the tests: the code the failing test exercises"
         if not any(path in evidence for path in tracker.seen_paths):
@@ -271,16 +313,23 @@ class FinishGates:
                 verdicts.append(verdict)
         return "gates failed: " + "; ".join(verdicts) if verdicts else True
 
-    def _review(self, tracker, family):
+    def _review(self, tracker, family, beside=None):
         """The independent read of the diff, once per state of the tree; the files the run read that the written
         ones lean on travel with it (run b7162acf's review never saw the sidebar the written page renders). A second
         review reads only the diffs of the files written since the first and that one's findings: run 80f36044 sent
-        the same 60k-character bundle twice ($0.12 each) for three changed files."""
+        the same 60k-character bundle twice ($0.12 each) for three changed files. `beside` runs while the reviewer reads:
+        the bundle is collected first, so what it does to the tree (proof reverts files) never reaches the review."""
         read = tracker.files_read | tracker.ranges_read | tracker.read_before
         earlier = tracker.review if tracker.review_at >= 0 and tracker.review is not None else None
         changed = sorted(tracker.changed_since_review) if earlier is not None else sorted(tracker.written)
         bundle = review.collect(changed, read, earlier=earlier, written=sorted(tracker.written))
-        found = review.findings(self.llm, family, bundle)
+        if beside is None:
+            found = review.findings(self.llm, family, bundle)
+        else:
+            with ThreadPoolExecutor(1) as pool:
+                reading = pool.submit(contextvars.copy_context().run, review.findings, self.llm, family, bundle)
+                beside()
+                found = reading.result()
         tracker.review, tracker.review_at = found, tracker.writes
         tracker.changed_since_review.clear()
         self.on_event("note", "review unavailable" if found is None else f"review: {len(found)} findings"
@@ -292,7 +341,10 @@ class FinishGates:
         Plan 49125e2c, for "todas las pruebas faltantes en toda la api", named neither channels, mailers, jobs,
         commands nor serializers; the user wrote the list himself two plans later. Refused once."""
         scope = (plan.understood or {}).get("scope") if plan is not None else None
-        if not scope or step.name != planner.PLAN_STEP.get(family) or step.name in tracker.scope_nudged:
+        # Only an instruction that says all of it owes every area: run 9e6bcfde's one-feature instruction was refused for
+        # "controllers" it never touched, a round and a re-sent plan.
+        if not scope or not (plan.understood or {}).get("all") or step.name != planner.PLAN_STEP.get(family) \
+                or step.name in tracker.scope_nudged:
             return True
         text = evidence.lower()
         missing = [area for area in scope if area.lower() not in text]
@@ -313,12 +365,14 @@ class FinishGates:
         if step.name in tracker.shape_nudged:
             return True
         steps = [line for line in evidence.splitlines() if NUMBERED.match(line)]
-        if "**Goal:**" in evidence and any(any(path in line for path in tracker.seen_paths) for line in steps):
+        if "**Goal:**" in evidence and (no_change or "**Risks:**" in evidence) \
+                and any(any(path in line for path in tracker.seen_paths) for line in steps):
             return True
         tracker.shape_nudged.add(step.name)
         return ("this step's evidence is what the user reads: write it again, whole, in the language of the instruction, "
                 "as **Goal:** one line, **Prior art:** one line, numbered steps each citing a path the tools showed "
-                "with the change" + ("" if no_change else " and the gate that will prove it")
+                "with the change" + ("" if no_change else " and the gate that will prove it, **Risks:** one line: what it "
+                                     "does when a value it reads is 0, nil or absent, responses cached before it included")
                 + ", then Discarded: one bullet per thing left untouched, with why")
 
     def _verify_rails(self, tracker, family):

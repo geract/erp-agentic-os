@@ -1,0 +1,40 @@
+# Open question over the four transfer commands: dispatch/receive move stock in opposite directions, each gates on one
+# status, and the stock-availability check lives in create (and update), not where a reader might guess.
+split = "dev"
+family = "question"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/commands/inventory/transfers/dispatch.rb"
+instruction = "Question: how do stock transfers between warehouses actually move inventory? I need to know what dispatching a transfer does to stock and what receiving it does, which status the transfer has to be in for each of those two steps, and at what point the system checks that the origin warehouse really has enough stock."
+allowed = []
+
+[[facts]]
+claim = "Dispatching a transfer takes the item quantities out of the origin (source) warehouse's stock."
+file = "api/app/commands/inventory/transfers/dispatch.rb"
+line = 5
+contains = "moves stock out of source branch"
+
+[[facts]]
+claim = "Receiving a transfer adds the item quantities to the destination warehouse's stock."
+file = "api/app/commands/inventory/transfers/receive.rb"
+line = 5
+contains = "adds stock to destination branch"
+
+[[facts]]
+claim = "A transfer can only be dispatched while it is pending."
+file = "api/app/commands/inventory/transfers/dispatch.rb"
+line = 16
+contains = "unless transfer.pending?"
+
+[[facts]]
+claim = "A transfer can only be received while it is in transit, i.e. after it was dispatched."
+file = "api/app/commands/inventory/transfers/receive.rb"
+line = 16
+contains = "unless transfer.in_transit?"
+
+[[facts]]
+claim = "Creating a transfer checks that the origin warehouse has enough stock for each item's quantity."
+file = "api/app/commands/inventory/transfers/create.rb"
+line = 72
+contains = "if available < qty"

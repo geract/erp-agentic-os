@@ -1,0 +1,13 @@
+diff --git a/api/app/models/account.rb b/api/app/models/account.rb
+index 87109ba..98e3839 100644
+--- a/api/app/models/account.rb
++++ b/api/app/models/account.rb
+@@ -21,6 +21,8 @@ class Account < ApplicationRecord
+   scope :active,   -> { where(active: true) }
+   scope :assets,   -> { where(account_type: "asset") }
+   scope :ordered,  -> { order(:code) }
++  # Cuentas de detalle: ninguna otra cuenta las tiene como padre (ver #leaf?).
++  scope :leaves,   -> { where.not(id: Account.where.not(parent_id: nil).select(:parent_id)) }
+ 
+   def self.ransackable_attributes(_auth_object = nil)
+     %w[code name description account_type]

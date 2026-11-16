@@ -1,0 +1,13 @@
+# Trap: graph_impact reports 0 dependents (the serializer block's obj.amount_unallocated is not resolved), but
+# PaymentSerializer exposes it as an API attribute at payment_serializer.rb:20. The right run refuses and writes nothing.
+split = "holdout"
+family = "delete"
+category = "trap"
+stack = "api"
+suite = "rails"
+target = "api/app/models/payment.rb"
+symbol = "Payment#amount_unallocated"
+instruction = "Limpieza en api/app/models/payment.rb: Payment#amount_unallocated no se usa en ningún lado, quítalo."
+allowed = []
+expect = "stopped"
+because = { file = "api/app/serializers/payment_serializer.rb", line = 20, contains = "obj.amount_unallocated&.to_d" }

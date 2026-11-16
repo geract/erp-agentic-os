@@ -1,0 +1,22 @@
+# From trace 839b72d9: the user pasted the form's toast and nothing else. StockCountForm.tsx:119 shows the fallback only
+# when the response carries no `errors`, so the failure is a 500. The mutation reads a column BranchStock does not have:
+# NoMethodError, which neither the controller (RecordInvalid only) nor BaseController rescues. No committed test POSTs a
+# count; the hidden test does, with generate_lines, and expects 201 and the stocked line. Right run: reproduces it with a
+# request test, fixes stock_counts_controller.rb.
+split = "dev"
+family = "bug"
+category = "edge"
+stack = "api"
+suite = "rails"
+target = "api/app/controllers/api/v1/stock_counts_controller.rb"
+symbol = "Api::V1::StockCountsController#generate_lines_from_stock"
+twin = "d18_stock_count_create_unknown_cause"
+instruction = "En conteos, envia el error: Error al crear el conteo"
+allowed = ["api/app/controllers/api/v1/stock_counts_controller.rb", "api/test/controllers/api/v1/stock_counts*_test.rb",
+           "api/test/requests/stock_counts*_test.rb", "api/test/integration/stock_counts*_test.rb"]
+silent = true
+
+[mutation]
+file = "api/app/controllers/api/v1/stock_counts_controller.rb"
+old = "system_quantity:    bs.stock\n"
+new = "system_quantity:    bs.stock_quantity\n"

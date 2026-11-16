@@ -1,0 +1,11 @@
+# Hidden vitest imports { isValidClabe } from '@/utils/clabe' and checks the stated 3-7-1 rule, including a
+# control digit of 0 and the 17/19-digit, space and letter rejections listed in the instruction.
+split = "dev"
+family = "add"
+category = "happy"
+stack = "frontend"
+suite = "vitest"
+target = "frontend/src/utils/clabe.ts"
+symbol = "isValidClabe"
+instruction = "Necesito un helper para validar la CLABE de los proveedores antes de guardarla. Crea frontend/src/utils/clabe.ts con un export nombrado `isValidClabe(value: string): boolean`. Reglas: el valor debe ser exactamente 18 dígitos (0-9), sin espacios, guiones ni ningún otro carácter (no lo recortes ni lo limpies: si trae algo más, es false). El dígito 18 es el de control: multiplica cada uno de los primeros 17 dígitos por los pesos 3, 7, 1 repetidos (3, 7, 1, 3, 7, 1, ...), toma cada producto módulo 10 y súmalos; el control esperado es (10 - (suma mod 10)) mod 10. Ejemplos: '002010077777777771' -> true, '014180600123456180' -> true (control 0), '002010077777777772' -> false, '00201007777777777' -> false (17 dígitos), '002 010 077777777771' -> false, '' -> false."
+allowed = ["frontend/src/utils/clabe.ts", "frontend/src/utils/__tests__/clabe*.test.ts"]

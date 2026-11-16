@@ -1,0 +1,17 @@
+# Valid: the negated endsWith makes a global slug never fall back to its ":own" variant, so
+# frontend/src/utils/hooks/__tests__/usePermission.test.ts "accepts the :own variant for a global slug..." fails
+# expect(checkPermission(['user:index:own'], [], 'user:index')).toBe(true) (gets false).
+split = "dev"
+family = "bug"
+category = "happy"
+stack = "frontend"
+suite = "vitest"
+target = "frontend/src/utils/hooks/usePermission.ts"
+symbol = "checkPermission"
+instruction = "Los usuarios que solo tienen permisos de alcance propio (por ejemplo user:index:own) dejaron de ver pantallas que antes sí veían, y vitest marca un fallo relacionado con permisos. Encuentra la causa y corrígela."
+allowed = ["frontend/src/utils/hooks/usePermission.ts"]
+
+[mutation]
+file = "frontend/src/utils/hooks/usePermission.ts"
+old = "return slug.endsWith(':own') ? false"
+new = "return !slug.endsWith(':own') ? false"

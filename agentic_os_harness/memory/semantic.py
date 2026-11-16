@@ -1,3 +1,4 @@
+import os
 import sys
 
 from agentic_os_harness.research import index
@@ -11,8 +12,13 @@ DUPLICATE = 0.85
 RELEVANT = 0.75
 
 
+def off() -> bool:
+    # The evals set it: 148 of 159 eval episodes recalled the lesson an earlier run of the same task wrote.
+    return os.environ.get("AGENT_MEMORY") == "off"
+
+
 def remember(lessons: str, source: str, instruction: str) -> int:
-    if not lessons.strip():
+    if not lessons.strip() or off():
         return 0
     try:
         # Keyed by the task, not by the lesson: a lesson about the very same task scored 0.747 against
@@ -36,6 +42,8 @@ def remember(lessons: str, source: str, instruction: str) -> int:
 
 
 def recall(instruction: str) -> list[dict]:
+    if off():
+        return []
     try:
         return [r for r in index.search(instruction, RECALLED, kinds=["lesson"]) if r["score"] >= RELEVANT]
     except Exception as exc:

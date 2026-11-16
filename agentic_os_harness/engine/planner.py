@@ -1,6 +1,7 @@
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from agentic_os_harness import layout, prompts, telemetry
 from agentic_os_harness.memory.working import PATHS
@@ -36,10 +37,20 @@ MAP = ("Start from the code graph: graph_schema for each table the task names, g
 # there for a change to frontend/.env, and verify ran the three Ruby gates and neither frontend one (trace b020f329).
 # The user reads two things of a run that writes: the plan, before anything is written, and the report after.
 # Both have jerabot's shape; the labels stay in English, the text is in the language of the instruction.
+# What a plan says of tests. Experiment 31: "new tests, … so that every file … fails one when put back" was read as "always
+# a new test". Four bug plans added one beside a test already red for the bug (the judge: "which the fix did not need"; d15
+# spent four rounds fixing its own) and a refactor wrote two, read 30 files to learn how and cost $0.70 of the run's $3.02.
+PROVING_TESTS = ("every file whose behaviour changes fails a test when put back: a test already red for the change is that "
+                 "test and the plan adds none beside it; otherwise a new test, its path marked (new file): a frontend test "
+                 "feeds the API's JSON through the real parser, so one test proves both")
+NO_NEW_TESTS = ("a file a step creates is marked (new file); no new test: behaviour does not change, so the suite as it "
+                "stands is the gate")
 PLAN_REPORT = ("finish_step's evidence here is the plan the user approves before anything is written, in the language "
                "of the instruction: **Goal:** one line; **Prior art:** one line; numbered steps, each with its file:line, "
-               "the change and the gate that will prove it; Discarded: one bullet per thing you will not touch, with why. "
-               "Every area the Understood line names is a numbered step or a Discarded line")
+               "the change and the gate that will prove it; {tests}; **Risks:** one line: what the change does "
+               "when a value it starts reading is 0, nil or absent, responses cached before it included; Discarded: one "
+               "bullet per thing you will not touch, with why. Every area the Understood line names is a numbered step or a "
+               "Discarded line")
 # The fix's evidence is the report's body: run 80f36044 paid a verify step of the model (5 chats, $0.25, 63 s) to
 # re-run gates by hand and write a report the harness already had the parts of.
 FIX_EVIDENCE = ("finish_step's evidence: one line per plan item, `N. file:line - what changed`, in the language of the "
@@ -67,13 +78,13 @@ TEMPLATES = {
         # One step, as the question's below: diagnose re-chatted the session to restate locate's evidence
         # (trace fcbf202c: 16.4 s and 1,664 output tokens for the same chain of files).
         ("diagnose", f"Name the files involved and state the root cause with file:line evidence. {MAP}; "
-                     f"graph_impact tells what the fix will touch. {PLAN_REPORT}"),
+                     f"graph_impact tells what the fix will touch. {PLAN_REPORT.format(tests=PROVING_TESTS)}"),
         ("fix", f"Apply the smallest change at the root cause. {FIX_EVIDENCE}"),
         ("gates", GATES_RUN),
         ("report", REPORT_RUN),
     ],
     "add": [
-        ("locate", f"Name the files the new behaviour touches. {MAP}. {PLAN_REPORT}"),
+        ("locate", f"Name the files the new behaviour touches. {MAP}. {PLAN_REPORT.format(tests=PROVING_TESTS)}"),
         ("fix", f"Add the behaviour and its test, following the conventions of the files you read. {FIX_EVIDENCE}"),
         ("gates", GATES_RUN),
         ("report", REPORT_RUN),
@@ -81,14 +92,15 @@ TEMPLATES = {
     "refactor": [
         ("reproduce", "Run the test suite and record the green baseline"),
         ("locate", f"Name the files the restructuring touches, and with graph_impact every caller of what moves. {MAP}. "
-                   f"{PLAN_REPORT}"),
+                   f"{PLAN_REPORT.format(tests=NO_NEW_TESTS)}"),
         ("fix", f"Restructure without changing behaviour. {FIX_EVIDENCE}"),
         ("gates", GATES_RUN),
         ("report", REPORT_RUN),
     ],
     "delete": [
         ("impact", "Name what is to be deleted and query the graph for its dependents"),
-        ("confirm", f"Confirm there are no dependents outside what is deleted. {PLAN_REPORT}"),
+        ("confirm", f"Confirm there are no dependents outside what is deleted. "
+                    f"{PLAN_REPORT.format(tests=NO_NEW_TESTS)}"),
         ("delete", f"Delete it. {FIX_EVIDENCE}"),
         ("gates", GATES_RUN),
         ("report", REPORT_RUN),
@@ -170,14 +182,19 @@ def items(evidence: str, family: str = "") -> list[PlanItem]:
         # What sits inside the parenthesis that marks a file new is its pattern, not a file the step writes: run
         # b7162acf's "(archivo nuevo, patrón de ApiService.test.ts con vi.mock)" made the pattern a second target.
         patterned = [m.span() for m in NEW_PAREN.finditer(line)]
-        paths, targets, new, lined = [], [], [], set()
+        paths, targets, new, lined, examples = [], [], [], set(), []
         for hit in PATHS.finditer(line):
             path = re.sub(r":\d+$", "", hit.group(0)).rstrip(".,;")
             if path != hit.group(0).rstrip(".,;"):
                 lined.add(path)  # cited with a line: an existing file the step follows, not one it creates
             # A directory (api/test/models, named beside the new test in experiment 44's add_scope_product plan)
             # is never written, and the item that targets it never closes.
-            if (family in TESTS_READ_ONLY and layout.is_test(path)) or "." not in path.rsplit("/", 1)[-1]:
+            # A new test is writable in every family (gates.refused); run ef572e63's plan listed five steps, tracked four,
+            # and its report never mentioned the test the fix wrote.
+            read_only = family in TESTS_READ_ONLY and layout.is_test(path) and not NEW_MARK.match(line, hit.end())
+            if read_only and "." in path.rsplit("/", 1)[-1] and path not in examples:
+                examples.append(path)  # never a target here, still the test the step follows
+            if read_only or "." not in path.rsplit("/", 1)[-1]:
                 continue
             if path not in paths:
                 paths.append(path)
@@ -194,7 +211,7 @@ def items(evidence: str, family: str = "") -> list[PlanItem]:
         targets = targets or paths[:1]
         found.append(PlanItem(int(match.group(1)), line[match.end():].strip(), targets,
                               status="pending" if targets else "gate",
-                              follows=[path for path in paths if path not in targets]))
+                              follows=[path for path in paths if path not in targets] + examples))
     return found
 
 
@@ -233,6 +250,85 @@ def items_line(plan: Plan) -> str:
         if named:
             parts.append(f"{status}: {', '.join(named)}")
     return " · ".join(parts)
+
+
+ALL_OF_IT = re.compile(r"\b(?:all|every|everywhere|todas?|todos?|cada)\b", re.I)  # the instruction wants the whole of it
+# Words that say the instruction starts from something already red. Without one, reproduce has nothing to show diagnose:
+# run ef572e63 blocked 42.5 s on two green suites for a behaviour no test described.
+FAILURE = re.compile(r"\b(?:tests?|specs?|suite|fail\w*|falla\w*|fallo|error\w*|exception\w*|excepci\w+|stack ?trace|traceback|"
+                     r"crash\w*|rojo|roto|rota|broken|regres\w+|[45]\d\d)\b", re.I)
+
+
+def names_failure(instruction: str) -> bool:
+    return bool(FAILURE.search(instruction))
+
+
+TEST_EXAMPLE_MIN = 400  # bytes below which a test file teaches nothing
+CITE_MARGIN = 10  # lines around a line the plan cites: what edit_file needs to match it exactly once
+UNCITED_LINES = 80  # of a file the plan names with no line: enough of a test to follow it
+
+
+def without_discarded(evidence: str) -> str:
+    lines = evidence.splitlines()
+    cut = next((i for i, line in enumerate(lines) if re.match(r"^\W*Discarded", line)), len(lines))
+    return "\n".join(lines[:cut]).rstrip()
+
+
+def cited_windows(plan: Plan) -> list[dict]:
+    """read_file arguments for what the pending items cite: the build needs those lines, not the files. Overlapping
+    windows of a file become one."""
+    windows: dict[str, list[list[int]]] = {}
+    for item in pending_items(plan):
+        for path in item.targets + item.follows:
+            target = files.resolve(path)
+            if target is None or not target.is_file():
+                continue
+            cites = [(int(a), int(b or a)) for a, b in re.findall(re.escape(path) + r":(\d+)(?:-(\d+))?", item.text)]
+            spans = [[max(1, a - CITE_MARGIN), b + CITE_MARGIN] for a, b in cites] or [[1, UNCITED_LINES]]
+            windows.setdefault(path, []).extend(spans)
+    reads = []
+    for path, spans in windows.items():
+        merged: list[list[int]] = []
+        for start, end in sorted(spans):
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        reads += [{"path": path, "start_line": start, "end_line": end} for start, end in merged]
+    return reads
+
+
+APP_NOT_RUN = "the app was not run: only the test suites exercised this, with no screen in a browser and no real records"
+
+
+def test_map() -> str:
+    """Where the tests of each code base live, read off the tree. Run ef572e63 spent nine calls of its plan finding out
+    that vitest and testing-library exist and how a test is written here."""
+    root = files.root()
+    api_tests = root / layout.API_DIR / "test"
+    frontend = root / layout.FRONTEND_DIR / "src"
+    said = []
+
+    def shortest(found) -> Path | None:
+        # The cheapest one to follow, past the stubs: run a3 and a4 each read a long auth test to learn how a test looks.
+        real = [p for p in found if p.stat().st_size > TEST_EXAMPLE_MIN]
+        return min(real or found, key=lambda p: p.stat().st_size, default=None)
+    if api_tests.is_dir():
+        dirs = sorted(p.name for p in api_tests.iterdir() if p.is_dir())
+        example = shortest(list(api_tests.glob("models/*_test.rb"))) or shortest(list(api_tests.rglob("*_test.rb")))
+        said.append(f"{layout.API_DIR}/: Minitest under {layout.API_DIR}/test ({', '.join(dirs)})"
+                    + (f", as {example.relative_to(root)}" if example else ""))
+    if frontend.is_dir():
+        example = shortest(list(frontend.rglob("__tests__/*.test.tsx")))
+        if example:
+            said.append(f"{layout.FRONTEND_DIR}/: vitest with @testing-library/react, as {example.relative_to(root)}")
+    # Run a7 planned a request test through routes, an organization, a user and four factories for one serializer line: the
+    # build spent 9 rounds and $0.30 finding how to build them; runs a5 and a6 called the method with a Struct in one round.
+    return ("Tests, so the plan does not search for how they are written: " + "; ".join(said) + ". A new test calls the "
+            "unit whose behaviour changed, directly: a serializer's or a model's method on a Struct or an unsaved record, "
+            "a parser on a JSON literal, a component rendered with the props the change feeds it. Through a request, routes "
+            "and database records only when the change is in a route, a controller or a query. The step names the example "
+            "it follows; the build reads no further.") if said else ""
 
 
 def understand(llm, instruction: str) -> dict | None:

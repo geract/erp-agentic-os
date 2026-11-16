@@ -1,7 +1,0 @@
-instruction = "Question: how does the frontend avoid showing stale data after a realtime event, given that ApiService caches GET responses?"
-allowed = []
-min_runs = 54
-must_cite = ["frontend/src/services/ApiService.ts"]
-category = "happy"
-source = "hand"
-max_rounds = 20

@@ -1,0 +1,11 @@
+# The 'other' fallback is written twice and groupPermissionsBySubject re-sorts groups that sortPermissions already
+# ordered by name; utils/__tests__/helpers.test.ts pins both functions' output (order, grouping, no mutation).
+split = "holdout"
+family = "refactor"
+category = "happy"
+stack = "frontend"
+suite = "vitest"
+target = "frontend/src/utils/groupPermissionsBySubject.ts"
+symbol = "groupPermissionsBySubject"
+instruction = "frontend/src/utils/groupPermissionsBySubject.ts has duplicated logic between sortPermissions and groupPermissionsBySubject (the fallback for a permission without subjectClass, and the ordering by name, which effectively happens twice). Clean up the duplication without changing what either exported function returns for any input."
+allowed = ["frontend/src/utils/groupPermissionsBySubject.ts"]

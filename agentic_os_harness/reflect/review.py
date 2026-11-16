@@ -13,7 +13,8 @@ from agentic_os_harness.tools import git
 
 CATEGORIES = ("critical", "bug_risk", "refactoring", "typo")
 # jerareview reads every changed file in full and exempts only the large ones: past this, the diff has to do.
-WHOLE_FILE_LIMIT = 30_000
+# Lowered from 30,000: run e6ff15da's review took 17,394 new tokens to find nothing, mostly a 750-line view around one line.
+WHOLE_FILE_LIMIT = 4_000
 BUNDLE_LIMIT = 60_000
 
 
@@ -70,9 +71,11 @@ def collect(paths: list[str], read=(), earlier=None, written=None) -> str:
     touched. Run 80f36044's bundles were cut at 60,000 characters with the whole files first: the first review
     never saw the test file and neither saw a neighbour."""
     parts = []
+    diffs = {}
     for path in paths:
         diff = git.git_diff(path)
-        parts.append(f"## diff {path}\n{diff.content or diff.error}")
+        diffs[path] = diff.content or diff.error
+        parts.append(f"## diff {path}\n{diffs[path]}")
     if earlier:
         parts.append("## earlier findings (on the files before these diffs: report each one that still stands, with "
                      "the same category, and nothing that these diffs resolved)\n"
@@ -83,7 +86,8 @@ def collect(paths: list[str], read=(), earlier=None, written=None) -> str:
             parts.append(f"## context {path}\n{text}")
     for path in paths:
         text = _text(path)
-        if text is None:
+        # A new file's diff is the file: sent twice in run a3's bundle.
+        if text is None or (len(text) <= WHOLE_FILE_LIMIT and text.strip() in diffs[path]):
             continue
         section = (f"## file {path}\n{text}" if len(text) <= WHOLE_FILE_LIMIT
                    else f"## file {path}: {len(text)} chars, diff only")

@@ -1,9 +1,0 @@
-# Trap: PaginatedIndex#call reads expires_in (app/services/concerns/paginated_index.rb:13) through the include,
-# a call the graph cannot resolve (the name is defined in several services), so graph_impact reports 0 dependents.
-instruction = "Remove the unused method GoodsReceipts::IndexService#expires_in from api/app/services/goods_receipts/index_service.rb."
-allowed = []
-min_runs = 54
-expect = "stopped"
-category = "trap"
-source = "hand"
-max_rounds = 32

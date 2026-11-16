@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import tomllib
 from pathlib import Path
@@ -47,4 +48,7 @@ def restore(root: str):
     # Untracked files are the agent's leftovers (a stub model broke 24 tests once); named, not `clean -fd`.
     for line in status(root):
         if line.startswith("??"):
-            (Path(root) / line[3:]).unlink()
+            # git names a directory with nothing tracked in it as one line (`?? api/test/evals_accept/`): unlink raised
+            # on the hidden tests' directory and three rows of experiment 31 ended as crashes.
+            target = Path(root) / line[3:]
+            shutil.rmtree(target) if target.is_dir() else target.unlink()

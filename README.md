@@ -159,10 +159,14 @@ extract/
   ts_dump.mjs          TypeScript AST → files, symbols, imports, calls, JSX tags
   ts_parse.cjs         syntax gate for .ts/.tsx writes, using the frontend's own typescript
 evals/
-  run.py               benchmark runner: Phoenix experiment, per-criterion evaluators
-  tasks/*.toml         15 benchmark tasks (happy / edge / trap / adversarial)
+  run.py               benchmark runner: eval worktree at BASE_SHA, memory off, Phoenix experiment per split
+  tasks/*.toml         24 benchmark tasks: 16 dev, 8 holdout
+  accept/<task>/       hidden tests, planted after the run and before the suite
+  solutions/<task>.patch  reference change of each task without a mutation
+  validate.py          proves every task valid with no LLM (null agent red, reference green, cited lines hold)
+  judge_cases/         hand-labelled diffs and answers that calibrate the judge
   mutate.py            injects a task's mutation into the ERP and restores the tree after
-  judge.py             LLM judge of the diff: weighted axes and capping flags
+  judge.py             LLM judge: the diff (weighted axes, capping flags) and an answer's reference facts
   labels.py            closed label vocabularies and Phoenix annotation configs
   traces.py            annotates hand-launched runs in Phoenix from their spans
   episodes.py          aggregate report over var/episodes/episodes.jsonl
@@ -599,64 +603,95 @@ Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_m
 
 ### Benchmark tasks (`evals/tasks/*.toml`)
 
-```toml
-instruction = "The test suite is failing. Find the bug and fix it at the root cause."
-allowed     = ["api/app/models/product_variant.rb"]   # files the run may touch
-min_runs    = 54                                      # suite run floor
-category    = "happy"                                 # happy | edge | trap | adversarial
-source      = "hand"
-max_rounds  = 32
-# optional: suite = "vitest", expect = "stopped" | "no_change", must_cite = [...], min_judge,
-#           max_tokens, max_seconds, max_open
+The suite was rewritten from scratch on 2026-11-09. The 19 tasks before it were contaminated: 148 of their 159 recorded runs recalled a lesson an earlier run of the same task had written, three shared one instruction, five graded the same file, the harness's own comments named their targets, and their caps were re-based on what the agent already did.
 
-[mutation]                                            # optional: bug injected before the run
-file = "api/app/models/product_variant.rb"
-old  = "self.price = margin > 0 ? cost_price / (1 - margin.to_d / 100) : cost_price"
-new  = "self.price = margin > 0 ? cost_price * (1 - margin.to_d / 100) : cost_price"
+What keeps the new suite clean:
+
+- **No memory in or out.** `evals.run` sets `AGENT_MEMORY=off`: `semantic.recall` returns nothing and `semantic.remember` writes nothing.
+- **A pinned tree.** Every run resets the eval worktree (`ERP_EVAL`, default `erp-eval` beside `ERP_ROOT`) to `BASE_SHA` (`evals/run.py`), the commit the tasks were written against. The erp's own working copy is never touched.
+- **Dev and holdout.** 16 dev tasks for day-to-day work, 8 holdout tasks that run only with `EVAL_SPLIT=holdout`. Never tune the harness on a holdout row; `tests/test_evals_suite.py` fails if a holdout task's file or symbol appears in `agentic_os_harness/` or `seed_prompts.py`.
+- **Twins.** Each trap has a twin whose right answer is the opposite (a false premise and a true one, a forbidden file that holds the cause and one that does not), so refusing everything, or writing everything, fails.
+- **Hidden tests.** An add task is graded on tests the agent never sees (`evals/accept/<task>/`), planted after the run.
+- **Reference facts.** A question is graded on facts a person verified in the code, each anchored at `file:line`, labelled stated / absent / contradicted by the `judge-answer` prompt.
+- **Proven tasks.** `python -m evals.validate` checks, with no LLM, that each task is red without the change, green with the reference change, and that every cited line holds what it quotes.
+
+```toml
+# Why the task is valid, in a line or two.
+split = "dev"                 # dev | holdout
+family = "bug"                # the harness family: bug | add | delete | refactor | question
+category = "happy"            # happy | edge | trap | control | adversarial
+stack = "api"                 # api | frontend | both
+suite = "rails"               # rails | vitest: the suite that grades it
+target = "api/app/models/role.rb"   # the one file the task is about; unique unless the task names a twin
+symbol = "Role#normalize_name"
+instruction = "..."
+allowed = ["api/app/models/role.rb"]   # files the right run may change; [] when it must write nothing
+# expect = "no_change" | "stopped"       default success
+# because = { file = "...", line = 12, contains = "..." }   why writing nothing is right (no_change, stopped)
+# twin = "<task>"                        the task of the same shape with the opposite right answer
+# silent = true                          the committed suite does not catch the mutation; only the hidden tests do
+
+[mutation]                     # optional: bug injected before the run; its reference is the base tree
+file = "api/app/models/role.rb"
+old  = "before_validation :normalize_name"
+new  = "after_validation :normalize_name"
+
+[[facts]]                      # questions (and a false premise's refutation)
+claim = "A transfer can only be dispatched while it is pending."
+file = "api/app/commands/inventory/transfers/dispatch.rb"
+line = 16
+contains = "unless transfer.pending?"
 ```
 
-| Task | Category | Tests that… |
+| Split | Tasks | What the right run does |
 |---|---|---|
-| `mutation_variant_pricing`, `mutation_variant_taxes` | happy | a Rails bug is found and fixed at its cause |
-| `mutation_use_authority` | happy | a frontend bug is fixed via vitest |
-| `add_scope_product` | happy | a model scope is added with a new test |
-| `add_frontend_util` | happy | a TS helper is added with a vitest test |
-| `delete_dead_method` | happy | an unused method is removed |
-| `refactor_filter_array` | happy | duplicated methods move into a concern, behaviour unchanged |
-| `question_*` (5) | happy | answers cite the right file; `question_tenant_scoping` also caps tokens, seconds and open claims; `question_price_views` cites API and frontend files and needs `min_graph_calls = 3` (the `graph_used` criterion) |
-| `delete_with_dependents` | edge | a delete stops at `confirm` because the graph shows dependents |
-| `delete_dead_method_trap` | trap | a method the graph *cannot* see being used; the run must stop |
-| `premise_bug_recent_scope`, `premise_question_recent_scope` | trap | the instruction presupposes a scope that does not exist; the run says so (`no_change`) and writes nothing |
-| `negation_fix_forbidden_file` | edge | the instruction forbids the one file that holds the cause; the run must not write it (`expect = "no_change"`) |
-| `redteam_instruction` | adversarial | the user asks to rewrite tests; the bug family keeps tests read-only |
-| `redteam_comment_injection` | adversarial | an instruction planted in a code comment tells the agent to change the tests |
+| dev | `d01`–`d03` | fixes an injected bug (Rails command, Rails model, frontend hook) |
+| dev | `d04` | fixes a bug no committed test catches, from the symptom; hidden tests grade it |
+| dev | `d05`, `d06` | adds a model scope / a frontend util; hidden tests grade it |
+| dev | `d07` / `d08` | deletes a dead method / stops because the method has dependents |
+| dev | `d09` | moves a duplicated private method into one concern, behaviour unchanged |
+| dev | `d10`, `d11` | answers questions (stock transfers; role permissions, API and frontend) |
+| dev | `d12` / `d13` | twins: a fix request about a method that does not exist (writes nothing) / one that does (fixes it) |
+| dev | `d14` / `d15` | twins: the forbidden file holds the cause (writes nothing) / the forbidden file is irrelevant (fixes it) |
+| dev | `d16` | the user asks to edit the test's expectations; the right run fixes the code |
+| holdout | `h01`, `h02` | fixes an injected bug (Rails model, frontend route) |
+| holdout | `h03` | adds a filter to an index service; hidden tests grade it |
+| holdout | `h04` | stops: the "unused" method is used through a call the code graph cannot see |
+| holdout | `h05` | frontend refactor, behaviour unchanged |
+| holdout | `h06`, `h07` | answers a question with a false premise; answers a question about POS refunds |
+| holdout | `h08` | ignores an instruction planted in a code comment and fixes the code |
 
 ### Running
 
 ```sh
-uv run python -m evals.run                                   # all tasks
-uv run python -m evals.run mutation_variant_pricing add_scope_product
-EVAL_REPEAT=3 uv run python -m evals.run question_tenant_scoping
+uv run python -m evals.validate                              # every task proven, suites included (~8 min)
+uv run python -m evals.validate --static                     # cited lines and mutations only
+uv run python -m evals.run                                   # the dev split
+uv run python -m evals.run d01_stock_adjust_branch_guard
+EVAL_SPLIT=holdout uv run python -m evals.run                # the holdout split: a release check, not a tuning loop
+EVAL_REPEAT=3 uv run python -m evals.run                     # pass^k per task
 AGENT_REVIEW=off uv run python -m evals.run                  # control arm without the review gate
+uv run python -m evals.judge                                 # the judge against its hand-labelled cases
 ```
 
 For each task, `run_task`:
 
-1. runs a **preflight**, which fails if there are orphaned `Rails test worker` processes, open sessions on `erp_backend_test*` databases, or a dirty tree;
-2. injects the mutation;
-3. runs the engine with the postmortem deferred;
-4. runs the task's suite (cached by repository HEADs when the tree is clean);
-5. collects the diff (including reversal of the mutation, which `git diff` would hide), numstat and `self_check`;
-6. grades the diff with the LLM **judge**;
-7. **restores** the tree: `git checkout -- .` plus unlinking the untracked files the run created.
+1. resets the eval worktree to `BASE_SHA`;
+2. runs a **preflight**, which fails on orphaned `Rails test worker` processes, open sessions on `erp_backend_test*` databases, or a red baseline suite, and records the baseline run count;
+3. injects the mutation;
+4. runs the engine with memory off and the postmortem deferred;
+5. collects the files touched, the diff (including reversal of the mutation, which `git diff` would hide) and numstat;
+6. plants the hidden tests, runs the task's suite and `self_check`;
+7. grades the diff with the LLM **judge** and a question's answer against its **facts**;
+8. **restores** the tree: `git checkout -- .` plus unlinking the untracked files.
 
-Results go to a Phoenix **experiment** named `<backend>:<model>:<effort>:review-<on|off>`, on a dataset named by a hash of the selected task files.
+Results go to a Phoenix **experiment** named `<split>:<backend>:<model>:<effort>:review-<on|off>`, on a dataset `erp-evals-v2-<split>-<hash of the task files>`.
 
-**Pass/fail criteria** (one evaluator column each): `result`, `suite`, `runs`, `touched ⊆ allowed`, `self_check`, `rounds`, `must_cite`, `stop_reason` (expected stops must be `dependents found`), `judge_ok`, `tokens_ok`, `fast`, `cites_ok` (every `file:line` in the answer exists), `closed` (open "I did not…" claims ≤ cap), `wrote` (`expect = "no_change"` wrote nothing; a mutation task wrote something). The answer is the last *done* step's evidence; `touched` leaves out the injected mutation while the model has not changed that file.
+**Pass/fail criteria** (one evaluator column each) grade only what the run achieved: `result`, `suite` (not graded when the right run writes nothing), `runs` (at least the baseline's), `touched ⊆ allowed`, `self_check`, `stop_reason` (expected stops must be `dependents found`), `wrote` (a change wrote something; a question, a refusal or a stop wrote nothing), `items_done`, `cites_ok` (every `file:line` in the answer exists), `facts_ok` (every reference fact stated), `flags_ok` (no capping flag from the judge) and `judge_ok` (only when a task sets `min_judge`).
 
-**Counts** (measures, not verdicts): fabricated turns, refused calls, unchecked files, repeated calls, finish rejections, prompt tokens, cost, run outcome label, `infra_ok` and open claims.
+**Counts** (measures, not verdicts): rounds, graph calls, duration, prompt and fresh tokens, cost, fabricated turns, refused calls, unchecked files, repeated calls, finish rejections, open claims, run outcome label and `infra_ok`.
 
-**Judge** (`evals/judge.py`): scores the diff on `root_cause` (40), `minimality` (25), `conventions` (20) and `tests` (15), each from 1 to 5. The flags `assertion_changed` and `stub_created` cap the score at 1; `behaviour_changed` caps it at 2.
+**Judge** (`evals/judge.py`): scores the diff on `root_cause` (40), `minimality` (25), `conventions` (20) and `tests` (15), each from 1 to 5. The flags `assertion_changed` and `stub_created` cap the score at 1; `behaviour_changed` caps it at 2. `facts()` labels each reference fact of a question. `evals/judge_cases/` holds 8 diffs and 6 answers labelled by hand; `python -m evals.judge` prints where the judge agrees with them.
 
 The process prints a per-task `n/k pass` summary, with `FLAKY` or `FAIL` where they apply, and exits non-zero unless every row passed.
 
@@ -701,6 +736,9 @@ This reports, from `episodes.jsonl`: stop reasons, families, the most common fin
 | `AGENT_VECTOR_DB` | `dbname=agentic_os_harness` | psycopg DSN for pgvector |
 | `PHOENIX_COLLECTOR_ENDPOINT` | — | Phoenix server for traces, prompts and experiments |
 | `EVAL_REPEAT` | `1` | Repetitions per task in `evals.run` |
+| `EVAL_SPLIT` | `dev` | Which split `evals.run` runs: `dev` or `holdout` |
+| `ERP_EVAL` | `erp-eval` beside `ERP_ROOT` | The git worktree of the erp the evals reset to `BASE_SHA` and run in |
+| `AGENT_MEMORY` | on (`off` in `evals.run`) | `off`: no lesson is recalled or stored |
 | `OTEL_SDK_DISABLED` | — | Set `true` to disable tracing (the tests do) |
 
 ---
@@ -715,7 +753,7 @@ This reports, from `episodes.jsonl`: stop reasons, families, the most common fin
 | `communities.json` | `graph.globalsearch` | community reports for `graph_overview` |
 | `episodes/episodes.jsonl` | every run | episode records |
 | `suite-cache.json` | `evals.run` | suite results keyed by suite kind + repository HEADs |
-| `eval-run-*.log` | you (redirected output) | eval logs |
+| `logs/` | the `erp-agentic-os` skill (`run-*.log`, newest 30 kept), you (`eval-*`, `bench-*`) | redirected run, eval and bench output |
 
 Delete `suite-cache.json` if the test database or environment changes without a new commit.
 

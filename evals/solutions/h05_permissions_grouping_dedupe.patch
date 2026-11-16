@@ -1,0 +1,48 @@
+diff --git a/frontend/src/utils/groupPermissionsBySubject.ts b/frontend/src/utils/groupPermissionsBySubject.ts
+index 44927d6..0d14fe9 100644
+--- a/frontend/src/utils/groupPermissionsBySubject.ts
++++ b/frontend/src/utils/groupPermissionsBySubject.ts
+@@ -8,31 +8,34 @@ export type PermissionWithSubject = {
+     [key: string]: unknown
+ }
+ 
++/** Group key of a permission: its subjectClass, or 'other' when it has none. */
++const subjectOf = (permission: PermissionWithSubject) =>
++    permission.subjectClass || 'other'
++
+ /** Sort permissions by subjectClass, then by name. */
+ export function sortPermissions<T extends PermissionWithSubject>(
+     permissions: T[],
+ ): T[] {
+     return [...permissions].sort((a, b) => {
+-        const subjectA = (a.subjectClass || 'other').toLowerCase()
+-        const subjectB = (b.subjectClass || 'other').toLowerCase()
++        const subjectA = subjectOf(a).toLowerCase()
++        const subjectB = subjectOf(b).toLowerCase()
+         if (subjectA !== subjectB) return subjectA.localeCompare(subjectB)
+         return a.name.localeCompare(b.name)
+     })
+ }
+ 
+-/** Groups permissions by subject_class and sorts each group by name. */
++/**
++ * Groups permissions by subject_class. sortPermissions already orders each subject by name,
++ * so every group comes out sorted by name.
++ */
+ export function groupPermissionsBySubject<T extends PermissionWithSubject>(
+     permissions: T[],
+ ): Record<string, T[]> {
+-    const sorted = sortPermissions(permissions)
+     const grouped: Record<string, T[]> = {}
+-    sorted.forEach((p) => {
+-        const key = p.subjectClass || 'other'
++    sortPermissions(permissions).forEach((p) => {
++        const key = subjectOf(p)
+         if (!grouped[key]) grouped[key] = []
+         grouped[key].push(p)
+     })
+-    Object.keys(grouped).forEach((key) => {
+-        grouped[key].sort((a, b) => a.name.localeCompare(b.name))
+-    })
+     return grouped
+ }

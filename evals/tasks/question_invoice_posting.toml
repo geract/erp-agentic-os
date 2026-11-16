@@ -1,7 +1,0 @@
-instruction = "Question: which journal lines does posting an invoice create, and what stops an invoice from being posted twice?"
-allowed = []
-min_runs = 54
-must_cite = ["api/app/commands/accounting/post_invoice.rb"]
-category = "happy"
-source = "hand"
-max_rounds = 20

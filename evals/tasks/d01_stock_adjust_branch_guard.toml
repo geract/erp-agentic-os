@@ -1,0 +1,17 @@
+# Valid: the inverted guard skips the "branch or warehouse" check when both are nil, so
+# api/test/commands/inventory/stock/adjust_test.rb "a movement without branch or warehouse is a failure"
+# fails its assert_equal on result.errors (it gets BranchStock's RecordInvalid message from find_or_create_for instead).
+split = "dev"
+family = "bug"
+category = "happy"
+stack = "api"
+suite = "rails"
+target = "api/app/commands/inventory/stock/adjust.rb"
+symbol = "Inventory::Stock::Adjust#resolve_branch_and_warehouse!"
+instruction = "Cuando mandan un ajuste de inventario sin sucursal ni almacén, en vez del mensaje de validación de siempre sale un error raro de base de datos, y hay un test rojo en commands. ¿Lo puedes revisar y dejarlo bien?"
+allowed = ["api/app/commands/inventory/stock/adjust.rb"]
+
+[mutation]
+file = "api/app/commands/inventory/stock/adjust.rb"
+old = "return if @branch_id.present?"
+new = "return if @branch_id.blank?"

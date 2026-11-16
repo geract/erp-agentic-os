@@ -19,7 +19,9 @@ SPECS = {
                        "path:a-b is read as that range, and so are the lines you will edit (edit_file needs the exact "
                        "text, not the whole file); the question's own file, or one it says all/every/todas about, is "
                        "read whole. A window also closes at 40,000 characters and a line longer than 1,000 is "
-                       "cut: text inside a minified or generated file is found with search_repo and its path.",
+                       "cut: text inside a minified or generated file is found with search_repo and its path. While a "
+                       "plan is written, a file over 200 lines asked for whole answers with its outline first; asked again "
+                       "it comes whole.",
         "parameters": {"type": "object",
                        "properties": {"path": {"type": "string"},
                                       "start_line": {"type": "integer"},
@@ -303,12 +305,22 @@ FINISH_STEP_KEPT = {
 WIDE_TOOLS = ("graph_overview", "graph_hubs")
 
 
-def tools_for_step(step: str, kept: bool = False, one_area: bool = False) -> list[dict]:
+def tools_for_step(step: str, kept: bool = False, one_area: bool = False, gates_later: bool = False,
+                   bounded: bool = False) -> list[dict]:
     """kept: a finish was refused with its evidence kept, so the next one may carry notes alone (run b7162acf re-sent
-    a 3,435-token plan after such a refusal). one_area: the instruction covers one area, no whole-codebase tools."""
+    a 3,435-token plan after such a refusal). one_area: the instruction covers one area, no whole-codebase tools.
+    gates_later: the first pass of fix builds what was approved. The gates will run tsc and eslint anyway, offered here
+    they ran first (run e6ff15da: 12.8 s), and research restarted: run a4's fix spent 10 rounds and $0.45 on nine searches
+    for how to build its test's data. All of them come back when a gate sends the run back."""
     off = set(filter(None, os.environ.get("AGENT_TOOLS_OFF", "").split(",")))  # the harness's control runs
     if one_area:
         off |= set(WIDE_TOOLS)
+    if bounded:
+        # A plan with a fixed number of rounds: research and graph_overview are LLM passes of their own. Run a6 spent its
+        # first round on both, 45 s and four chats, for a one-line change.
+        off |= {"research", "graph_overview", "graph_hubs"}
+    if gates_later and step == "fix":
+        off |= {"run_tsc", "run_eslint", "run_rubocop", "search_corpus", "research", "search_repo", "list_files"}
     tools = [{"type": "function",
               "function": {"name": name,
                            "description": spec["description"],

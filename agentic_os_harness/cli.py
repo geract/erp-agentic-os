@@ -25,10 +25,10 @@ CITE = re.compile(rf"(?<![\w/.\[-])({PATH})?:({SPAN})({MORE})")
 # A cite the model wrapped in backticks: linked inside them, Markdown would print the link's source.
 CODED = re.compile(rf"`((?:{PATH})?:{SPAN}(?:,\s?:?{SPAN})*)`")
 # The labels of the plan / report shape (planner.PLAN_REPORT), as the model writes them: "**Goal:**", "Discarded:".
-SECTION = re.compile(r"^\*{0,2}(Goal|Prior art|Discarded):?\*{0,2}:?\s*")
+SECTION = re.compile(r"^\*{0,2}(Goal|Prior art|Risks|Discarded):?\*{0,2}:?\s*")
 NUMBERED = re.compile(r"\d+\.\s")
 # One fixed icon per section, the same as in the jerabot plan: a reader with ADHD finds a section by its mark.
-ICON = {"Goal": "🎯", "Prior art": "🔁", "Steps": "🪜", "Discarded": "✂️"}
+ICON = {"Goal": "🎯", "Prior art": "🔁", "Risks": "🚧", "Steps": "🪜", "Discarded": "✂️"}
 
 
 def read_paths(episode: dict) -> set[str]:
@@ -174,7 +174,9 @@ def render_answer(episode: dict) -> str:
 def evidence_line(episode: dict) -> str:
     """What the harness itself counted, above the model's text: jerabot's `Evidence:` line."""
     gates = episode.get("gates") or {}
-    return (f"Evidence: {len(episode.get('files_read') or read_paths(episode))} files read · "
+    # Ranges too: run ef572e63 said 5 files read of the 10 its log shows.
+    read = set(episode.get("files_read") or []) | set(episode.get("ranges_read") or []) or read_paths(episode)
+    return (f"Evidence: {len(read)} files read · "
             f"{len(episode.get('written') or [])} written · graph calls {episode.get('graph_calls', 0)} · gates: "
             + ("; ".join(f"{name} {said}" for name, said in gates.items()) if gates else "none run"))
 
@@ -183,14 +185,26 @@ def summary_lines(episode: dict, evidence: str) -> list[str]:
     """Five lines read alone before the plan or report they sum up (jerabot SKILL.md "How the plan is drawn")."""
     goal = next((line.split("**Goal:**", 1)[1].strip() for line in evidence.splitlines() if "**Goal:**" in line), "")
     written = episode.get("written") or []
-    steps = sum(1 for line in evidence.splitlines() if NUMBERED.match(line))
-    return ["```", f"Goal:      {goal}", f"Files:     {len(written)} written · {len(read_only(episode))} read",
-            f"Steps:     {steps}", f"Rollback:  {rollback_text(episode)}", f"Verify:    {verify_text(episode)}", "```"]
+    # The items the report accounts for, so this line and **Items:** never disagree; a step that names no file is a check.
+    items = episode.get("items") or []
+    closing = sum(1 for i in items if i.get("status") == "gate")
+    steps = (sum(1 for i in items if i.get("status") not in ("gate", "skipped")) if items
+             else sum(1 for line in evidence.splitlines() if NUMBERED.match(line)))
+    return ["```", f"Goal:      {goal}",
+            f"Files:     {len(written)} written · {len(read_only(episode)) + len(read_in_part(episode))} read",
+            f"Steps:     {steps}" + (f" + {closing} closing check{'s' if closing > 1 else ''}" if closing else ""),
+            f"Rollback:  {rollback_text(episode)}", f"Verify:    {verify_text(episode)}", "```"]
 
 
 def read_only(episode: dict) -> list[str]:
     written = episode.get("written") or []
     return [p for p in (episode.get("files_read") or sorted(read_paths(episode))) if p not in written]
+
+
+def read_in_part(episode: dict) -> list[str]:
+    """Files seen only as an outline or a range: the report does not claim to have read them whole."""
+    return sorted(set(episode.get("ranges_read") or []) - set(episode.get("files_read") or [])
+                  - set(episode.get("written") or []))
 
 
 def rollback_text(episode: dict) -> str:
@@ -235,6 +249,7 @@ def footer_lines(episode: dict) -> list[str]:
     planned = episode.get("result") == "planned"
     files = [f"written: {', '.join(written)}"] if written else []
     files += [f"read: {', '.join(read)}"] if read else []
+    files += [f"read in part: {', '.join(part)}"] if (part := read_in_part(episode)) else []
     lines = ["📁 **Files:** " + (" · ".join(files) or "none")]
     lines += item_lines(episode)
     lines.append("↩️ **Rollback:** " + (f"`{rollback_text(episode)}`" if written else rollback_text(episode)))
@@ -273,7 +288,7 @@ def item_lines(episode: dict) -> list[str]:
     lines = [f"**Items:** done {done}/{len(items)}" + (" · deferred: " + "; ".join(deferred) if deferred else "")]
     if episode.get("result") == "planned":
         rounds = BASE_ROUNDS + ROUNDS_PER_ITEM * len(items)
-        lines.append(f"**Budget:** {len(items)} items → up to {rounds} rounds, ~{round(rounds * SECONDS_PER_ROUND / 60)} min "
+        lines.append(f"**Budget:** {len(items)} items → up to {rounds} more rounds, ~{round(rounds * SECONDS_PER_ROUND / 60)} min "
                      "at the measured pace")
     elif pending:
         lines.append(f"**Pending:** {', '.join(pending)} — continue with `--resume {episode.get('trace_id', '')[:8]}`")

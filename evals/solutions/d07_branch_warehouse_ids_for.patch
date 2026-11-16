@@ -1,0 +1,14 @@
+diff --git a/api/app/models/branch.rb b/api/app/models/branch.rb
+index 79f3f70..1e5e402 100644
+--- a/api/app/models/branch.rb
++++ b/api/app/models/branch.rb
+@@ -39,9 +39,4 @@ class Branch < ApplicationRecord
+   def warehouse_ids
+     warehouses.pluck(:id)
+   end
+-
+-  # IDs de almacenes para una sucursal (para consultas de stock).
+-  def self.warehouse_ids_for(branch_id)
+-    BranchWarehouse.where(branch_id: branch_id).pluck(:warehouse_id)
+-  end
+ end
