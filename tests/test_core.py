@@ -2303,8 +2303,11 @@ def test_labels_close_every_stop_reason_and_gate_the_loop_produces():
     stops.append(tracker.exhausted())
     assert [labels.outcome(s) for s in stops] == ["completed", "verify_red", "dependents_found", "llm_error", "interrupted",
                                                   "finish_rejected", "round_budget", "time_budget", "no_progress"], stops
-    # Every verdict _accept_finish returns, read off its own source: a new gate must get a label.
-    verdicts = re.findall(r'return \(?f?"([^"]+)"', inspect.getsource(Engine._accept_finish))
+    # Every verdict _accept_finish returns, read off the source of its gates (gates.FINISH_GATES): a new gate must get a
+    # label.
+    from agentic_os_harness.engine.gates import FINISH_GATES
+    verdicts = re.findall(r'return \(?f?"([^"]+)"', "".join(
+        inspect.getsource(getattr(Engine, gate)) for gate in ("_accept_finish", *FINISH_GATES)))
     # The gates of the checks word their verdicts from each check (its label, what its adapter kept of the old words):
     # every one a check can produce is spelled here as the engine spells it.
     from agentic_os_harness import layout

@@ -2,6 +2,7 @@ import contextvars
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from agentic_os_harness import layout
 from agentic_os_harness.engine import planner
@@ -119,6 +120,28 @@ def unchecked_writes(tracker) -> list[str]:
     return sorted(path for path in tracker.written if not path.endswith(layout.suffixes()))
 
 
+# The steps that read before they answer: what a search or the graph listed is theirs to read or dismiss.
+READING_STEPS = ("locate", "diagnose")
+# What finish_step must pass, in this order: the first refusal is the one the model hears, so the order is behaviour.
+# A new gate is a method of FinishGates that takes the Finish and answers True or why not, and its name here.
+FINISH_GATES = ("_no_change_stands", "_review_read", "_commit_made", "_published", "_build_wrote", "_items_closed",
+                "_delete_clear", "_dismissals_hold", "_listed_read", "_edits_read", "_cites_code", "_cites_shown",
+                "_shaped", "_plan_covers")
+
+
+@dataclass
+class Finish:
+    """One finish_step as the gates read it: the step it would close, the evidence that stands for it (the kept one when
+    the new is a stub of it) and the no_change it claims, or the gate wrote for it."""
+    step: object
+    args: dict
+    evidence: str
+    no_change: str
+    tracker: object
+    family: str
+    plan: object
+
+
 class FinishGates:
     # What finish_step must show before a step closes. Mixed into Engine: the gates read self.llm and self.on_event.
     @staticmethod
@@ -154,9 +177,21 @@ class FinishGates:
         return named[0] if named else tracker.impact
 
     def _accept_finish(self, step, args, tracker, family="bug", plan=None):
+        """True, or why finish_step does not close the step yet: the first of FINISH_GATES that refuses."""
         evidence = self._final_evidence(step, args, tracker)
         if not evidence:
             return "evidence must not be empty"
+        finish = Finish(step, args, evidence, self._no_change(step, args, evidence, tracker, family, plan), tracker,
+                        family, plan)
+        for gate in FINISH_GATES:
+            verdict = getattr(self, gate)(finish)
+            if verdict is not True:
+                return verdict
+        return True
+
+    @staticmethod
+    def _no_change(step, args, evidence, tracker, family, plan) -> str:
+        """The no_change the finish claims, or the one the gate writes for a plan that can never be built."""
         no_change = (args.get("no_change") or "").strip()
         if plan is not None and step.name == planner.PLAN_STEP.get(family) and not no_change and plan.forbidden:
             # A plan whose every item writes a file the instruction forbids can never be built: trace 3a54c670
@@ -170,6 +205,11 @@ class FinishGates:
                 no_change = args["no_change"] = (f"{cite} holds the cause and the instruction forbids writing "
                                                  f"{targets[0]}: nothing is written; lift the restriction to build this plan")
                 tracker.seen_paths.add(targets[0])
+        return no_change
+
+    @staticmethod
+    def _no_change_stands(finish):
+        step, tracker, family, no_change = finish.step, finish.tracker, finish.family, finish.no_change
         if no_change:
             # Trace fcbf202c: the cause was a stale build, fix refused three finishes over 31.9 s and the run
             # ended as a failure. The three runs before it closed the same report by editing .env files.
@@ -181,6 +221,11 @@ class FinishGates:
                 return "no_change contradicts the files this run wrote: " + ", ".join(sorted(tracker.written))
             if not any(path in no_change for path in tracker.seen_paths):
                 return "no_change must cite the file the tools showed that holds the cause, exactly as shown"
+        return True
+
+    @staticmethod
+    def _review_read(finish):
+        step, tracker = finish.step, finish.tracker
         if step.name == "review":
             if not tracker.status_seen:
                 return "call git_status first"
@@ -189,6 +234,11 @@ class FinishGates:
             missing = sorted((tracker.commit_scope or tracker.status_paths) - tracker.diffed - tracker.files_read)
             if missing:
                 return "git_diff or read_file each changed file first: " + ", ".join(missing)
+        return True
+
+    @staticmethod
+    def _commit_made(finish):
+        step, args, tracker = finish.step, finish.args, finish.tracker
         if step.name == "commit":
             if not tracker.commits:
                 return "no commit has been made yet"
@@ -200,10 +250,20 @@ class FinishGates:
             if left:
                 return ("files reviewed but not committed: " + ", ".join(left)
                         + "; git_commit each in its unit, or name it in notes as `left out: <path> — why`")
+        return True
+
+    @staticmethod
+    def _published(finish):
+        step, tracker = finish.step, finish.tracker
         if step.name == "publish":
             waiting = [prefix or "the repository" for prefix in tracker.branches if prefix not in tracker.prs]
             if waiting:
                 return "no pull request opened yet for " + ", ".join(waiting) + ": call gh_pr_create"
+        return True
+
+    @staticmethod
+    def _build_wrote(finish):
+        step, args, tracker, plan, no_change = finish.step, finish.args, finish.tracker, finish.plan, finish.no_change
         # Trace 839b72d9: the BUILD prompt defers an unfinishable item in notes, and fix deferred its only item twice;
         # refused for writing nothing both times, the run ended stopped and the report lost why. Every item deferred
         # with its reason is a finished build that wrote nothing, and the report lists the reasons.
@@ -221,6 +281,11 @@ class FinishGates:
                     "; when nothing should be written, say why in a notes line `gates: <why>` and the report carries "
                     "it as unresolved" if tracker.replans.get("gates") else "")
             tracker.gates_outcome = disputed.group(1).strip()
+        return True
+
+    @staticmethod
+    def _items_closed(finish):
+        step, args, evidence, tracker, plan = finish.step, finish.args, finish.evidence, finish.tracker, finish.plan
         if step.name in ("fix", "delete") and plan is not None and plan.items:
             # Fix of trace 3d14e304 was accepted with nine of fourteen plan items written; the other five were
             # never returned to. Once per step, like the unread files: the second finish goes through and the
@@ -234,81 +299,120 @@ class FinishGates:
                 return ("plan items still pending: "
                         + "; ".join(f"{i.n} ({', '.join(i.targets) or 'no file named'})" for i in pending)
                         + ". Write each one, or defer it with a notes line `item N: why`. Your evidence is kept")
+        return True
+
+    def _delete_clear(self, finish):
+        step, tracker = finish.step, finish.tracker
         if step.name == "confirm":
             if tracker.impact is None:
                 return "run graph_impact on what you will delete first"
-            if self.target_impact(tracker, plan):
+            if self.target_impact(tracker, finish.plan):
                 return "graph_impact found dependents; the delete stops here"
-        if step.name in ("locate", "diagnose"):
-            # Run 409cf53b: search_repo listed purchase_order_line.rb and invoice_line.rb; the answer
-            # read neither and said so. Once per step, so a repeated finish does not end the run.
-            # A file is settled when it was read, or named in the notes (or, as before, in the evidence).
-            notes = args.get("notes") or ""
-            named = evidence + "\n" + notes
-            # A notes line that opens with a glob settles a group: the 43 services one search listed took 5,780
-            # characters of notes, a line each (trace fcbf202c). `*` stays inside its directory, so no
-            # "frontend/*" settles a tree.
-            groups = [re.compile(re.escape(head).replace(r"\*", "[^/]*"))
-                      for head in (line.split(":", 1)[0].strip() for line in notes.splitlines()) if "*" in head]
-            # Dismissed once: the 38 files locate named in its notes were all owed again in diagnose (trace b020f329).
-            tracker.dismissed.update(p for p in tracker.surfaced if p in named or any(g.fullmatch(p) for g in groups))
-            # A dismissal is a claim the harness can check: question_price_views (traces 27223ec6, 479251ae) named
-            # pos_order_line.rb in notes as "not price data" without reading it, and the file carries unit_price_cents.
-            # Dismissed unread and holding what the question names, the file stays owed; once per step, as below.
-            carrying = {p: term for p in sorted(tracker.dismissed - tracker.files_read)
-                        if (term := carries(p, tracker.instruction))}
-            if carrying and step.name not in tracker.carry_nudged:
-                tracker.carry_nudged.add(step.name)
-                tracker.dismissed.difference_update(carrying)
-                tracker.kept_evidence[step.name] = evidence
-                # d12 of experiment 32: told to read them with research over, the model had only finish_step to answer.
-                tracker.owed_reads = [{"path": p} for p in carrying][:OWED_READS]
-                return ("named in notes without being read, and their text carries what the question names: "
-                        + ", ".join(f"{p} ({term})" for p, term in carrying.items())
-                        + "; they are read for you below. Your evidence is kept: the next finish_step needs only notes, "
-                        "and evidence again only when what you read changes it")
-            missing = sorted(tracker.surfaced - tracker.files_read - tracker.ranges_read - tracker.dismissed)
-            if missing and step.name not in tracker.coverage_nudged:
-                tracker.coverage_nudged.add(step.name)
-                tracker.kept_evidence[step.name] = evidence
-                # The harness reads the first few itself (the loop seeds them right after this refusal): run b7162acf
-                # paid a round to read two files and then re-sent its whole plan (3,435 tokens, 20.6 s). A dependent
-                # the graph showed with its lines is read as that range.
-                tracker.owed_reads = [{"path": p, "start_line": r[0], "end_line": r[1]} if (r := tracker.surfaced_ranges.get(p))
-                                      else {"path": p} for p in missing if files.resolve(p) is not None][:OWED_READS]
-                read = (f"; the first {len(tracker.owed_reads)} are read for you below" if tracker.owed_reads else "")
-                # The whole list: a cut at 20 hid the rest, and the next finish was refused for them.
-                return ("search_repo or the graph listed files you neither read nor mention: " + ", ".join(missing)
-                        + read + "; read the rest or name each in notes with why it does not matter (a notes line "
-                        "that opens with a glob, as frontend/src/services/*Service.ts: why, names a group). Your "
-                        "evidence is kept: reply with finish_step carrying notes only, and evidence again only when "
-                        "what you read changes it")
-            # d12 of experiment 32: the plan said "that destroy body I have not read" of the controller its step 2 edits,
-            # and the line it skipped (`if @so.completed?`) made the fix unneeded. Once per step, read for the model.
-            unread = [p for p in edited(evidence) if p not in tracker.files_read | tracker.ranges_read]
-            if step.name == planner.PLAN_STEP.get(family) and not no_change and unread \
-                    and step.name not in tracker.edit_nudged:
-                tracker.edit_nudged.add(step.name)
-                tracker.kept_evidence[step.name] = evidence
-                tracker.owed_reads = [{"path": p} for p in unread][:OWED_READS]
-                return ("the plan edits files it has not read: " + ", ".join(unread) + "; they are read for you below. "
-                        "If what they hold changes the plan, rewrite it; else reply with finish_step carrying notes only")
-            if not any(path in evidence for path in tracker.files_read | tracker.ranges_read if not layout.is_test(path)):
-                return "cite a file you read outside the tests: the code the failing test exercises"
-        if not any(path in evidence for path in tracker.seen_paths):
+        return True
+
+    @staticmethod
+    def _dismissals_hold(finish):
+        step, args, evidence, tracker = finish.step, finish.args, finish.evidence, finish.tracker
+        if step.name not in READING_STEPS:
+            return True
+        # Run 409cf53b: search_repo listed purchase_order_line.rb and invoice_line.rb; the answer
+        # read neither and said so. Once per step, so a repeated finish does not end the run.
+        # A file is settled when it was read, or named in the notes (or, as before, in the evidence).
+        notes = args.get("notes") or ""
+        named = evidence + "\n" + notes
+        # A notes line that opens with a glob settles a group: the 43 services one search listed took 5,780
+        # characters of notes, a line each (trace fcbf202c). `*` stays inside its directory, so no
+        # "frontend/*" settles a tree.
+        groups = [re.compile(re.escape(head).replace(r"\*", "[^/]*"))
+                  for head in (line.split(":", 1)[0].strip() for line in notes.splitlines()) if "*" in head]
+        # Dismissed once: the 38 files locate named in its notes were all owed again in diagnose (trace b020f329).
+        tracker.dismissed.update(p for p in tracker.surfaced if p in named or any(g.fullmatch(p) for g in groups))
+        # A dismissal is a claim the harness can check: question_price_views (traces 27223ec6, 479251ae) named
+        # pos_order_line.rb in notes as "not price data" without reading it, and the file carries unit_price_cents.
+        # Dismissed unread and holding what the question names, the file stays owed; once per step, as below.
+        carrying = {p: term for p in sorted(tracker.dismissed - tracker.files_read)
+                    if (term := carries(p, tracker.instruction))}
+        if carrying and step.name not in tracker.carry_nudged:
+            tracker.carry_nudged.add(step.name)
+            tracker.dismissed.difference_update(carrying)
+            tracker.kept_evidence[step.name] = evidence
+            # d12 of experiment 32: told to read them with research over, the model had only finish_step to answer.
+            tracker.owed_reads = [{"path": p} for p in carrying][:OWED_READS]
+            return ("named in notes without being read, and their text carries what the question names: "
+                    + ", ".join(f"{p} ({term})" for p, term in carrying.items())
+                    + "; they are read for you below. Your evidence is kept: the next finish_step needs only notes, "
+                    "and evidence again only when what you read changes it")
+        return True
+
+    @staticmethod
+    def _listed_read(finish):
+        step, evidence, tracker = finish.step, finish.evidence, finish.tracker
+        if step.name not in READING_STEPS:
+            return True
+        missing = sorted(tracker.surfaced - tracker.files_read - tracker.ranges_read - tracker.dismissed)
+        if missing and step.name not in tracker.coverage_nudged:
+            tracker.coverage_nudged.add(step.name)
+            tracker.kept_evidence[step.name] = evidence
+            # The harness reads the first few itself (the loop seeds them right after this refusal): run b7162acf
+            # paid a round to read two files and then re-sent its whole plan (3,435 tokens, 20.6 s). A dependent
+            # the graph showed with its lines is read as that range.
+            tracker.owed_reads = [{"path": p, "start_line": r[0], "end_line": r[1]} if (r := tracker.surfaced_ranges.get(p))
+                                  else {"path": p} for p in missing if files.resolve(p) is not None][:OWED_READS]
+            read = (f"; the first {len(tracker.owed_reads)} are read for you below" if tracker.owed_reads else "")
+            # The whole list: a cut at 20 hid the rest, and the next finish was refused for them.
+            return ("search_repo or the graph listed files you neither read nor mention: " + ", ".join(missing)
+                    + read + "; read the rest or name each in notes with why it does not matter (a notes line "
+                    "that opens with a glob, as frontend/src/services/*Service.ts: why, names a group). Your "
+                    "evidence is kept: reply with finish_step carrying notes only, and evidence again only when "
+                    "what you read changes it")
+        return True
+
+    @staticmethod
+    def _edits_read(finish):
+        step, evidence, tracker = finish.step, finish.evidence, finish.tracker
+        if step.name not in READING_STEPS:
+            return True
+        # d12 of experiment 32: the plan said "that destroy body I have not read" of the controller its step 2 edits,
+        # and the line it skipped (`if @so.completed?`) made the fix unneeded. Once per step, read for the model.
+        unread = [p for p in edited(evidence) if p not in tracker.files_read | tracker.ranges_read]
+        if step.name == planner.PLAN_STEP.get(finish.family) and not finish.no_change and unread \
+                and step.name not in tracker.edit_nudged:
+            tracker.edit_nudged.add(step.name)
+            tracker.kept_evidence[step.name] = evidence
+            tracker.owed_reads = [{"path": p} for p in unread][:OWED_READS]
+            return ("the plan edits files it has not read: " + ", ".join(unread) + "; they are read for you below. "
+                    "If what they hold changes the plan, rewrite it; else reply with finish_step carrying notes only")
+        return True
+
+    @staticmethod
+    def _cites_code(finish):
+        step, evidence, tracker = finish.step, finish.evidence, finish.tracker
+        if step.name in READING_STEPS and not any(
+                path in evidence for path in tracker.files_read | tracker.ranges_read if not layout.is_test(path)):
+            return "cite a file you read outside the tests: the code the failing test exercises"
+        return True
+
+    @staticmethod
+    def _cites_shown(finish):
+        if not any(path in finish.evidence for path in finish.tracker.seen_paths):
             return ("evidence must cite a file the tools showed, exactly as shown "
                     "(a path you read or wrote, or file:line from the test output)")
+        return True
+
+    def _shaped(self, finish):
         # The gates (suite, rubocop, self_check, vitest, tsc, eslint, the render test and the review) are judged by the
         # harness's own gates step (Engine._run_gates) once fix closes; verify as a model step no longer exists.
-        verdict = self._report_shape(step, evidence, tracker, family, bool(no_change))
-        if verdict is not True:
-            return verdict
-        if not no_change:
-            for covered in (self._steps_named, self._steps_confirmed, self._asks_covered):
-                verdict = covered(step, evidence, tracker, family, plan)
-                if verdict is not True:
-                    return verdict
-        return self._scope_covered(step, evidence, tracker, family, plan)
+        return self._report_shape(finish.step, finish.evidence, finish.tracker, finish.family, bool(finish.no_change))
+
+    def _plan_covers(self, finish):
+        """What a plan owes the instruction: a file per step, a confirmed cause, every ask and every area. A finish that
+        writes nothing (no_change) owes only the areas."""
+        covered = () if finish.no_change else (self._steps_named, self._steps_confirmed, self._asks_covered)
+        for gate in (*covered, self._scope_covered):
+            verdict = gate(finish.step, finish.evidence, finish.tracker, finish.family, finish.plan)
+            if verdict is not True:
+                return verdict
+        return True
 
     def _gate_verdict(self, tracker, family):
         """What the gates say of the tree after the last write: "gates red" for a red suite of a code base the run
