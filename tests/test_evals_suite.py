@@ -23,7 +23,9 @@ EXCLUDED = (
 
 
 def harness_source() -> str:
-    return "\n".join(p.read_text() for p in [*(ROOT / "agentic_os_harness").rglob("*.py"), ROOT / "seed_prompts.py"])
+    # The profiles too: the ERP's wording (tool descriptions, prompts) lives there since 2026-11-22.
+    return "\n".join(p.read_text() for p in [*(ROOT / "agentic_os_harness").rglob("*.py"), ROOT / "seed_prompts.py",
+                                              *(ROOT / "profiles").glob("*.toml")])
 
 
 def names_of(task: dict) -> list[str]:

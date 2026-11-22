@@ -13,12 +13,6 @@ from agentic_os_harness.tools.format import ToolResult
 
 
 
-def listed(names) -> str:
-    """a, b and c."""
-    names = list(names)
-    return ", ".join(names[:-1]) + (" and " if names[:-1] else "") + names[-1] if names else "the repository"
-
-
 # The tools every project has, worded for any of them. A toolchain adds its own (the adapters' specs), and a profile's
 # [tools.<name>] table rewords what only its project knows: the ERP's wording is in profiles/erp.toml, as it was here.
 CORE = {
@@ -103,7 +97,7 @@ CORE = {
     "search_repo": {
         "fn": files.search_repo,
         "description": "List repository files containing the pattern (extended regex, as grep -E) - "
-                       f"each file once, not every match - under {listed(layout.dirs('search'))}. With path (a file or "
+                       f"each file once, not every match - under {layout.listed(layout.dirs('search'))}. With path (a file or "
                        "a directory anywhere in the repository: a build directory, a .env, a bundle) it answers with the "
                        "matching lines instead, as path:line and the text around each match: that is how a build "
                        "artifact or a minified file is searched.",
@@ -116,7 +110,7 @@ CORE = {
         "description": "Show a code graph node (a class, Owner#method, a file or file#Symbol) with every edge in and out "
                        "and the file:line of each neighbour. The first call for any class, method or symbol a task "
                        "names: it lists the files a text search cannot, and each one listed under "
-                       f"{listed(layout.dirs('source'))} is read or dismissed before the step finishes.",
+                       f"{layout.listed(layout.dirs('source'))} is read or dismissed before the step finishes.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
         "steps": {"locate", "diagnose", "impact"},
     },

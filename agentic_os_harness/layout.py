@@ -192,6 +192,12 @@ def path_pattern() -> str:
     return r"(?:[\w.-]+/)+[\w.-]+"
 
 
+def listed(names, last: str = "and") -> str:
+    """a, b and c."""
+    names = list(names)
+    return (", ".join(names[:-1]) + f" {last} " if names[:-1] else "") + names[-1] if names else "the repository"
+
+
 def dirs(kind: str) -> tuple:
     """The directories of one kind (source, search, listed) of every component, as the model names them."""
     return tuple(c.under(d) for c in components() for d in getattr(c, kind))

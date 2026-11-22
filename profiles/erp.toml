@@ -4,6 +4,8 @@
 [project]
 name = "erp"
 state = "var"
+# The prompts in the ERP's own words, tuned on its traces: seed_prompts.py pushes these, not the generic ones.
+prompts = "profiles/erp.prompts.toml"
 # Locale files are never owed a read: trace 619dbe42 seeded en.json and es.json and carried them for fourteen turns.
 skip = ["/locales/"]
 # The books, guides and gem READMEs the researcher indexes beside the code (gitignored).

@@ -199,3 +199,18 @@ def test_the_engine_gates_a_project_its_profile_alone_describes(tmp_path):
     assert said["first"] == [["run_suite", "run_lint", "run_types"], True], said
     assert said["second"] == [["run_suite", "run_lint", "run_types"],
                               "gates failed: lint: 1 new error in the files this run wrote: src/a.py:2:1 BAD two (X1)"], said
+
+
+def test_the_prompts_of_any_project_name_nothing_of_the_erp(monkeypatch):
+    import re
+    monkeypatch.setattr(cli, "load_env", lambda: None)
+    import seed_prompts
+    erp = re.compile(r"\b(?:api|frontend)/|\bRails\b|rubocop|vitest|eslint|\btsc\b|\bERP|Minitest|graph_schema|graph_permissions"
+                     r"|run_runner|self_check|run_tests|run_vitest")
+    assert {name: erp.findall(text) for name, text in seed_prompts.GENERIC.items() if erp.search(text)} == {}
+    # Every variable a generic prompt names is one prompts.variables fills.
+    from agentic_os_harness import prompts
+    named = {var for text in seed_prompts.GENERIC.values() for var in re.findall(r"\{\{(\w+)\}\}", text)}
+    monkeypatch.setenv("ERP_ROOT", "/somewhere")
+    assert named <= set(prompts.variables()), named - set(prompts.variables())
+    assert prompts.variables()["SOURCE_DIRS"] == "api/app, api/lib or frontend/src"

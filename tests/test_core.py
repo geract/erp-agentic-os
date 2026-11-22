@@ -17,6 +17,12 @@ from agentic_os_harness.engine.loop import Engine, TEXT_CALL
 from agentic_os_harness.memory import working
 
 
+def erp_prompt_source() -> str:
+    """The prompts the ERP reads: the source worded for any project and, over it, the ERP's own words."""
+    root = Path(__file__).resolve().parents[1]
+    return (root / "seed_prompts.py").read_text() + (root / "profiles" / "erp.prompts.toml").read_text()
+
+
 def fake_root() -> Path:
     root = Path(tempfile.mkdtemp())
     os.environ["ERP_ROOT"] = str(root)
@@ -1822,7 +1828,7 @@ def test_the_question_prompt_and_finish_step_agree_on_notes():
     # The reader gets the explanation and the gate gets the dismissed files. A reseed that sent them
     # back into the evidence, or a schema without the field the prompt names, undoes trace 2ab51d7e's fix.
     import re
-    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    src = erp_prompt_source()
     question = " ".join(re.search(r'"question": """(.*?)"""', src, re.S).group(1).split())
     parameters = registry.FINISH_STEP["function"]["parameters"]
     assert "notes" in parameters["properties"] and parameters["required"] == ["evidence"]
@@ -2406,7 +2412,7 @@ def test_research_ranks_passages_by_best_score_and_hands_the_writer_the_graph():
 def test_seeded_research_prompts_promise_the_keys_the_researcher_reads():
     import re
     from agentic_os_harness.research.agent import parse
-    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    src = erp_prompt_source()
 
     def example(name):
         return parse(re.search(name + r' = """(.*?)"""', src, re.S).group(1).splitlines()[-1])
@@ -2628,7 +2634,7 @@ def test_judge_and_review_prompts_answer_the_shape_the_parsers_read():
     import re
     from agentic_os_harness.research.agent import parse
     from evals import judge
-    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    src = erp_prompt_source()
 
     def example(name):
         return parse(re.search(name + r' = """(.*?)"""', src, re.S).group(1).splitlines()[-1])
@@ -5504,7 +5510,7 @@ def test_review_reads_the_neighbours_the_written_files_lean_on_and_names_the_thr
         "diffs, then context, then the whole files: the cut at BUNDLE_LIMIT drops the files first"
     import importlib.util
     spec = importlib.util.spec_from_file_location("seed_prompts", Path(__file__).resolve().parents[1] / "seed_prompts.py")
-    source = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    source = erp_prompt_source()
     for phrase in ("no control to leave it", "a limit or cap the user is not told about", "super_admin"):
         assert phrase in source, phrase
     assert spec is not None
@@ -6224,7 +6230,7 @@ def test_a_new_test_is_asked_only_where_no_existing_test_proves_the_change():
         assert "(new file)" in goals[family] and "already red" in goals[family], family
     for family in ("refactor", "delete"):
         assert "no new test" in goals[family] and "already red" not in goals[family], family
-    src = " ".join((Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text().split())
+    src = " ".join(erp_prompt_source().split())
     assert "a test you wrote must fail" not in src, "a test already red for the bug proves the change too"
     assert "already red for the change is that test" in src, "the system prompt states the same rule as the plan step"
 
@@ -6873,7 +6879,7 @@ def test_the_reviewer_reads_the_instruction_and_its_asks():
     # Run 9efb9538: the second pass held one new test, the reviewer read the asks against it, reported "asks (2) and
     # (3) are not delivered" and the run paused on a finding about files it was never shown.
     assert seen[1] == "## diff a.rb\n+x", "a second pass reads only what was written since: the asks are not judged on it"
-    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    src = erp_prompt_source()
     assert '"## instruction"' in src and '"asks": [' in src and "(ask N)" in planner.PLAN_REPORT
 
 
@@ -6972,7 +6978,7 @@ def test_the_reviewer_reads_the_methods_the_change_calls_in_a_neighbour_too_long
     assert "## context api/app/models/warehouse_location.rb (the methods the change calls)" in bundle, bundle[:400]
     assert "def full_path" in bundle and "def ancestors" in bundle, "full_path, and what full_path itself calls"
     assert "node = node.parent" in bundle and "def other_7" not in bundle
-    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    src = erp_prompt_source()
     for phrase in ("does not preload", "reads every tenant's rows"):
         assert phrase in src, phrase
 

@@ -248,7 +248,7 @@ class Engine(FinishGates, Tracking):
         after_build = planner.follows_build(instruction, resume)
         prior = resume if resume and (instruction == resume["instruction"] or revising or after_build is not None) else None
         try:
-            system = prompts.get("system", ERP_ROOT=layout.raw_root())
+            system = prompts.get("system")
             # classify waits ~3 s on its own process (trace 6486630e: 3.64 s, then recall 1.68 s, then the
             # session boot inside chat 1): recall, the boot and the graph check need no family, so they run under it.
             # understand() reads the instruction alone, so it runs beside classify instead of after it (6.7 s in series
@@ -390,7 +390,7 @@ class Engine(FinishGates, Tracking):
                 if step.name == "fix" and family in PROVEN_FAMILIES and tracker.rounds and not tracker.plan_trace \
                         and not prior and hasattr(self.llm, "restart") and planner.pending_items(plan):
                     seeded = self._fresh_build(history, tracker, plan)
-                    system = prompts.get("build", ERP_ROOT=layout.raw_root())
+                    system = prompts.get("build")
                     guidance = ("The lines the plan cites are read below: do not read them again. There is no search here."
                                 + (" The existing tests are read-only for a bug; the only new file you may create is a test."
                                    if family == "bug" else ""))
