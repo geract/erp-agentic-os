@@ -2,15 +2,13 @@ import contextvars
 import json
 import os
 import re
-import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
 
 import httpx
 from opentelemetry import trace
-from opentelemetry.trace import format_span_id, format_trace_id
+from opentelemetry.trace import format_trace_id
 from phoenix.otel import using_session
 
 from agentic_os_harness import layout, prompts, telemetry
@@ -22,16 +20,18 @@ from agentic_os_harness.engine.calls import (ATTR_CALL, ATTRIBUTE, HYBRID_CALL, 
                                              SPILLED, TAG_CALL, TEXT_CALL, json_object, prose_finish, repair_args,
                                              subject_of, text_calls)
 from agentic_os_harness.engine.gates import FinishGates, red_suites, refused, suite_of, unchecked_writes  # noqa: F401 - re-exported
+from agentic_os_harness.engine.commit import COMMIT_FILE_DIFF, CommitSteps  # noqa: F401 - re-exported
+from agentic_os_harness.engine.episode import Episodes
 from agentic_os_harness.engine.gatestep import PROVEN_FAMILIES, GateStep
+from agentic_os_harness.engine.report import Report
 from agentic_os_harness.engine.reproduce import SUITES, Reproduce
 from agentic_os_harness.engine.seeding import (FAILING_TESTS, LESSON_PATH, NAMED, PLAN_SEEDS, SEEDS, Seeding,  # noqa: F401 - re-exported
                                                seed_targets, subject_of_test)
 from agentic_os_harness.graph import local as graph_local  # noqa: F401 - the tests reach the graph through here
 from agentic_os_harness.engine.tracking import PATH_LINE, STAT_PATH, TEST_SUMMARY, WRITING_FAMILIES, Tracking
-from agentic_os_harness.memory import episodic, semantic, working
-from agentic_os_harness.reflect import hypothesis, postmortem
-from agentic_os_harness.research.agent import parse
-from agentic_os_harness.tools import files, git, registry
+from agentic_os_harness.memory import semantic, working
+from agentic_os_harness.reflect import hypothesis
+from agentic_os_harness.tools import files, registry
 
 # The backends, the finish gates and the tool tracking lived in this file until 2026-11-06, and what reads a call
 # written as text (engine/calls.py) until 2026-11-22; the tests and the evals still import them from here.
@@ -39,9 +39,6 @@ __all__ = ["CALL_RULE", "LLM", "PATH_LINE", "RESULT_LABEL", "STAT_PATH", "TEST_S
            "TAG_CALL", "TEXT_CALL", "ClaudeCLI", "Engine", "LLMError", "Router", "backend", "cli_prompt", "cut_fabricated",
            "refused", "result_line", "subject_of", "text_calls", "traced_chat", "unchecked_writes"]
 
-# What the commit grouping call reads of each file's diff: the unit and the message need the gist. Whole diffs and the
-# build's report were 7,129 new tokens of run ef572e63's last call, for two groups.
-COMMIT_FILE_DIFF = 600
 PLAN_WINDOW = 60  # lines of a read from start_line while a plan is written, when it names no end_line
 # Rounds of research before a bug's or an add's plan is written, unless the instruction says all/every. The plan's cost is
 # rounds times context: control run 66208fe5 and run fcde00df wrote the same plan after 12 rounds, and the files it
@@ -52,7 +49,7 @@ PLAN_ROUNDS = 5
 REBASE_STEPS: tuple[str, ...] = ()
 
 
-class Engine(FinishGates, Tracking, Seeding, Reproduce, GateStep):
+class Engine(FinishGates, Tracking, Seeding, Reproduce, GateStep, CommitSteps, Report, Episodes):
     defer_postmortem = False
     pending = None  # the thread closing the last deferred episode
 
@@ -616,174 +613,6 @@ class Engine(FinishGates, Tracking, Seeding, Reproduce, GateStep):
         self.on_event("step", f"<- {step.name} done")
         return "done"
 
-    def _run_report(self, step, plan, tracker) -> str:
-        """report, written by the harness: the approved plan's Goal and Prior art, its items with the line fix wrote
-        for each, the review and the plan's Discarded block. Run 80f36044's verify step wrote this with the model in
-        2 chats and 1,799 output tokens, after re-running rubocop by hand."""
-        plan_step = next((s for s in plan.steps if s.name == planner.PLAN_STEP.get(plan.family)), None)
-        plan_text = plan_step.evidence if plan_step else ""
-        build = next((s for s in plan.steps if s.name in planner.BUILD_STEPS), None)
-        done_lines: dict[int, str] = {}
-        for line in (build.evidence if build else "").splitlines():
-            match = planner.NUMBERED.match(line)
-            if match:
-                done_lines[int(match.group(1))] = line[match.end():].strip()  # the latest line for an item stands
-
-        def labelled(label: str) -> str:
-            return next((line.strip() for line in plan_text.splitlines() if f"**{label}:**" in line), "")
-        lines = [labelled("Goal") or f"**Goal:** {plan.instruction}", labelled("Prior art") or "**Prior art:** none"]
-        lines += [labelled("Risks")] if labelled("Risks") else []
-        counted = [i for i in plan.items if i.status != "gate"]
-        written = tracker.written | tracker.written_before
-        for item in counted:
-            what = done_lines.get(item.n)
-            if what:
-                # The model's line stands, with the files of the item it names but never wrote beside it: run
-                # b1a595b7's report said "unit_cost ahora sale como decimal" of a serializer git showed untouched.
-                claimed = [p for p in dict.fromkeys(re.sub(r":\d+$", "", m.group(0)).rstrip(".,;")
-                                                    for m in planner.PATHS.finditer(what))
-                           if p in item.targets + item.follows and p not in written and not layout.is_test(p)]
-                if claimed:
-                    what += f" [not written: {', '.join(claimed)}]"
-            tail = {"done": f" - done: {what}" if what else " - done", "deferred": f" - deferred: {item.reason}",
-                    "skipped": f" - skipped: {item.reason}"}.get(item.status, " - pending")
-            lines.append(f"{item.n}. {item.text}{tail}")
-        if not counted and build:
-            lines += [line for line in build.evidence.splitlines() if planner.NUMBERED.match(line)]
-        if os.environ.get("AGENT_REVIEW", "on") != "off":
-            found = tracker.review
-
-            def listed(findings) -> str:
-                return "".join(f"; [{f['category']}] {f['file']}:{f['line']} - {f['description']}" for f in findings)
-            stale = tracker.review_at != tracker.writes  # the last fix was never reviewed: the replans ran out before
-            lines.append(f"Review: unavailable ({tracker.review_error})" if found is None else
-                         f"Review: {len(tracker.review_sent)} finding(s) sent back to fix{listed(tracker.review_sent)}"
-                         + (f"; the fix after them was not reviewed again" if stale
-                            else f"; last pass {len(found)} finding(s){listed(found)}"))
-        unchecked = unchecked_writes(tracker)
-        if unchecked:
-            lines.append("Unchecked by the gates: " + ", ".join(unchecked))
-        if tracker.gates_outcome:
-            lines.append(f"Disputed by the build (notes `gates:`): {tracker.gates_outcome}")
-        discarded = next((k for k, line in enumerate(plan_text.splitlines()) if re.match(r"^\W*Discarded", line)), None)
-        if discarded is not None:
-            lines += [""] + plan_text.splitlines()[discarded:]
-        step.status, step.evidence = "done", "\n".join(lines).rstrip()
-        tracker.note_step_done()
-        self.on_event("step", f"<- {step.name} done")
-        return "done"
-
-    def _run_commit_review(self, step, history, tracker) -> str:
-        """review of the commit family, run by the harness: git_status and the diff of every file in scope into the
-        transcript, kept for the grouping call. Run 80f36044 spent 2 chats and $0.07 asking the model to make these calls."""
-        scope = sorted(tracker.commit_scope) or git.changed_paths()
-        if not scope:
-            return "nothing to commit: the working tree is clean"
-        tracker.commit_scope = set(scope)
-        runs = [("git_status", {})] + [("git_diff", {"path": path}) for path in scope]
-        results = self._dispatch_gates(runs, history, tracker, step.name)
-        for (name, args), result in zip(runs, results, strict=True):
-            if name == "git_diff" and result.ok:
-                tracker.commit_diffs[args["path"]] = result.content
-        step.status = "done"
-        step.evidence = "\n".join(f"{path}: {len(tracker.commit_diffs.get(path, '').splitlines())} diff lines" for path in scope)
-        tracker.note_step_done()
-        self.on_event("step", f"<- {step.name} done")
-        return "done"
-
-    def _run_commit(self, step, plan, history, tracker) -> str:
-        """commit, run by the harness: one call names the logical units and their messages (planner.commit_groups
-        checks every file lands in exactly one), then one git_commit per unit. The model's commit step of run 80f36044
-        took 3 rounds for the same three groups; a reply that fails the check is asked once more, then the units are
-        the code bases."""
-        scope = sorted(tracker.commit_scope or tracker.status_paths)
-        user = self._commit_context(scope, history, tracker.commit_diffs)
-        groups, error = None, ""
-        for _attempt in range(2):
-            message, _ = self.light.chat([{"role": "system", "content": prompts.get("commit-groups")},
-                                          {"role": "user", "content": user + (f"\n\nYour previous answer was rejected: "
-                                                                               f"{error}. Answer again." if error else "")}],
-                                         tools=None)
-            groups, error = planner.commit_groups(parse(message.get("content") or ""), scope)
-            if groups:
-                break
-            self.on_event("note", f"commit groups rejected: {error}")
-        if not groups:
-            goal = next((line.split("**Goal:**", 1)[1].strip() for line in history[0]["content"].splitlines()
-                         if "**Goal:**" in line), plan.instruction)
-            by_side: dict[str, list[str]] = {}
-            for path in scope:
-                by_side.setdefault(BudgetTracker.side_of(path) or "repo", []).append(path)
-            groups = [{"message": goal[:100], "paths": paths} for paths in by_side.values()]
-            self.on_event("note", f"commit groups: one per code base ({len(groups)})")
-        runs = [("git_commit", {"message": g["message"], "paths": g["paths"]}) for g in groups]
-        results = self._dispatch_gates(runs, history, tracker, step.name)
-        failed = next((r for r in results if not r.ok), None)
-        step.evidence = "\n".join(f"{r.content.splitlines()[0] if r.content else r.error} - {', '.join(args['paths'])}"
-                                  for (_, args), r in zip(runs, results, strict=True))
-        if failed is not None:
-            return f"git_commit failed: {failed.error}"
-        step.status = "done"
-        tracker.note_step_done()
-        self.on_event("step", f"<- {step.name} done")
-        return "done"
-
-    @staticmethod
-    def _commit_context(scope: list[str], history, diffs: dict[str, str]) -> str:
-        """What the grouping call reads: the files, what was asked, and the head of each diff, without the build's report."""
-        asked = history[0]["content"].split("\n\nand reported:", 1)[0]
-        shown = "\n".join(f"## diff {path}\n{text[:COMMIT_FILE_DIFF]}" for path, text in diffs.items())
-        return "Files to commit, each in exactly one group:\n" + "\n".join(scope) + "\n\nContext:\n" + asked + "\n\n" + shown
-
-    def _await_approval(self, instruction, family, plan, tracker, started, history, recalled, prior, approval, on_planned):
-        """The plan is written: record it as the planned episode, hand it to the caller and wait for the user's word.
-        Returns (answer, seconds waited, the planned episode or None); the wait is not the run's time. None: the run
-        ends as planned (--resume builds on), as it did when the plan and the build were two processes."""
-        trace_id = (prior or {}).get("trace_id") or format_trace_id(trace.get_current_span().get_span_context().trace_id)
-        if approval is None:
-            self.on_event("note", f"plan ready: nothing written; approve with --resume {trace_id[:8]}")
-            return None, 0.0, None
-        episode = self._episode(instruction, family, plan.steps, "awaiting approval", tracker, started, history,
-                                recalled=recalled, prior=prior, plan=plan)
-        self.wait()
-        if on_planned is not None:
-            on_planned(episode)
-        self.on_event("note", f"plan ready: waiting for approval of trace {trace_id[:8]} (ok, new words, or no); "
-                              f"--resume {trace_id[:8]} builds on if this process ends first")
-        waiting = time.monotonic()
-        answer = approval(trace_id)
-        waited = time.monotonic() - waiting
-        tracker.started += waited
-        self.on_event("note", "approved: building on in the same session" if answer == "ok"
-                      else "no approval: the run ends as planned" if answer is None else "plan revision requested")
-        return answer, waited, episode
-
-    def _run_branch(self, step, plan, history, tracker) -> str:
-        """branch, run by the harness: plan.branch from the current branch of every repository the commits will
-        touch. The model never names a branch; the (base, name) pairs are what publish opens the PR against."""
-        scope = tracker.commit_scope or tracker.status_paths
-        touched = sorted({found[0] for found in map(git.repo_for, scope) if found})
-        if not touched:
-            return "nothing to branch for: no changed file sits in a repository"
-        calls, results = [], []
-        for i, prefix in enumerate(touched):
-            result = git.git_branch(prefix, plan.branch)
-            self.on_event("tool", f"git_branch {prefix or '.'} {plan.branch} ok={result.ok} {result.error}".rstrip())
-            if not result.ok:
-                return f"git_branch failed in {prefix or 'the repository'}: {result.error}"
-            tracker.branches[prefix] = (result.content, plan.branch)
-            calls.append({"id": f"auto_branch_{i}", "type": "function",
-                          "function": {"name": "git_branch", "arguments": json.dumps({"repo": prefix, "name": plan.branch})}})
-            results.append({"role": "tool", "tool_call_id": f"auto_branch_{i}", "name": "git_branch", "subject": "",
-                            "content": f"{result.content} -> {plan.branch}"})
-        history.append({"role": "assistant", "content": "", "tool_calls": calls})
-        history.extend(results)
-        step.status = "done"
-        step.evidence = "\n".join(f"{prefix or '.'}: {base} -> {name}" for prefix, (base, name) in tracker.branches.items())
-        tracker.note_step_done()
-        self.on_event("step", f"<- {step.name} done")
-        return "done"
-
     @staticmethod
     def _owed_note(step, tracker, before: set) -> str:
         # The list of owed files arrived only with the refusal, after a whole finish_step had been
@@ -853,107 +682,5 @@ class Engine(FinishGates, Tracking, Seeding, Reproduce, GateStep):
             lines.append(hypothesis_line)
         return "".join("\n" + line for line in lines)
 
-    def _episode(self, instruction, family, steps, stop_reason, tracker, started, history, error="", recalled=(), prior=None,
-                 plan=None):
-        context = trace.get_current_span().get_span_context()
-        # The episode this run continues (run(): same instruction): its trace id, and its counts under this run's.
-        prior = prior or {}
-        items = plan.items if plan is not None else []
-        if stop_reason == "completed" and any(i.status == "pending" for i in items):
-            # Fix closed with items pending (the second finish goes through, gates._accept_finish): the build is
-            # not done, it is paused at them, never "stopped (completed)".
-            stop_reason = f"paused (items pending; {planner.items_line(plan)})"
-        episode = {
-            "trace_id": prior.get("trace_id") or format_trace_id(context.trace_id),
-            "span_id": format_span_id(context.span_id),
-            "instruction": instruction,
-            "family": family,
-            "steps": [asdict(step) for step in steps],
-            # The approved plan's items and the reading of the instruction travel with the episode: --resume
-            # continues at the pending items, and the report says which they are.
-            "items": [asdict(item) for item in items],
-            "understood": plan.understood if plan is not None else None,
-            "result": ("planned" if stop_reason == "awaiting approval"
-                       else "paused" if stop_reason.startswith("paused")
-                       else "success" if steps and all(s.status in ("done", "skipped") for s in steps)
-                       and not any(i.status == "pending" for i in items) else "stopped"),
-            "stop_reason": stop_reason,
-            "rounds": tracker.rounds + prior.get("rounds", 0),
-            "duration": round(time.monotonic() - started + prior.get("duration", 0), 1),
-            "error": error,
-            "replans": tracker.replans,
-            "rejections": list(tracker.rejections),
-            # What no gate exercised, kept from the build into the report of its commits: run ef572e63 closed with
-            # `Unchecked: none` having run neither the serializer on a real record nor the screen.
-            "unchecked": list(dict.fromkeys(
-                unchecked_writes(tracker) + [f"no test fails without {path}" for path in tracker.proof_survivors]
-                + ([planner.APP_NOT_RUN] if tracker.written else [])
-                + [f"the suite was already red before this run: {', '.join(s['predates'])}"
-                   for s in tracker.test_summaries if s.get("predates")] + list(prior.get("unchecked") or []))),
-            # Why a plan was not built (_tooling_missing): this run's only, so a later --resume does not repeat it.
-            "blocked": tracker.blocked,
-            "review": tracker.review,
-            "hypothesis": hypothesis.line(tracker),
-            # Which lessons guided the run: without it, whether recall helps is not in the record (101 episodes, 0 said).
-            "recalled": [r["source"] for r in recalled],
-            # Whether the graph was consulted, countable without re-reading the trace (18 episodes, 11 calls).
-            "graph_calls": tracker.graph_calls + prior.get("graph_calls", 0),
-            # What the printed report is built from (cli.render_answer): the files, and what each gate last said.
-            # The gates are this run's only: the plan's reproduce said "the suite is red" of errors the fix never touched.
-            "written": sorted(tracker.written | set(prior.get("written") or [])),
-            "created": sorted(tracker.created | set(prior.get("created") or [])),
-            # The commits the task made, in order: once they exist the Rollback line is a revert, not a checkout.
-            "commits": list(prior.get("commits") or []) + tracker.commit_shas,
-            "render_tested": tracker.render_tested,
-            "files_read": sorted(tracker.files_read | set(prior.get("files_read") or [])),
-            "ranges_read": sorted(tracker.ranges_read | set(prior.get("ranges_read") or [])),
-            "gates": dict(tracker.gates),
-            "trace": tracker.plan_trace + history,
-        }
-        # The postmortem is the run's last LLM call; deferred, it overlaps the eval's suite run
-        # (evals/run.py) instead of adding its 5.5 s to it. An interrupted run skips it anyway.
-        if self.defer_postmortem and stop_reason != "interrupted":
-            self.pending = threading.Thread(target=contextvars.copy_context().run,
-                                            args=(self._close_episode, episode, instruction, context, prior))
-            self.pending.start()
-        else:
-            self._close_episode(episode, instruction, context, prior)
-        return episode
-
-    def wait(self):
-        """Block until the deferred postmortem of the last run has recorded its episode."""
-        if self.pending is not None:
-            self.pending.join()
-            self.pending = None
-
-    def _close_episode(self, episode, instruction, context, prior=None):
-        stop_reason = episode["stop_reason"]
-        prior = prior or {}
-        # An interrupted run has no terminal left to wait on it: the postmortem is one more LLM call of up to 300 s.
-        # A run stopped at its plan has done nothing to learn from yet; the build it resumes into writes the lesson.
-        # Nor the commit family: its lesson is the build's, already written (run b7162acf: 9.6 s for "Nothing failed").
-        # Nor a success: its lesson restated the plan (run 80f36044: $0.045 and 14.2 s for "what worked: reusing …").
-        episode["lessons"] = ("" if stop_reason in ("interrupted", "awaiting approval") or episode.get("family") == "commit"
-                              or episode.get("result") == "success" else postmortem.lessons(self.light, episode))
-        # Counted after the postmortem, which is the run's last call: before it, the episode of trace
-        # 98fa6cf0 was 2,972 tokens short of its own spans.
-        light = self.light if self.light is not self.llm else None
-        # Plus the bill of the episode this run continues: the result line is the task's, plan and build together.
-        episode["tokens_in"] = self.llm.tokens_in + (light.tokens_in if light else 0) + prior.get("tokens_in", 0)
-        episode["tokens_cached"] = (sum(getattr(b, "tokens_cached", 0) for b in (self.llm, light) if b)
-                                    + prior.get("tokens_cached", 0))
-        episode["tokens_out"] = self.llm.tokens_out + (light.tokens_out if light else 0) + prior.get("tokens_out", 0)
-        costs = [getattr(b, "cost_usd", None) for b in (self.llm, light) if b] + [prior.get("cost_usd")]
-        known = [c for c in costs if c is not None]
-        episode["cost_usd"] = sum(known) if known else None
-        episodic.record(episode)
-        semantic.remember(episode["lessons"], f"trace:{episode['trace_id']}", instruction)
-        if episode["lessons"]:
-            try:
-                telemetry.client().spans.add_span_annotation(
-                    annotation_name="lessons", annotator_kind="LLM",
-                    span_id=format_span_id(context.span_id), explanation=episode["lessons"])
-            except Exception:  # the annotation decorates the trace; the jsonl line is the record
-                pass
         # No "episode recorded" note here: cli.closing_lines prints it beside the result line, and run dcc41ecc's log
         # carried this one before "answer ready" at the plan and twice at the end.
