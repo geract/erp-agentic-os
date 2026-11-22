@@ -5,7 +5,6 @@ import re
 import signal
 import sys
 import time
-from pathlib import Path
 
 from agentic_os_harness import layout
 from agentic_os_harness.tools.format import probe, psql_bin

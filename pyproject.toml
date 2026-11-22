@@ -1,7 +1,7 @@
 [project]
 name = "agentic-os-harness"
 version = "0.1.0"
-description = "External agent that develops the ERP API (Rails) and its React frontend: adds code, deletes it, hunts bugs"
+description = "External agent that develops a project described by a profile (the ERP: a Rails API and its React frontend): adds code, deletes it, hunts bugs"
 requires-python = ">=3.13"
 dependencies = [
     "arize-phoenix-client>=3.5",

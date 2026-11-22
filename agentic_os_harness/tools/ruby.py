@@ -147,7 +147,8 @@ BASES = {"ApplicationRecord": "model", "ApplicationJob": "job", "ApplicationCont
 
 def dump(script: str, target: str, root: str) -> list[dict]:
     """Records of one Ruby extractor over target, with files prefixed the way the model names them (api/...)."""
-    proc = subprocess.run([ruby_bin(), str(layout.HARNESS / "extract" / script), target], cwd=root, capture_output=True, text=True)
+    proc = subprocess.run([ruby_bin(), str(layout.HARNESS / "extract" / script), target], cwd=root,
+                          capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"{script} failed: {proc.stderr.strip()}")
     records = [json.loads(line) for line in proc.stdout.splitlines() if line]

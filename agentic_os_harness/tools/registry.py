@@ -81,7 +81,8 @@ CORE = {
     },
     "write_file": {
         "fn": files.write_file,
-        "description": "Create a new repository file. Existing files are changed with edit_file. Code that does not parse is rejected.",
+        "description": "Create a new repository file. Existing files are changed with edit_file. Code that does not "
+                       "parse is rejected.",
         "parameters": {"type": "object",
                        "properties": {"path": {"type": "string"},
                                       "content": {"type": "string"}},

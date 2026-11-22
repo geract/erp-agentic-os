@@ -27,6 +27,7 @@ It is a harness, not a chat wrapper. Each instruction is classified into a *task
 - [Reflection](#reflection)
 - [Telemetry and prompts](#telemetry-and-prompts)
 - [Evaluation](#evaluation)
+- [Profiles: working on another project](#profiles-working-on-another-project)
 - [Configuration reference](#configuration-reference)
 - [Generated data (`var/`)](#generated-data-var)
 - [Development](#development)
@@ -102,7 +103,7 @@ flowchart TD
 Key design points:
 
 - **Prompts live in Phoenix, not in code.** `prompts.get(name)` fetches the `production`-tagged version of `erp-<name>`. `seed_prompts.py` holds the source text and pushes it.
-- **Paths are always prefixed.** The model names every file from `ERP_ROOT` as `api/...` or `frontend/...`. `layout.py` translates them for each repository's own tooling.
+- **Paths are always prefixed.** The model names every file from the root (`AGENT_ROOT`, or `ERP_ROOT`) with its component's prefix: `api/...` or `frontend/...` for the ERP. `layout.py` knows the components from the profile and translates paths for each one's own tooling.
 - **`erp/` is one git repository** (since 2026-11-07; before it `api/` and `frontend/` were sibling repositories, and `layout.repos` still serves that layout: a prefix per repository, `""` for the root). One commit touches exactly one repository.
 - **The graph tracks the tree during a run.** Every successful write to a graphed file triggers an incremental refresh of `var/graph.json`, so `delete_file`, `graph_impact` and research see the code as the run left it.
 
@@ -113,7 +114,7 @@ Key design points:
 ```text
 agentic_os_harness/
   cli.py               entry point: one-shot run, REPL, --resume; loads .env; SIGHUP/SIGTERM → KeyboardInterrupt
-  layout.py            API_DIR / FRONTEND_DIR prefixes and path helpers (in_api, in_frontend, is_test, ...)
+  layout.py            the profile: components (prefix, adapter, source, tests), their checks, path helpers (component_of, is_test, ...)
   prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
   telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
   engine/
@@ -125,11 +126,12 @@ agentic_os_harness/
     budget.py          BudgetTracker: rounds, wall-clock, no-progress detection, gate state
     replan.py          red verify → back to fix, at most twice
   tools/
-    registry.py        tool specs (description, JSON schema, allowed steps), dispatch with tool spans
+    registry.py        core tool specs + each adapter's + the profile's wording; dispatch with tool spans
     files.py           read/edit/write with Prism and TypeScript parse gates, delete_file, remove_method, search
     format.py          ToolResult, output truncation, run_command with process-group kill, ruby_bin()
-    ruby.py            run_tests (Minitest), run_rubocop, self_check, orphaned test-worker reaper
-    node.py            run_vitest, run_tsc (errors in written files only), run_eslint
+    ruby.py            the Rails adapter: run_tests (Minitest), run_rubocop, self_check, run_runner, graph extractor, parse gate
+    node.py            the Node adapter: run_vitest, run_tsc (errors in written files only), run_eslint, graph extractor, parse gate
+    command.py         the adapter a profile describes by itself: checks as commands, read by regex or exit code
     git.py             git_status / git_diff / git_commit across the two repositories
   graph/
     build.py           builds the networkx code graph from the extractors; incremental refresh; impact()
@@ -170,6 +172,10 @@ evals/
   labels.py            closed label vocabularies and Phoenix annotation configs
   traces.py            annotates hand-launched runs in Phoenix from their spans
   episodes.py          aggregate report over var/episodes/episodes.jsonl
+profiles/
+  erp.toml             the ERP: its two components, its wording of the tools, its plan texts, preflight and eval settings
+  erp.prompts.toml     the ERP's prompts, as its traces tuned them
+  self.toml            this harness as a project (Python, pytest, ruff): the example of a profile with no adapter
 seed_prompts.py        source text of every prompt; pushes them to Phoenix
 scripts/
   collect_gem_docs.sh  copies the ERP's gem READMEs into corpus/ (see Known gaps)
@@ -713,12 +719,74 @@ This reports, from `episodes.jsonl`: stop reasons, families, the most common fin
 
 ---
 
+## Profiles: working on another project
+
+Everything the harness knows about *which* project it works on is in a profile, `profiles/<name>.toml`. The engine
+(the loop, the gates, the baselines, the proof) only asks the profile for its components and each component's checks.
+`AGENT_PROFILE` picks the profile (a name under `profiles/`, or the path of a `.toml`); the default is `erp`.
+
+A profile lists **components**. Each has a path prefix under the root, the directories of its code, its code
+suffixes, the patterns of its tests, and an **adapter**: the module under `agentic_os_harness/tools/` that knows its
+toolchain.
+
+| Adapter | Checks it brings | Also knows |
+|---|---|---|
+| `ruby` | `run_tests` (Minitest), `run_rubocop`, `self_check` when the profile names a `rules` script | Prism parse gate, graph extractor (classes, DSL, schema, permissions), `run_runner`, `graph_schema`, `remove_method` |
+| `node` | `run_vitest`, `run_tsc`, `run_eslint` | TypeScript parse gate, graph extractor, render gate for `views`, `owed_imports` |
+| `command` | whatever the profile lists under `[[component.check]]` | nothing else: no graph, no parse gate |
+
+A check has a **role** (`test`, `lint`, `typecheck`, `rules`); the gates branch on the role, never on the tool's name.
+With the `command` adapter a check is a command plus how to read it:
+
+```toml
+[[component]]
+name = "app"
+path = "."                      # the component is the root itself
+adapter = "command"
+source = ["src"]
+suffixes = [".py"]
+tests = ["tests/*"]
+comment = "#"                   # how its code comments (the corpus reads the why off those blocks)
+
+[[component.check]]
+name = "run_pytest"             # the tool the model calls
+role = "test"
+cmd = [".venv/bin/python", "-m", "pytest", "-q", "{paths}"]
+passed = '(\d+) passed'         # with no count regex, the exit code is the suite's verdict
+failed = '(\d+) failed'
+
+[[component.check]]
+name = "run_ruff"
+role = "lint"
+cmd = [".venv/bin/ruff", "check", "--output-format=concise", "{paths}"]
+finding = '^(?P<path>[^:\s]+):(?P<pos>\d+:\d+): (?P<rule>\S+) (?P<message>.*)$'
+```
+
+With `finding`, a linter is judged the way rubocop and eslint are: by what is **new** in the files the run wrote.
+Without it the gate has only red or green, and a project that already carries findings can never close it.
+
+What else a profile may say: `[tools.<name>] description` rewords a tool for the model; `[plan]` rewords the plan
+step's texts; `[[preflight]]` lists commands and files every run needs; `[evals]` holds the benchmark's settings;
+`[project]` names the state directory (`var/<name>` by default), the vector database (`vector_db`), the prompt file
+(`prompts`) and the order the tools are offered in (`tool_order`). `profiles/erp.toml` uses all of them;
+`profiles/self.toml` is the smallest working one.
+
+To add a project: write its profile, create its vector database (the `chunks` table carries no project: one database
+per profile), run `AGENT_PROFILE=<name> uv run python seed_prompts.py` to push the prompts as `<name>-…`, and run the
+harness with `AGENT_PROFILE=<name> AGENT_ROOT=/path/to/it`.
+
+Limits: one component per adapter (an adapter's tools carry no component in their names); a language without an
+extractor has no code graph, so its files are found by `search_repo` alone; in a profile whose component is the root,
+a path is recognised by having a directory in it, so a file at the top of the repository is not seen as a path in a plan.
+
+---
+
 ## Configuration reference
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ERP_ROOT` | — (required) | Directory holding `api/` and `frontend/` |
-| `API_DIR` / `FRONTEND_DIR` | `api` / `frontend` | Subdirectory names under `ERP_ROOT` |
+| `AGENT_PROFILE` | `erp` | The profile: a name under `profiles/` or the path of a `.toml` |
+| `AGENT_ROOT` | — (required; `ERP_ROOT` is still read) | Directory the profile's components sit under (the ERP: `api/` and `frontend/`) |
 | `AGENT_BACKEND` | `api` | `api` or `claude-cli` |
 | `AGENT_MODEL` | `opus` for claude-cli; required for api | Main model |
 | `AGENT_EFFORT` | `high` | Claude CLI effort for the main model |

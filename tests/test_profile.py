@@ -137,7 +137,11 @@ passed = '(\\d+) passed'
 name = "run_lint"
 role = "lint"
 unit = "error"
-cmd = ["sh", "-c", """for f in "$@"; do grep -n BAD "$f" | sed "s|^\\\\([0-9]*\\\\):.*# \\\\(.*\\\\)$|$f:\\\\1:1: X1 \\\\2|"; done; exit 1""", "lint", "{{paths}}"]
+cmd = [
+  "sh", "-c",
+  """for f in "$@"; do grep -n BAD "$f" | sed "s|^\\\\([0-9]*\\\\):.*# \\\\(.*\\\\)$|$f:\\\\1:1: X1 \\\\2|"; done; exit 1""",
+  "lint", "{{paths}}",
+]
 finding = '^(?P<path>[^:\\s]+):(?P<pos>\\d+:\\d+): (?P<rule>\\S+) (?P<message>.*)$'
 
 [[component.check]]
@@ -193,7 +197,8 @@ def test_the_engine_gates_a_project_its_profile_alone_describes(tmp_path):
     assert done.returncode == 0, done.stderr[-3000:]
     said = json.loads(done.stdout.splitlines()[-1])
     assert {"run_suite", "run_lint", "run_types"} <= set(said["tools"])
-    assert not {"run_tests", "run_vitest", "run_rubocop", "graph_schema", "self_check"} & set(said["tools"]), "the ERP's stay home"
+    assert not {"run_tests", "run_vitest", "run_rubocop", "graph_schema", "self_check"} & set(said["tools"]), \
+        "the ERP's stay home"
     assert (said["prefix"], said["state"], said["search"]) == ("other-", str(tmp_path / "state"), ["src"])
     # The finding the file carried before the run is not the run's: red tool, green gate.
     assert said["first"] == [["run_suite", "run_lint", "run_types"], True], said

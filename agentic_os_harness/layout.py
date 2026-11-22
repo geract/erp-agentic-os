@@ -226,24 +226,3 @@ def repos(root: Path) -> list[tuple[str, Path]]:
     if (root / ".git").exists():
         return [("", root)]
     return [(c.path, root / c.path) for c in components() if c.path and (root / c.path / ".git").exists()]
-
-
-# The ERP's two prefixes by name, for the callers that still ask which of the two a path is in.
-API_DIR = os.environ.get("API_DIR", "api")
-FRONTEND_DIR = os.environ.get("FRONTEND_DIR", "frontend")
-
-
-def in_api(path: str) -> bool:
-    return path.startswith(f"{API_DIR}/")
-
-
-def in_frontend(path: str) -> bool:
-    return path.startswith(f"{FRONTEND_DIR}/")
-
-
-def api_relative(path: str) -> str:
-    return path[len(API_DIR) + 1:] if in_api(path) else path
-
-
-def frontend_relative(path: str) -> str:
-    return path[len(FRONTEND_DIR) + 1:] if in_frontend(path) else path

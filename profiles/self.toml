@@ -1,0 +1,40 @@
+# The harness itself, as a project the harness can work on: Python, pytest and ruff. No adapter is written for it; the
+# `command` adapter reads each check below (tools/command.py). The example of a profile for another language:
+#
+#   AGENT_PROFILE=self AGENT_ROOT=/path/to/this/repo uv run agentic-os-harness "Question: ..."
+#
+# Its prompts are the generic ones (seed_prompts.py pushes them as self-<name>), its graph is empty (no extractor for
+# Python: files are found by search_repo alone), and its state is var/self/.
+[project]
+name = "self"
+description = "agentic-os-harness, an agent harness written in Python"
+
+[[component]]
+name = "harness"
+path = "."
+adapter = "command"
+summary = "Python 3.13, pytest, ruff"
+source = ["agentic_os_harness", "evals"]
+search = ["agentic_os_harness", "evals", "tests", "scripts"]
+suffixes = [".py"]
+tests = ["tests/*"]
+comment = "#"
+
+[[component.check]]
+name = "run_pytest"
+role = "test"
+label = "pytest"
+cmd = [".venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "{paths}"]
+passed = '(\d+) passed'
+failed = '(\d+) failed'
+errors = '(\d+) errors?'
+failing = '^FAILED (\S+?)::'
+timeout = 600
+
+[[component.check]]
+name = "run_ruff"
+role = "lint"
+label = "ruff"
+unit = "error"
+cmd = [".venv/bin/ruff", "check", "--no-cache", "--output-format=concise", "{paths}"]
+finding = '^(?P<path>[^:\s]+):(?P<pos>\d+:\d+): (?P<rule>\S+) (?P<message>.*)$'
