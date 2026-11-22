@@ -1,13 +1,12 @@
 import atexit
 import os
 import time
-from pathlib import Path
 
 import psycopg
 from openinference.instrumentation import Document, get_retriever_attributes
 from pgvector.psycopg import register_vector
 
-from agentic_os_harness import telemetry
+from agentic_os_harness import layout, telemetry
 
 # 384 dimensions, so the chunks table keeps its column; multilingual because the erp corpus mixes
 # Spanish and English (comments, seeds, i18n default :es).
@@ -15,12 +14,13 @@ MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 # fastembed's default batch of 256 pads to 512 tokens and costs ~3.3 GB of attention buffers per batch:
 # the guides reindex paged out at 8 GB. 8 measured +97 MB at the same texts/s.
 BATCH = 8
-BOOKS = Path(__file__).resolve().parents[2] / "corpus"
+BOOKS = layout.HARNESS / (layout.profile().project.get("corpus") or f"corpus/{layout.profile().name}")
 _model = None
 
 
 def dsn() -> str:
-    return os.environ.get("AGENT_VECTOR_DB", "dbname=agentic_os_harness")
+    # One database per project: the chunks table carries no project, so two profiles never share one.
+    return os.environ.get("AGENT_VECTOR_DB") or layout.profile().project.get("vector_db") or "dbname=agentic_os_harness"
 
 
 def model():
@@ -107,11 +107,12 @@ def reindex(root: str) -> dict[str, int]:
     guides = [c for p in sorted(BOOKS.rglob("*")) if p.suffix in (".md", ".rdoc")
               for c in corpus.markdown_chunks(p)] if BOOKS.is_dir() else []
     counts["guide"] = replace("guide", guides)
-    counts["rails_source"] = replace("rails_source", corpus.rails_source(root))
+    if any(c.adapter == "ruby" for c in layout.components()):
+        counts["rails_source"] = replace("rails_source", corpus.rails_source(root))
     return counts
 
 
 if __name__ == "__main__":
     from agentic_os_harness import cli
     cli.load_env()
-    print(reindex(os.environ["ERP_ROOT"]))
+    print(reindex(layout.raw_root()))

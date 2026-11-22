@@ -1,7 +1,8 @@
 import json
-from pathlib import Path
 
-EPISODES = Path(__file__).resolve().parents[2] / "var" / "episodes"
+from agentic_os_harness import layout
+
+EPISODES = layout.state() / "episodes"
 
 
 def record(episode: dict):

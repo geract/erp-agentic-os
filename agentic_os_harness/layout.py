@@ -116,6 +116,11 @@ def root() -> Path:
     return Path(raw_root()).resolve()
 
 
+def use_root(path: str):
+    """Point this process at another tree (the evals' worktree). Both names are set: either may be the one in use."""
+    os.environ["AGENT_ROOT"] = os.environ["ERP_ROOT"] = str(path)
+
+
 def state() -> Path:
     """Where the project's graph, episodes and approvals are kept: one directory per profile, so two never share a graph."""
     return HARNESS / (profile().project.get("state") or f"var/{profile().name}")

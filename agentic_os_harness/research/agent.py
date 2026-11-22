@@ -2,7 +2,7 @@ import json
 import re
 import time
 
-from agentic_os_harness import prompts
+from agentic_os_harness import layout, prompts
 from agentic_os_harness.graph import local
 from agentic_os_harness.research import index, web
 from agentic_os_harness.tools.format import ToolResult
@@ -37,7 +37,9 @@ def numbered(passages: list[dict]) -> str:
     return "\n\n".join(f"[{i}] ({p['kind']} {p['source']}) {p['content']}" for i, p in enumerate(passages, 1))
 
 
-KINDS = ("comment", "project_doc", "commit", "guide", "book", "rails_source", "lesson")
+# What the corpus holds, by kind. The framework's own source comments are indexed for a Rails component alone.
+KINDS = ("comment", "project_doc", "commit", "guide", "book",
+         *(("rails_source",) if any(c.adapter == "ruby" for c in layout.components()) else ()), "lesson")
 CORPUS_K = 8
 
 

@@ -28,6 +28,9 @@ TEST_CLASS = re.compile(r"^class (\w+)Test\b", re.M)
 DEF = re.compile(r"^(\s*)def (?:self\.)?(\w+[?!=]?)")
 
 
+COMMENT = "#"  # how its code comments: the corpus reads the why off those blocks
+
+
 def app() -> layout.Component:
     return layout.served("ruby")
 

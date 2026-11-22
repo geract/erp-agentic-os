@@ -3,7 +3,9 @@ import functools
 from phoenix.client import Client
 from phoenix.otel import register
 
-PROJECT = "erp-agentic-os"
+from agentic_os_harness import layout
+
+PROJECT = layout.profile().project.get("telemetry") or f"{layout.profile().name}-agentic-os"  # erp-agentic-os
 
 
 # Lazy: load_env() must have set PHOENIX_COLLECTOR_ENDPOINT before the first span or request.

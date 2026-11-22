@@ -6,6 +6,8 @@ name = "erp"
 state = "var"
 # Locale files are never owed a read: trace 619dbe42 seeded en.json and es.json and carried them for fourteen turns.
 skip = ["/locales/"]
+# The books, guides and gem READMEs the researcher indexes beside the code (gitignored).
+corpus = "corpus"
 # The order the model reads the tools in.
 tool_order = ["read_file", "git_status", "git_diff", "git_commit", "gh_pr_create", "edit_file", "write_file", "list_files", "search_repo", "run_tests", "run_runner", "run_vitest", "run_tsc", "run_eslint", "run_rubocop", "graph_query", "graph_impact", "graph_schema", "graph_permissions", "graph_overview", "graph_hubs", "search_corpus", "delete_file", "remove_method", "research", "self_check"]
 
@@ -26,6 +28,7 @@ schema = "db/schema.rb"
 # What a class is by its base, beside Rails's own: every controller inherits from Api::V1::BaseController, and
 # app/commands from ApplicationCommand.
 bases = { "Api::V1::BaseController" = "controller", "ApplicationCommand" = "command" }
+docs = ["AGENTS.md", "CLAUDE.md", "README.md", ".cursor/rules/*.mdc", "docs/**/*.md"]
 
 [[component]]
 name = "frontend"
@@ -39,6 +42,8 @@ tests = ["__tests__/*", "*/__tests__/*", "*.test.ts", "*.test.tsx"]
 views = "src/views"
 # A read of a file owes the modules it imports from src/store.
 owed_imports = "store"
+# The frontend README is the Ecme template's, not the ERP's (frontend/CLAUDE.md).
+docs = ["AGENTS.md", "CLAUDE.md", "IMPLEMENTATION_SUMMARY.md", "SHARED_COMPONENTS_MIGRATION.md", "TESTING_SETUP.md", ".cursor/rules/*.mdc", "docs/**/*.md"]
 
 # What the plan step is told, where the ERP's wording says more than its components do.
 [plan]

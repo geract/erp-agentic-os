@@ -11,11 +11,22 @@ RAILS_GEMS = ("actioncable", "actionmailbox", "actionmailer", "actionpack", "act
               "activejob", "activemodel", "activerecord", "activestorage", "activesupport", "railties")
 
 
-def comments(root: str, dirs: tuple[str, ...] = (f"{layout.API_DIR}/app", f"{layout.API_DIR}/lib")) -> list[dict]:
-    """Each contiguous comment block of the given dirs with the line of code it explains."""
+def commented(marker: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The source directories and the suffixes of the components whose code comments with `marker` (# or //): what a
+    toolchain's adapter says of its language, or a profile of a component it describes by itself (`comment`)."""
+    found = [c for c in layout.components()
+             if (c.options.get("comment") or getattr(layout.adapter(c), "COMMENT", "")) == marker]
+    return tuple(c.under(d) for c in found for d in c.source), tuple(dict.fromkeys(s for c in found for s in c.suffixes))
+
+
+def comments(root: str, dirs: tuple[str, ...] | None = None) -> list[dict]:
+    """Each contiguous # comment block of the given dirs with the line of code it explains; without dirs, of every
+    component that comments that way (the ERP's api/app and api/lib)."""
     out = []
-    for d in dirs:
-        for path in sorted((Path(root) / d).rglob("*.rb")):
+    found, suffixes = commented("#")
+    for d in found if dirs is None else dirs:
+        # Named dirs are a gem's (rails_source): Ruby, whatever the project's own components are.
+        for path in sorted(p for p in (Path(root) / d).rglob("*") if p.suffix in ((".rb",) if dirs is not None else suffixes)):
             rel = str(path.relative_to(root))
             block, start = [], 0
             for i, line in enumerate(path.read_text(errors="replace").splitlines() + [""], 1):
@@ -29,11 +40,13 @@ def comments(root: str, dirs: tuple[str, ...] = (f"{layout.API_DIR}/app", f"{lay
     return out
 
 
-def ts_comments(root: str, dirs: tuple[str, ...] = (f"{layout.FRONTEND_DIR}/src",)) -> list[dict]:
-    """The // and /* */ blocks of the frontend with the line of code they explain, shaped like comments()."""
+def ts_comments(root: str, dirs: tuple[str, ...] | None = None) -> list[dict]:
+    """The // and /* */ blocks of the components that comment that way (the ERP's frontend) with the line of code they
+    explain, shaped like comments()."""
     out = []
-    for d in dirs:
-        for path in sorted(p for p in (Path(root) / d).rglob("*") if p.suffix in (".ts", ".tsx")):
+    found, suffixes = commented("//")
+    for d in found if dirs is None else dirs:
+        for path in sorted(p for p in (Path(root) / d).rglob("*") if p.suffix in (suffixes or (".ts", ".tsx"))):
             rel = str(path.relative_to(root))
             block, start, inside = [], 0, False
             for i, line in enumerate(path.read_text(errors="replace").splitlines() + [""], 1):
@@ -56,7 +69,7 @@ def ts_comments(root: str, dirs: tuple[str, ...] = (f"{layout.FRONTEND_DIR}/src"
 
 def rails_source(root: str) -> list[dict]:
     """The why-comments of the Rails framework itself, at the version the app's Gemfile.lock pins."""
-    paths = subprocess.run(["bundle", "list", "--paths"], cwd=str(Path(root) / layout.API_DIR),
+    paths = subprocess.run(["bundle", "list", "--paths"], cwd=str(Path(root) / layout.served("ruby").path),
                            capture_output=True, text=True, check=True).stdout.split()
     gems = [Path(p) for p in paths if Path(p).name.rsplit("-", 1)[0] in RAILS_GEMS]
     return [{**c, "source": f"{gem.name}/{c['source']}"} for gem in gems for c in comments(str(gem), ("lib",))]
@@ -78,16 +91,15 @@ def sections(path: Path, label: str) -> list[dict]:
     return out
 
 
-# Each repository's own guidance, wherever its tools keep it: AGENTS.md and CLAUDE.md for agents, the Cursor
-# rules per area, the design docs. The frontend README is the Ecme template's, not the ERP's (frontend/CLAUDE.md).
-DOCS = {layout.API_DIR: ("AGENTS.md", "CLAUDE.md", "README.md", ".cursor/rules/*.mdc", "docs/**/*.md"),
-        layout.FRONTEND_DIR: ("AGENTS.md", "CLAUDE.md", "IMPLEMENTATION_SUMMARY.md", "SHARED_COMPONENTS_MIGRATION.md",
-                              "TESTING_SETUP.md", ".cursor/rules/*.mdc", "docs/**/*.md")}
+# Each component's own guidance, wherever its tools keep it: AGENTS.md and CLAUDE.md for agents, the design docs. A
+# profile lists a component's own (`docs`): the ERP adds its Cursor rules, and leaves out the frontend's README, which
+# is the Ecme template's (frontend/CLAUDE.md).
+DOCS = ("AGENTS.md", "CLAUDE.md", "README.md", "docs/**/*.md")
 
 
 def project_docs(root: str) -> list[dict]:
-    return [c for sub, patterns in DOCS.items() for pattern in patterns
-            for path in sorted((Path(root) / sub).glob(pattern)) if path.is_file()
+    return [c for component in layout.components() for pattern in component.options.get("docs") or DOCS
+            for path in sorted((Path(root) / component.path).glob(pattern)) if path.is_file()
             for c in markdown_chunks(path, str(path.relative_to(root)))]
 
 

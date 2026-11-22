@@ -7,7 +7,7 @@ import networkx as nx
 
 from agentic_os_harness import layout
 
-VAR = Path(__file__).resolve().parents[2] / "var"
+VAR = layout.state()  # the project's own directory under var/: two profiles never share a graph
 ASSOCIATIONS = ("has_many", "belongs_to", "has_one", "has_and_belongs_to_many")
 # before_validation :calculate_prices is a call the class makes on every save; without the edge the
 # method had 0 callers (ProductVariant#calculate_prices, ProductVariant#tax_breakdown on 2026-11-04).

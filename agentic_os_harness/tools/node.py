@@ -35,6 +35,9 @@ PATHS = {"type": "object", "properties": {"paths": {"type": "array", "items": {"
 FILE_KIND = "ts_file"  # a module is a graph node of its own: imports are file-to-file, and its symbols hang off it
 
 
+COMMENT = "//"  # how its code comments: the corpus reads the why off those blocks
+
+
 def app() -> layout.Component:
     return layout.served("node")
 

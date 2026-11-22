@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+from agentic_os_harness import layout
 from agentic_os_harness.tools.format import probe, psql_bin
 
 # A gate line that is not a verdict on green code: red counts, a runner that exited, a tool that never ran. Not a tool
@@ -17,7 +18,7 @@ NOT_GREEN = re.compile(r"(?:failures|errors)=[1-9](?![^\n]*; 0 new)|env exited \
                        r"not installed|No such file|command not found|timed out|the suite is red")
 
 # Where the user's word on a plan lands while the run waits for it (wait_for_approval): var/approvals/<trace8>.
-APPROVALS = Path(__file__).resolve().parents[1] / "var" / "approvals"
+APPROVALS = layout.state() / "approvals"
 YES = {"ok", "okay", "yes", "y", "si", "sí", "dale", "adelante", "implementa", "implementar", "go", "approve", "approved",
        "build", "procede", "va"}
 NO = {"no", "cancel", "cancela", "stop", "para", "alto"}
@@ -95,7 +96,6 @@ def _raise_interrupt(signum, frame):
 
 
 def load_env():
-    from agentic_os_harness import layout
     for key, value in layout.env_file().items():
         os.environ.setdefault(key, value)
 
@@ -111,7 +111,6 @@ def preflight() -> tuple[list[str], list[str]]:
     writes nothing there owes none of its gates. 21 of 373 recorded episodes died on one of these after the plan was
     read; run b1a595b7 wrote two vitest tests nobody could run."""
     import httpx
-    from agentic_os_harness import layout
     from agentic_os_harness.engine.backends import claude_bin
     problems, warnings = [], []
     if not os.access(claude_bin(), os.X_OK):
@@ -270,7 +269,6 @@ def rollback_text(episode: dict) -> str:
 
 
 def verify_text(episode: dict) -> str:
-    from agentic_os_harness import layout
     if episode.get("result") == "planned":
         return (layout.profile().tables.get("plan") or {}).get("verify") or (
             "after the build, the gates of what it writes: " + "; ".join(
