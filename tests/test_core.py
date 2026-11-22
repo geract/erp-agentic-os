@@ -2836,8 +2836,9 @@ def test_an_untouched_tree_reuses_the_suite_result_of_its_heads():
         ran.append(1)
         return ToolResult(True, "627 runs, 1 assertions, 0 failures, 0 errors\nSUMMARY runs=627 failures=0 errors=0")
 
-    real = (run.ruby.run_tests, run.SUITE_CACHE)
-    run.ruby.run_tests, run.SUITE_CACHE = fake_tests, Path(tempfile.mkdtemp()) / "suite-cache.json"
+    from agentic_os_harness.tools import ruby
+    real = (ruby.run_tests, run.SUITE_CACHE)
+    ruby.run_tests, run.SUITE_CACHE = fake_tests, Path(tempfile.mkdtemp()) / "suite-cache.json"
     try:
         first, second = run.suite_for(str(root), {}), run.suite_for(str(root), {})
         assert len(ran) == 1 and first.ok and second.content == first.content, (ran, second)
@@ -2845,12 +2846,12 @@ def test_an_untouched_tree_reuses_the_suite_result_of_its_heads():
         assert run.suite_for(str(root), {}).ok and len(ran) == 2, "a dirty tree always runs"
         subprocess.run(["git", "-C", str(api), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "two"],
                        check=True, capture_output=True)
-        run.ruby.run_tests = lambda paths=None: ToolResult(False, "", error="rails timed out", timed_out=True)
+        ruby.run_tests = lambda paths=None: ToolResult(False, "", error="rails timed out", timed_out=True)
         assert not run.suite_for(str(root), {}).ok, "a new HEAD is a new key"
-        run.ruby.run_tests = fake_tests
+        ruby.run_tests = fake_tests
         assert run.suite_for(str(root), {}).ok and len(ran) == 3, "a result without a summary is not kept"
     finally:
-        run.ruby.run_tests, run.SUITE_CACHE = real
+        ruby.run_tests, run.SUITE_CACHE = real
 
 
 def test_search_repo_results_are_tracked_as_surfaced_code_files():

@@ -55,6 +55,18 @@ test_advice = "A new test calls the unit whose behaviour changed, directly: a se
 fix_tools = "run_tsc, run_eslint, run_tests and run_vitest"
 verify = "after the build, the gates of what it writes: api/ suite, rubocop and self_check; frontend/ tsc and eslint, vitest where installed"
 
+# The benchmark (evals/): the commit every task was written against, the worktree the runs reset to it, and what the
+# runner asks of the machine before each task.
+[evals]
+base_sha = "179db8d1d0e70660774b807d28d5662ceb3f7f32"
+worktree_env = "ERP_EVAL"
+# A worker hung in a transaction blocks every later suite; a session left on a test database does too.
+orphans = "Rails test worker"
+sessions_db = "erp_backend_test"
+# The API tracks 33 files under coverage/ that every `rails test` rewrites: never the agent's change.
+noise = ["coverage/", "api/coverage/"]
+exclude = ":(exclude)coverage"
+
 # What every run needs before a token is spent: 21 of 373 recorded episodes died on one of these after the plan was read.
 [[preflight]]
 label = "postgres"

@@ -23,9 +23,11 @@ def status(root: str) -> list[str]:
     lines = []
     for prefix, repo in repos(root):
         out = subprocess.run(["git", "-C", str(repo), "status", "--short"], capture_output=True, text=True, check=True).stdout
-        # The erp API ignores /coverage/ but still tracks 33 files there, and every `rails test` rewrites them.
+        # The erp API ignores /coverage/ but still tracks 33 files there, and every `rails test` rewrites them: what the
+        # profile lists as noise is never a change.
+        noise = tuple((layout.profile().tables.get("evals") or {}).get("noise") or ())
         lines += [f"{line[:3]}{prefix}/{line[3:]}" if prefix else line
-                  for line in out.splitlines() if not line[3:].startswith(("coverage/", f"{layout.API_DIR}/coverage/"))]
+                  for line in out.splitlines() if not (noise and line[3:].startswith(noise))]
     return lines
 
 

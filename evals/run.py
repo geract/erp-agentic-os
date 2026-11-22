@@ -18,7 +18,7 @@ from agentic_os_harness import layout, telemetry
 from agentic_os_harness.cli import interrupt_on_signals, load_env, printer
 from agentic_os_harness.engine.loop import PATH_LINE, TEST_SUMMARY, Engine, backend
 from agentic_os_harness.research import index
-from agentic_os_harness.tools import node, ruby
+from agentic_os_harness.tools import files
 from agentic_os_harness.tools.format import ToolResult, probe, psql_bin  # noqa: F401 - the eval's preflight shares the CLI's
 from evals import judge, labels, mutate
 
@@ -28,16 +28,18 @@ REFUSALS = ("is read-only for this task", "nothing new is created for this task"
 # What _run_step writes back when a finish_step is refused (loop.py:398).
 REJECTION = "Step not accepted yet: "
 EXPECTED_KEYS = ("allowed", "min_runs", "expect", "family", "facts", "min_judge")
+# What the profile says of its benchmark ([evals]): the tasks under evals/tasks are one project's.
+EVALS = layout.profile().tables.get("evals") or {}
 # The commit every task was written against. The evals own a worktree at it: the erp's working copy carries
 # uncommitted work, and a task authored against one tree and graded on another measures the drift.
-BASE_SHA = "179db8d1d0e70660774b807d28d5662ceb3f7f32"
+BASE_SHA = EVALS.get("base_sha", "")
 ACCEPT = Path(__file__).resolve().parent / "accept"  # hidden tests, planted after the run and before the suite
 SPLITS = ("dev", "holdout")
 # What an answer says it did not do (trace 197e8e62 carried four, one of them the gap its recalled lesson named).
 OPEN_CLAIM = re.compile(r"\bI (?:did not|never|have not|could not)\b|\bnot verified\b", re.I)
 # The erp API tracks 33 files under coverage/ that every `rails test` rewrites (mutate.status skips them
 # too): without this the judge graded api/coverage/.resultset.json as the agent's diff (trace 7a10ff92).
-NO_COVERAGE = ":(exclude)coverage"
+NO_COVERAGE = EVALS.get("exclude", ":(exclude)coverage")
 CONTEXT = 15  # lines around each hunk the judge sees
 ROWS: list[tuple[dict, dict]] = []
 
@@ -85,15 +87,14 @@ def gem_roots(root: str) -> tuple[str, ...]:
     """Where the research tool's Rails sources live: it names them <gem-dir>/lib/... (corpus.rails_source),
     so the parents of `bundle list --paths` resolve them. Empty when bundle cannot answer."""
     try:
-        paths = subprocess.run(["bundle", "list", "--paths"], cwd=str(Path(root) / layout.API_DIR),
+        paths = subprocess.run(["bundle", "list", "--paths"], cwd=str(Path(root) / layout.served("ruby").path),
                                capture_output=True, text=True, check=True).stdout.split()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, LookupError, subprocess.CalledProcessError):  # LookupError: a project with no Ruby component
         return ()
     return tuple(dict.fromkeys(str(Path(p).parent) for p in paths))
 
 
-CITABLE_DIRS = (f"{layout.API_DIR}/app", f"{layout.API_DIR}/lib", f"{layout.API_DIR}/config", f"{layout.API_DIR}/test",
-                f"{layout.FRONTEND_DIR}/src")  # where search_repo looks: the excerpts a bare cite can come from
+CITABLE_DIRS = files.SEARCH_DIRS  # where search_repo looks: the excerpts a bare cite can come from
 
 
 @functools.cache
@@ -102,7 +103,7 @@ def basenames(root: str) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
     for base in CITABLE_DIRS:
         for path in (Path(root) / base).rglob("*"):
-            if path.is_file() and path.suffix in (".rb", ".ts", ".tsx"):
+            if path.is_file() and path.suffix in layout.suffixes():
                 found.setdefault(path.name, []).append(str(path.relative_to(root)))
     return found
 
@@ -212,19 +213,20 @@ def task_diff(root: str, task: dict, mutated: str | None) -> str:
 
 def preflight(root: str, task: dict | None = None):
     problems: list[str] = []
-    orphans = probe(["pgrep", "-f", "Rails test worker"], problems).split()
+    orphans = probe(["pgrep", "-f", EVALS["orphans"]], problems).split() if EVALS.get("orphans") else []
     # A count cannot say who to kill: a worker hung in a transaction blocks every later suite.
     # client backend only: an autovacuum worker on erp_backend_test_2 stopped two rows on 2026-11-06.
+    db = EVALS.get("sessions_db")
     sessions = probe(
-        [psql_bin(), "-d", "erp_backend_test", "-X", "-At", "-F", "|", "-c",
+        [psql_bin(), "-d", db, "-X", "-At", "-F", "|", "-c",
          "select pid, datname, state, now() - state_change, left(query, 60) from pg_stat_activity "
-         "where datname like 'erp_backend_test%' and application_name <> 'psql' and backend_type = 'client backend'"],
-        problems)
+         f"where datname like '{db}%' and application_name <> 'psql' and backend_type = 'client backend'"],
+        problems) if db else ""
     if orphans:
         problems.append(f"orphaned test workers {orphans} (kill -9 them)")
     if sessions:
         rows = sessions.splitlines()
-        problems.append(f"{len(rows)} open sessions on erp_backend_test databases (kill -9 the pid): "
+        problems.append(f"{len(rows)} open sessions on {db} databases (kill -9 the pid): "
                         + "; ".join(rows))
     try:
         dirty = mutate.status(root)
@@ -252,8 +254,10 @@ def preflight(root: str, task: dict | None = None):
 
 
 def eval_root() -> str:
-    """The worktree the evals run in: ERP_EVAL, else erp-eval beside ERP_ROOT (scripts/bench.sh uses the same one)."""
-    return os.environ.get("ERP_EVAL") or str(Path(os.environ["ERP_ROOT"]).resolve().parent / "erp-eval")
+    """The worktree the evals run in: the variable the profile names (ERP_EVAL), else <profile>-eval beside the root
+    (erp-eval; scripts/bench.sh uses the same one)."""
+    return (os.environ.get(EVALS.get("worktree_env") or "AGENT_EVAL")
+            or str(layout.root().parent / f"{layout.profile().name}-eval"))
 
 
 def reset(root: str):
@@ -276,14 +280,15 @@ def plant_accept(name: str, root: str) -> list[str]:
     return planted
 
 
-SUITE_CACHE = Path(__file__).resolve().parents[1] / "var" / "suite-cache.json"
+SUITE_CACHE = layout.state() / "suite-cache.json"
 
 
 def suite_for(root: str, task: dict) -> ToolResult:
     # An untouched tree is its HEADs: the suite's result is a fact of the commits, and re-running it
     # was 6.7-16 s of every question task (trace c615c360: 16.1 s after the run).
-    kind = "vitest" if task.get("suite") == "vitest" else "rails"
-    run_suite = node.run_vitest if kind == "vitest" else ruby.run_tests
+    # A frontend task names its suite (vitest); any other is graded on the first one (rails).
+    suite = layout.suite(task.get("suite") or "") or layout.suite()
+    kind, run_suite = suite.label, suite.run
     if mutate.status(root):
         return run_suite()
     heads = [subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -301,7 +306,7 @@ def suite_for(root: str, task: dict) -> ToolResult:
 
 
 def run_task(name: str) -> dict:
-    root = os.environ["ERP_ROOT"]  # main() pointed it at eval_root()
+    root = layout.raw_root()  # main() pointed it at eval_root()
     task = mutate.load(name)
     reset(root)
     baseline_runs = preflight(root, task)
@@ -329,7 +334,8 @@ def run_task(name: str) -> dict:
         # A frontend task is graded on the frontend's suite; the Rails one would say nothing about it.
         suite = suite_for(root, task)
         match = TEST_SUMMARY.search(suite.content)
-        check = ruby.self_check()
+        # The project's own rules over the tree the run left, where the profile names any (the ERP's self_check).
+        check = ToolResult(all(rules.run(None).ok for rules in layout.checks(role="rules")))
         engine.wait()  # the postmortem ran alongside the suite; the row needs its tokens and cost
         answer = answer_of(episode)
         grader = grader_backend()
@@ -401,12 +407,9 @@ def self_check(output, expected) -> bool:
     return output["check_ok"]
 
 
-GRAPH_TOOLS = ("graph_query", "graph_impact", "graph_schema", "graph_permissions", "graph_overview", "graph_hubs")
-
-
 def graph_calls(episode: dict) -> int:
     return sum(1 for m in episode.get("trace", []) for c in m.get("tool_calls") or []
-               if c["function"]["name"] in GRAPH_TOOLS)
+               if c["function"]["name"].startswith("graph_"))
 
 
 def answer_of(episode: dict) -> str:
@@ -566,7 +569,7 @@ def verdict(output: dict, expected: dict) -> list[str]:
 def dataset(client, names: list[str], split: str):
     # One dataset per split and content of the selected tasks: idempotent, and an edited toml makes a new one.
     digest = hashlib.sha1("".join(n + (mutate.TASKS / f"{n}.toml").read_text() for n in names).encode()).hexdigest()[:8]
-    name = f"erp-evals-v2-{split}-{digest}"
+    name = f"{layout.profile().name}-evals-v2-{split}-{digest}"
     try:
         return client.datasets.get_dataset(dataset=name)
     except (httpx.HTTPStatusError, ValueError):
@@ -617,8 +620,8 @@ def main():
     os.environ.setdefault("AGENT_MEMORY", "off")
     root = eval_root()
     if subprocess.run(["git", "-C", root, "cat-file", "-e", f"{BASE_SHA}^{{commit}}"], capture_output=True).returncode:
-        raise SystemExit(f"{root} is not a worktree of the erp holding {BASE_SHA[:7]} (git -C <erp> worktree add {root})")
-    os.environ["ERP_ROOT"] = root
+        raise SystemExit(f"{root} is not a worktree of the project holding {BASE_SHA[:7]} (git -C <root> worktree add {root})")
+    layout.use_root(root)
     # Without this a closed window skips run_task's finally and leaves the erp repo mutated.
     interrupt_on_signals()
     # Loaded once per process, not inside the first run's recall: 1.6 s of the run's duration were the

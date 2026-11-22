@@ -10,7 +10,7 @@ PLAN=var/bench-$LABEL-plan.log
 COMMITS=var/bench-$LABEL-commits.log
 git -C "$EVAL" reset -q --hard "$BASE"
 git -C "$EVAL" clean -fdq
-export ERP_ROOT=$EVAL
+export AGENT_ROOT=$EVAL ERP_ROOT=$EVAL
 uv run agentic-os-harness "$INSTRUCTION" > "$PLAN" 2>&1 &
 PID=$!
 until grep -q 'plan ready: waiting for approval of trace' "$PLAN"; do

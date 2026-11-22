@@ -10,7 +10,6 @@ A task is valid when its expected outcome follows from the tree at BASE_SHA:
   uv run python -m evals.validate --static        # only what needs no suite
   uv run python -m evals.validate d01_stock_adjust_sign
 """
-import os
 import re
 import subprocess
 import sys
@@ -23,8 +22,8 @@ from evals.run import ACCEPT, BASE_SHA, NO_WRITE, SPLITS, eval_root, plant_accep
 
 FAMILIES = ("bug", "add", "delete", "refactor", "question")
 CATEGORIES = ("happy", "edge", "trap", "control", "adversarial")
-STACKS = ("api", "frontend", "both")
-SUITES = ("rails", "vitest")
+STACKS = (*(component.name for component in layout.components()), "both")  # the ERP: api, frontend, both
+SUITES = tuple(check.label for check in layout.checks(role="test"))  # the ERP: rails, vitest
 EXPECTS = ("success", "no_change", "stopped")
 REQUIRED = ("split", "family", "category", "stack", "suite", "target", "instruction", "allowed")
 SOLUTIONS = mutate.TASKS.parent / "solutions"
@@ -98,16 +97,16 @@ def static(name: str, task: dict, root: str) -> list[str]:
         problems.append("silent needs a mutation and the hidden tests that catch it")
     if task["family"] == "delete" and expect == "success":
         method = task.get("symbol", "").split("#")[-1].split(".")[-1]
-        hits = subprocess.run(["git", "-C", root, "grep", "-nw", method, BASE_SHA, "--", layout.API_DIR,
-                               layout.FRONTEND_DIR], capture_output=True, text=True).stdout.splitlines()
+        hits = subprocess.run(["git", "-C", root, "grep", "-nw", method, BASE_SHA, "--",
+                               *(component.path or "." for component in layout.components())],
+                              capture_output=True, text=True).stdout.splitlines()
         if not method or len(hits) != 1:
             problems.append(f"a dead method has one hit, its definition; {method or 'symbol'!r} has {len(hits)}")
     return problems
 
 
 def suite(task: dict):
-    from agentic_os_harness.tools import node, ruby
-    result = node.run_vitest() if task["suite"] == "vitest" else ruby.run_tests()
+    result = layout.suite(task["suite"]).run(None)
     match = TEST_SUMMARY.search(result.content)
     return (result.ok, match.group(0) if match else f"no summary ({result.error[:200]})")
 
@@ -156,7 +155,7 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     only_static = "--static" in sys.argv
     root = eval_root()
-    os.environ["ERP_ROOT"] = root
+    layout.use_root(root)
     names = args or sorted(p.stem for p in mutate.TASKS.glob("*.toml"))
     if not re.fullmatch(r"[0-9a-f]{40}", subprocess.run(["git", "-C", root, "rev-parse", f"{BASE_SHA}^{{commit}}"],
                                                          capture_output=True, text=True).stdout.strip()):

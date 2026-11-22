@@ -7,7 +7,6 @@ grade the bench, and live here so that nothing about the task reaches the harnes
 """
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
@@ -93,8 +92,8 @@ def main():
     commits = run_git(args.repo, "rev-list", "--count", f"{args.base}..{head}").strip()
     changed = run_git(args.repo, "diff", "--name-only", args.base, head).split()
     dirty = [line for line in run_git(args.repo, "status", "--short").splitlines() if "coverage/" not in line]
-    os.environ["ERP_ROOT"] = args.repo
     from agentic_os_harness import cli, layout
+    layout.use_root(args.repo)
     cli.load_env()
     from agentic_os_harness.engine import proof
     production = [path for path in changed if not layout.is_test(path)]
