@@ -18,6 +18,9 @@ from agentic_os_harness.engine import planner, proof, replan
 from agentic_os_harness.engine.backends import (CALL_RULE, LLM, RESULT_LABEL, ClaudeCLI, LLMError, Router, backend,
                                                 cli_prompt, cut_fabricated, result_line, traced_chat)
 from agentic_os_harness.engine.budget import ROUNDS_PER_ITEM, BudgetTracker
+from agentic_os_harness.engine.calls import (ATTR_CALL, ATTRIBUTE, HYBRID_CALL, PARAMETER, PROSE_ANSWER,  # noqa: F401 - re-exported
+                                             SPILLED, TAG_CALL, TEXT_CALL, json_object, prose_finish, repair_args,
+                                             subject_of, text_calls)
 from agentic_os_harness.engine.baseline import FINDING_ROLES
 from agentic_os_harness.engine.gates import FinishGates, red_suites, refused, suite_of, unchecked_writes  # noqa: F401 - re-exported
 from agentic_os_harness.graph import local as graph_local
@@ -27,34 +30,18 @@ from agentic_os_harness.reflect import hypothesis, postmortem
 from agentic_os_harness.research.agent import parse
 from agentic_os_harness.tools import files, git, registry
 
-# The backends, the finish gates and the tool tracking lived in this file until 2026-11-06; the tests and
-# the evals still import them from here.
+# The backends, the finish gates and the tool tracking lived in this file until 2026-11-06, and what reads a call
+# written as text (engine/calls.py) until 2026-11-22; the tests and the evals still import them from here.
 __all__ = ["CALL_RULE", "LLM", "PATH_LINE", "RESULT_LABEL", "STAT_PATH", "TEST_SUMMARY",
            "TAG_CALL", "TEXT_CALL", "ClaudeCLI", "Engine", "LLMError", "Router", "backend", "cli_prompt", "cut_fabricated",
            "refused", "result_line", "subject_of", "text_calls", "traced_chat", "unchecked_writes"]
 
 # The line a lesson cites travels with the path: `jsonApi.ts:676-681` seeds the window that holds 676, not 1-100.
 LESSON_PATH = re.compile(rf"\b({layout.path_pattern()}\.\w+)(?::(\d+))?")
-# Llama sometimes writes the call as text instead of a structured tool_call.
-TEXT_CALL = re.compile(r"<function=(\w+)>?(\{.*?\})>?</function>", re.DOTALL)
-# A reply with no call this long, in a step whose evidence is prose, is the evidence: trace ae0fdf38 R6 (4,581
-# characters of answer) and 3a54c670 R12/R15 each paid a round for the nudge and then sent the same text as finish_step.
-PROSE_ANSWER = 400
 # What a question names that the graph may hold: a constant (TenantScoped, Accounting::PostInvoice), optionally with
 # its method (Product.recent, Product#recent), and repository paths. Resolved against the graph before round 1.
 NAMED = re.compile(rf"\b[A-Z]\w+(?:::[A-Z]\w+)*(?:[#.]\w+[?!]?)?|\b{layout.path_pattern()}\.\w+")
 SEEDS = 4  # nodes seeded at most: more is a map, not a question
-
-
-def prose_finish(step, family: str, content: str) -> list | None:
-    """The finish_step call a long prose reply stands for, in the plan step of a writing family and in a
-    question's locate; None when the reply is short or carries a broken call (the nudge then says which)."""
-    if "<function=" in content or len(content) < PROSE_ANSWER:
-        return None
-    if step.name != planner.PLAN_STEP.get(family) and (family, step.name) != ("question", "locate"):
-        return None
-    return [{"id": "text_0", "type": "function",
-             "function": {"name": "finish_step", "arguments": json.dumps({"evidence": content})}}]
 
 
 def seed_targets(instruction: str, graph) -> list[tuple[str, str]]:
@@ -87,8 +74,6 @@ PLAN_WINDOW = 60  # lines of a read from start_line while a plan is written, whe
 # rounds times context: control run 66208fe5 and run fcde00df wrote the same plan after 12 rounds, and the files it
 # rests on were all read by round 6 (run fcde00df: $0.38, 372,220 cached).
 PLAN_ROUNDS = 5
-# The model sometimes closes a string argument late: {"path": "a.rb\",\"start_line\":120}. Run e6ff15da lost two rounds.
-SPILLED = re.compile(r'^(.*?)","(\w+)":(.*)$', re.S)
 PLAN_SEEDS = 12  # files of the approved plan read before the build's first reply; a plan past that reads as it goes
 # The live CLI session can be rebased on the compacted transcript before a step (ClaudeCLI.rebase). No step asks for it
 # now: in run 80f36044 the replay cost 23.4k cache-write tokens and three re-reads, more than the cache reads it saved.
@@ -104,87 +89,6 @@ def subject_of_test(test: str, graph) -> str | None:
     if subject is None or target is None or not target.is_file():
         return None
     return subject(test, target.read_text(errors="replace"), graph)
-
-
-# Sonnet on the claude CLI (no native tools) falls back to its own syntax: <invoke name="x"><parameter name="k">v
-# </parameter></invoke>, or <function=x> with the same <parameter> tags. Trace 0d3684f7 wrote 8 of its 28 rounds
-# that way; none was executed, each was answered with a nudge and re-read 34-69k cached tokens.
-TAG_CALL = re.compile(r'<(?:invoke name="|function=)(\w+)"?>(.*?)</(?:invoke|function)>', re.DOTALL)
-PARAMETER = re.compile(r'<parameter name="(\w+)">(.*?)</parameter>', re.DOTALL)
-# And the cross of both: `<function=finish_step{"evidence":"…"</parameter><parameter name="notes">…</parameter></function>`
-# (round 7 of the same trace, a 4,524-character diagnosis written twice).
-HYBRID_CALL = re.compile(r'<function=(\w+)\{"(\w+)":\s*"(.*?)"?\s*</parameter>(.*?)</(?:invoke|function)>', re.DOTALL)
-# And as an XML tag with attributes: `<function=read_file path="api/x.rb" start_line="170"></function>` (trace 27223ec6
-# wrote fifteen calls that way in one round; none was executed).
-ATTR_CALL = re.compile(r'<function=(\w+)((?:\s+\w+="(?:[^"\\]|\\.)*")+)\s*>\s*</function>')
-ATTRIBUTE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
-
-
-def text_calls(content: str) -> list[tuple[str, str]]:
-    """(name, json arguments) of every call written as text, in either syntax the model uses."""
-    calls = TEXT_CALL.findall(content)
-    if calls:
-        return calls
-    # d06 of experiment 32 wrote the arguments as a JSON object inside the tag: no <parameter> to find, and list_files
-    # ran four times with no path before the run stopped for lack of evidence.
-    tagged = [(name, PARAMETER.findall(body) or list(json_object(body).items())) for name, body in TAG_CALL.findall(content)]
-    for name, key, value, body in HYBRID_CALL.findall(content):
-        try:
-            value = json.loads(f'"{value}"')  # the first value was started as a JSON string: \n is a newline
-        except ValueError:
-            pass
-        tagged.append((name, [(key, value)] + PARAMETER.findall(body)))
-    tagged += [(name, ATTRIBUTE.findall(attributes)) for name, attributes in ATTR_CALL.findall(content)]
-    for name, parameters in tagged:
-        schema = (registry.SPECS.get(name) or registry.FINISH_STEP["function"]).get("parameters", {})
-        # `<function=run_vitest></function>` is the whole call of a tool that takes nothing: four episodes of
-        # experiment 49 lost a round each when it was dropped as broken and the model saw "no result came back".
-        if not parameters and (schema.get("required") or name not in registry.SPECS):
-            continue
-        spec = schema.get("properties", {})
-        args = {}
-        for key, value in parameters:
-            kind = (spec.get(key) or {}).get("type")
-            try:
-                args[key] = (value if not isinstance(value, str) else int(value) if kind == "integer"
-                             else json.loads(value) if kind == "array" else value)
-            except ValueError:
-                args[key] = value
-        calls.append((name, json.dumps(args)))
-    return calls
-
-
-def json_object(body: str) -> dict:
-    """The body of a tagged call when it is a JSON object, else {}."""
-    try:
-        found = json.loads(body.strip())
-    except ValueError:
-        return {}
-    return found if isinstance(found, dict) else {}
-
-
-def repair_args(args):
-    """The arguments a late-closed string swallowed, put back where they belong; anything else as it came."""
-    if not isinstance(args, dict):
-        return args
-    for key, value in args.items():
-        spilled = SPILLED.match(value) if isinstance(value, str) else None
-        if spilled:
-            tail = spilled.group(3).rstrip().removesuffix("}")
-            try:
-                return {**args, key: spilled.group(1), **json.loads(f'{{"{spilled.group(2)}":{tail}}}')}
-            except ValueError:
-                return args
-    return args
-
-
-def subject_of(args: dict) -> str:
-    """What a call was about, for the event line and the compacted view: the first argument that names a thing."""
-    if args.get("pattern") and args.get("path"):
-        # search_repo with a path: the path alone printed eight searches of run 089f42c5 without what they looked for.
-        return f"{args['pattern']} in {args['path']}"
-    return next((str(args[k]) for k in ("path", "pattern", "name", "question", "table", "subject", "paths")
-                 if args.get(k)), "")
 
 
 class Engine(FinishGates, Tracking):
