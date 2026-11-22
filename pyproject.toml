@@ -40,9 +40,9 @@ line-length = 130
 select = ["E", "F", "W", "B", "C901"]
 
 [tool.ruff.lint.mccabe]
-# A ratchet, not a target: the highest any function of the package had when the rule came in (Engine._run, 2026-11-22).
-# Lowered as the functions above it are split; never raised.
-max-complexity = 49
+# A ratchet: it came in at 49, the highest any function of the package had (Engine._run, 2026-11-22), and came down as
+# those above it were split. Never raised: a function that passes it is split by what it decides.
+max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
 "seed_prompts.py" = ["E402"]  # load_env() runs between the imports on purpose (seed_prompts.py:13)

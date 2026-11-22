@@ -68,13 +68,13 @@ The ERP itself is a multi-tenant system covering inventory/WMS, point of sale, C
 flowchart TD
     CLI["cli.py<br/>one-shot · REPL · --resume"] --> Engine
 
-    subgraph Engine["engine/loop.py — Engine"]
+    subgraph Engine["engine/ — Engine (loop.py) and the mixins it is made of"]
         Classify["planner.classify<br/>(light model)"] --> Plan["planner.build_plan<br/>family template"]
-        Plan --> Step["_run_step loop<br/>rounds of tool calls"]
-        Step --> Gate["_accept_finish<br/>mechanical gates + review"]
+        Plan --> Step["rounds.py: _run_step<br/>rounds of tool calls"]
+        Step --> Gate["gates.py: _accept_finish<br/>FINISH_GATES, then gatestep.py"]
         Gate -- "verify red" --> Replan["replan.replan<br/>back to fix (≤2)"]
         Replan --> Step
-        Gate -- done --> Episode["_episode → postmortem"]
+        Gate -- done --> Episode["episode.py: _episode → postmortem"]
     end
 
     Step --> Registry["tools/registry.py<br/>step-scoped tool specs"]
@@ -113,17 +113,28 @@ Key design points:
 
 ```text
 agentic_os_harness/
-  cli.py               entry point: one-shot run, REPL, --resume; loads .env; SIGHUP/SIGTERM → KeyboardInterrupt
+  cli.py               entry point: one-shot run, REPL, --resume; preflight, the approval; SIGHUP/SIGTERM → KeyboardInterrupt
+  render.py            an episode as the user reads it: linked cites, Evidence line, Files / Rollback / Verify / Unchecked
   layout.py            the profile: components (prefix, adapter, source, tests), their checks, path helpers (component_of, is_test, ...)
   prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
   telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
   engine/
-    loop.py            Engine: the step loop, the plan state, episode recording
+    loop.py            Engine: a run across its steps (open, advance, what follows a step that closed or failed)
+    rounds.py          Rounds: one step's rounds (what the model is told, its calls, how each is answered)
+    calls.py           the tool calls a model writes as text, read back as calls
+    resume.py          how a run continues a recorded episode: the four --resume modes
+    seeding.py         Seeding: what the harness reads for the model before it asks
+    reproduce.py       Reproduce: the suites, run in front of a plan or behind it
+    gatestep.py        GateStep: the gates step, the proof, the early checks of a finished build
+    commit.py          CommitSteps: the commit family (review, grouping, commits, branch)
+    report.py          Report: the build's report, composed by the harness
+    episode.py         Episodes: the episode record, the postmortem, the wait for approval
     backends.py        LLM backends (ClaudeCLI, LLM, Router) and the traced chat call
-    gates.py           FinishGates: what finish_step must show before a step closes (mixed into Engine)
-    tracking.py        Tracking: what a tool result changes in the tracker, the graph and the commit index
+    gates.py           FinishGates: what finish_step must pass, as an ordered table (FINISH_GATES)
+    tracking.py        Tracking: what a tool result changes, by tool (TRACKED) and by a check's role (CHECKED)
     planner.py         families, step templates, classify (declared "Family:" prefix or LLM)
-    budget.py          BudgetTracker: rounds, wall-clock, no-progress detection, gate state
+    budget.py          BudgetTracker: the budget's arithmetic and the events that count as progress
+    state.py           the tracker's state in six parts: progress, reading, refusals, writes, checks, commits
     replan.py          red verify → back to fix, at most twice
   tools/
     registry.py        core tool specs + each adapter's + the profile's wording; dispatch with tool spans
@@ -179,7 +190,11 @@ profiles/
 seed_prompts.py        source text of every prompt; pushes them to Phoenix
 scripts/
   collect_gem_docs.sh  copies the ERP's gem READMEs into corpus/ (see Known gaps)
-tests/test_core.py     177 unit tests
+tests/
+  helpers.py           what the tests share: fake roots, suites and engines, plans and outputs recorded from real runs
+  test_<area>.py       362 tests by area (backends, cli, engine runs, gates, graph, planner, tools, tracking, ...)
+  test_layers.py       the direction the imports keep: nothing below the engine imports it
+  test_core.py         the tools' tests; run as a script it still runs every check without pytest
 corpus/                (gitignored) Rails guides, Ruby docs, gem READMEs, books (PDF)
 var/                   (gitignored) graph, records, community reports, episodes, suite cache, logs
 ```
