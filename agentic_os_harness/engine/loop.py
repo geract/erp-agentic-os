@@ -921,7 +921,7 @@ class Engine(FinishGates, Tracking):
         lines = [f"{suite_of(s)}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
                  for s in tracker.test_summaries if s["writes_at"] == tracker.writes_for(suite_of(s))
                  and not s.get("paths")]
-        lines += [f"{name}: {said}" for name, said in tracker.gates.items() if name not in ("run_tests", "run_vitest")]
+        lines += [f"{name}: {said}" for name, said in tracker.gates.items() if name not in SUITES]
         lines += [f"{name}: {why}" for name, why in tracker.runner_errors.items()]
         if tracker.last_failure:
             lines.append(f"first failure: {tracker.last_failure}")
