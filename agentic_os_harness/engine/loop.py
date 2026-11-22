@@ -25,7 +25,7 @@ from agentic_os_harness.engine.commit import COMMIT_FILE_DIFF, CommitSteps  # no
 from agentic_os_harness.engine.episode import Episodes
 from agentic_os_harness.engine.gatestep import PROVEN_FAMILIES, GateStep
 from agentic_os_harness.engine.report import Report
-from agentic_os_harness.engine.reproduce import Reproduce
+from agentic_os_harness.engine.reproduce import SUITES, Reproduce  # noqa: F401 - re-exported
 from agentic_os_harness.engine.resume import carry_over, modes
 from agentic_os_harness.engine.rounds import PLAN_ROUNDS, PLAN_WINDOW, Rounds, StepState  # noqa: F401 - re-exported
 from agentic_os_harness.engine.seeding import (FAILING_TESTS, LESSON_PATH, NAMED, PLAN_SEEDS, SEEDS, Seeding,  # noqa: F401 - re-exported
