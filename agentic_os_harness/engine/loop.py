@@ -86,14 +86,16 @@ class Engine(FinishGates, Tracking, Seeding, Reproduce, GateStep, CommitSteps, R
     defer_postmortem = False
     pending = None  # the thread closing the last deferred episode
 
-    def __init__(self, on_event=None, defer_postmortem=False):
+    def __init__(self, on_event=None, defer_postmortem=False, llm=None, light=None):
+        """llm, light: the backends to use instead of the ones the environment names (backend()). A test or an embedding
+        caller hands its own; until 2026-11-22 the only way past this constructor was Engine.__new__."""
         self.defer_postmortem = defer_postmortem
-        self.llm = backend()
-        light = os.environ.get("AGENT_MODEL_LIGHT")
+        self.llm = llm or backend()
+        named = os.environ.get("AGENT_MODEL_LIGHT")
         # classify, understand, the commit groups and postmortem are one line to three; the judge and researcher keep the main
         # model. Fixed, not AGENT_EFFORT: that is the experiment's arm and must not move them. Low: understand wrote 556
         # tokens and took 9 s of run a3 for one line of JSON, with every run waiting for it.
-        self.light = backend(light, effort="low") if light else self.llm
+        self.light = light or (backend(named, effort="low") if named else self.llm)
         self.on_event = on_event or (lambda kind, text: None)
         self.session = str(uuid.uuid4())  # the REPL reuses one Engine: its episodes share a session
 
