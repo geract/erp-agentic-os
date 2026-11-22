@@ -90,7 +90,9 @@ class BudgetTracker:
         # replans ran out, for the report's last line.
         self.changed_since_review: set[str] = set()
         self.review_sent: list[dict] = []
+        self.review_error = ""  # why the last review answered nothing (review.findings): the gates and the report say it
         self.gates_outcome = ""
+        self.blocked = ""  # why the plan was not built: frontend tooling missing (Engine._tooling_missing)
         # Files the plan run read (resume): the review's neighbours come from them too, never an edit's guard.
         self.read_before: set[str] = set()
         self.commit_diffs: dict[str, str] = {}  # the commit family's review step: each scope file's diff

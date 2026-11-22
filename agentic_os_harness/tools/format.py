@@ -71,6 +71,28 @@ def node_bin() -> str:
                        "the frontend cannot be graphed or parse-checked")
 
 
+def probe(cmd: list[str], problems: list[str]) -> str:
+    """A preflight check that cannot run is not a clean check: an absent binary or a failing
+    command must reach `problems`, or an empty stdout reads as "nothing wrong here"."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        problems.append(f"{cmd[0]} could not run ({exc}); preflight cannot clear this machine")
+        return ""
+    # pgrep exits 1 with no output when nothing matched, which is the answer, not a failure.
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and proc.stderr.strip()):
+        problems.append(f"{cmd[0]} exited {proc.returncode}: {proc.stderr.strip()[:200]}")
+    return proc.stdout.strip()
+
+
+def psql_bin() -> str:
+    """psql as node_bin() finds node: the shell that launches a run need not carry Postgres on its PATH
+    (2026-11-06: six eval rows died in preflight on `psql: No such file`). The bare name stays as the last resort
+    so the error names the binary."""
+    candidates = (shutil.which("psql"), "/Applications/Postgres.app/Contents/Versions/latest/bin/psql")
+    return next((c for c in candidates if c and os.access(c, os.X_OK)), "psql")
+
+
 @dataclass
 class ToolResult:
     ok: bool

@@ -114,6 +114,18 @@ SPECS = {
         # replan, twice per run, and stopped "verify red" three runs in a row.
         "steps": {"reproduce", "fix", "gates"},
     },
+    "run_runner": {
+        "fn": ruby.run_runner,
+        "description": "Run a few lines of Ruby inside the Rails API (test environment, rolled back afterwards) and read "
+                       "what they print: what a serializer emits for a record (puts XSerializer.new(X.new(a: 1))."
+                       "serializable_hash), what a method returns, the SQL of a scope (puts X.where(a: 1).to_sql). The "
+                       "test database has no records: build them unsaved, or create them, they are rolled back. For a "
+                       "cause the files suggest and only running shows: a cause you could run and did not is written "
+                       "in the plan as unconfirmed.",
+        "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]},
+        # Before the build only: what fix needs to run is a test, which stays in the tree.
+        "steps": {"locate", "diagnose"},
+    },
     "run_vitest": {
         "fn": node.run_vitest,
         "description": "Run the frontend's vitest suite (frontend/) and report the summary. Without paths the whole "

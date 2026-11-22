@@ -25,12 +25,23 @@ def _env() -> list[str]:
             "CI=1", "NO_COLOR=1", "FORCE_COLOR=0"]
 
 
+def _installed(tool: str) -> bool:
+    return (files.frontend_root() / "node_modules" / ".bin" / tool).exists()
+
+
+def _missing(tool: str) -> ToolResult:
+    # npx fetches the latest release of what the project has not installed and runs that: run 4dd8ee02 (no node_modules)
+    # got ESLint 10.15.0 for a project on ^9.17.0 ("env exited 2") and, for tsc, a red banner whose blank first line became
+    # the report's Verify line. Said by name, the gates read it as a tool that never ran (gates.UNAVAILABLE).
+    return ToolResult(False, error=f"{tool} is not installed in {layout.FRONTEND_DIR}/ (npm ci)")
+
+
 def vitest_installed() -> bool:
-    return (files.frontend_root() / "node_modules" / ".bin" / "vitest").exists()
+    return _installed("vitest")
 
 
 def tsc_installed() -> bool:
-    return (files.frontend_root() / "node_modules" / ".bin" / "tsc").exists()
+    return _installed("tsc")
 
 
 def _inside(paths: list[str] | None) -> tuple[list[str], list[str]]:
@@ -43,8 +54,8 @@ def run_vitest(paths: list[str] | None = None) -> ToolResult:
     if outside:
         return ToolResult(False, error=f"not under {layout.FRONTEND_DIR}/ in the repository: {', '.join(outside)}")
     if not vitest_installed():
-        # npx would fetch the latest vitest and run it against a project that never declared one
-        # (frontend/CLAUDE.md: tests not runnable yet); its red would say nothing about the code.
+        # npx would fetch the latest vitest and run it against a project pinned to another (frontend/package.json);
+        # its red would say nothing about the code.
         return ToolResult(False, error=NO_VITEST)
     result = run_command([*_env(), "npx", "vitest", "run", *inside], cwd=str(files.frontend_root()), timeout=300)
     if result.timed_out:
@@ -72,6 +83,8 @@ def run_vitest(paths: list[str] | None = None) -> ToolResult:
 def tsc_errors() -> list[str] | ToolResult:
     """Every `path(line,col): error TS…` line of a whole-project tsc, or the ToolResult that says why tsc did not run.
     The gates' baseline reads the whole list: run_tsc shows at most 60 and the project carries 236 (2026-11-06)."""
+    if not tsc_installed():
+        return _missing("tsc")
     started = time.monotonic()
     try:
         proc = subprocess.run([*_env(), "npx", "tsc", "--noEmit", "-p", "tsconfig.json"], cwd=str(files.frontend_root()),
@@ -111,4 +124,6 @@ def run_eslint(paths: list[str] | None = None) -> ToolResult:
         return ToolResult(False, error=f"not under {layout.FRONTEND_DIR}/ in the repository: {', '.join(outside)}")
     if not inside:
         return ToolResult(False, error="name the files to lint")
+    if not _installed("eslint"):
+        return _missing("eslint")
     return run_command([*_env(), "npx", "eslint", *inside], cwd=str(files.frontend_root()), timeout=300)

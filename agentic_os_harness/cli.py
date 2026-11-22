@@ -7,6 +7,15 @@ import sys
 import time
 from pathlib import Path
 
+from agentic_os_harness.tools.format import probe, psql_bin
+
+# A gate line that is not a verdict on green code: red counts, a runner that exited, a tool that never ran. Not a tool
+# that exited over offences the gate judged old ("ruby exited 1; 0 new in the files this run wrote", tracking._track).
+# Nor a suite whose red the gate measured as there before the run ("failures=1 errors=0; 0 new (already red …)").
+NOT_GREEN = re.compile(r"(?:failures|errors)=[1-9](?![^\n]*; 0 new)|env exited \d|exited \d+(?![^\n]*; 0 new in the files)|"
+                       r"could not run|"
+                       r"not installed|No such file|command not found|timed out|the suite is red")
+
 # Where the user's word on a plan lands while the run waits for it (wait_for_approval): var/approvals/<trace8>.
 APPROVALS = Path(__file__).resolve().parents[1] / "var" / "approvals"
 YES = {"ok", "okay", "yes", "y", "si", "sí", "dale", "adelante", "implementa", "implementar", "go", "approve", "approved",
@@ -98,6 +107,37 @@ def load_env():
 
 def printer(kind: str, text: str):
     print(f"[{kind}] {text}", flush=True)
+
+
+def preflight() -> tuple[list[str], list[str]]:
+    """What every run needs, checked before a token is spent: the claude binary, Phoenix (prompts.get is the first
+    call), Postgres (the suite) and api/.env (the suite's secrets) are problems that end the process; frontend tooling
+    missing is a warning, because a run that writes nothing under frontend/ owes no frontend gate. 21 of 373 recorded
+    episodes died on one of these after the plan was read; run b1a595b7 wrote two vitest tests nobody could run."""
+    import httpx
+    from agentic_os_harness import layout
+    from agentic_os_harness.engine.backends import claude_bin
+    from agentic_os_harness.tools import node
+    problems, warnings = [], []
+    if not os.access(claude_bin(), os.X_OK):
+        problems.append(f"claude not runnable: {claude_bin()} (set CLAUDE_BIN or put claude on PATH)")
+    endpoint = os.environ.get("PHOENIX_COLLECTOR_ENDPOINT", "http://localhost:6006")
+    try:
+        httpx.get(endpoint, timeout=1)
+    except httpx.HTTPError as exc:
+        problems.append(f"phoenix unreachable at {endpoint} ({type(exc).__name__}): start it with `phoenix serve`")
+    before = len(problems)
+    probe([psql_bin(), "-d", "erp_backend_test", "-X", "-At", "-c", "select 1"], problems)
+    if len(problems) > before:
+        problems[-1] = "postgres: " + problems[-1]
+    root = os.environ.get("ERP_ROOT", "")
+    env_file = os.path.join(root, layout.API_DIR, ".env")
+    if not os.path.isfile(env_file):
+        problems.append(f"{env_file} missing: the suite needs its secrets (JWT_SECRET_KEY)")
+    if not node.tsc_installed() and not node.vitest_installed():
+        warnings.append(f"{layout.FRONTEND_DIR}/node_modules/.bin has no tsc and no vitest: a run that writes under "
+                        f"{layout.FRONTEND_DIR}/ pauses at the gates (npm ci in {os.path.join(root, layout.FRONTEND_DIR)})")
+    return problems, warnings
 
 
 def wait_for_approval(trace_id: str) -> str | None:
@@ -264,14 +304,24 @@ def footer_lines(episode: dict) -> list[str]:
         unchecked.append(f"stopped ({episode.get('stop_reason')})")
     if episode.get("result") == "paused":
         unchecked.append(f"{episode.get('stop_reason')}: continue with --resume " + episode.get("trace_id", "")[:8])
+    if episode.get("blocked"):
+        unchecked.append(episode["blocked"])
     if planned:
         unchecked.append("nothing built yet: approve with --resume " + episode.get("trace_id", "")[:8])
     lines.append("⚠️ **Unchecked:** " + ("; ".join(unchecked) if unchecked else "none"))
     if written and episode.get("result") == "success" and episode.get("family") in WRITING_FAMILIES:
         # The build is done and nothing is in git: the user says which way, and the answer is the next --resume.
+        # Not with a gate that is red or never ran, nor without a review: run b1a595b7 was offered commits over
+        # "ruby exited 1", "tsc could not run" and "Review: unavailable".
         trace = episode.get("trace_id", "")[:8]
-        lines.append(f"**Next:** commits on the current branch → `--resume {trace} commits` · pull request → "
-                     f"`--resume {trace} pr`")
+        not_ready = [f"{name}: {said}" for name, said in gates.items() if NOT_GREEN.search(said)]
+        if episode.get("review", []) is None and os.environ.get("AGENT_REVIEW", "on") != "off":
+            not_ready.append("review unavailable")
+        if not_ready:
+            lines.append(f"**Next:** not ready for commits: {'; '.join(not_ready)} → `--resume {trace}`")
+        else:
+            lines.append(f"**Next:** commits on the current branch → `--resume {trace} commits` · pull request → "
+                         f"`--resume {trace} pr`")
     return lines
 
 
@@ -328,6 +378,13 @@ def main():
     else:
         repl()
         return
+    problems, warnings = preflight()
+    for warning in warnings:
+        printer("note", f"preflight: {warning}")
+    if problems:
+        sys.exit("preflight failed, nothing run:\n  " + "\n  ".join(problems))
+    # With its warnings counted: run 4dd8ee02 read "pauses at the gates", then a bare "preflight ok".
+    printer("note", "preflight ok" + (f" ({len(warnings)} warning{'s' if len(warnings) > 1 else ''})" if warnings else ""))
     # The lesson is written for the next run, and the reader was waiting on it: 13.8 s of trace fcbf202c's
     # 146.4 s passed between the last step and the answer. Deferred, it runs while the answer is read.
     engine = Engine(on_event=printer, defer_postmortem=True)
@@ -359,7 +416,10 @@ def result_line(episode: dict) -> str:
     # price and the run cost $1.94 (trace 619dbe42). The bill is what the line says now.
     cached = episode.get("tokens_cached") or 0
     cost = episode.get("cost_usd")
-    return (f"result: {episode['result']} ({episode['stop_reason']}) "
+    # A pause already says so in its reason: "paused (paused (gates: …))" read as two pauses (run 4dd8ee02).
+    reason = episode["stop_reason"]
+    outcome = reason if reason.startswith(f"{episode['result']} (") else f"{episode['result']} ({reason})"
+    return (f"result: {outcome} "
             f"after {episode['rounds']} rounds, {episode['duration']}s, "
             f"tokens {episode['tokens_in'] - cached} new + {cached} cached, out {episode['tokens_out']}, "
             + (f"${cost:.2f}" if cost is not None else "$?"))

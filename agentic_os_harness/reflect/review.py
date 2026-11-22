@@ -23,6 +23,37 @@ ALIAS_IMPORT = re.compile(r"""from\s+['"]@/([\w./-]+)['"]""")  # tsconfig.json: 
 CONSTANT = re.compile(r"\b[A-Z]\w+")
 
 
+DEF = re.compile(r"^(\s*)def (?:self\.)?(\w+[?!=]?)")
+
+
+def called_methods(text: str, callers: str) -> str:
+    """Of a Ruby file too long to send whole, the methods the written files call and the ones those call in turn. Run
+    ad907ae9's serializer called warehouse_location.full_path; the model (6,102 characters) was dropped at
+    WHOLE_FILE_LIMIT, so no reviewer saw that full_path walks parent once per row."""
+    lines = text.splitlines()
+    blocks: dict[str, str] = {}
+    for i, line in enumerate(lines):
+        found = DEF.match(line)
+        if not found:
+            continue
+        indent, end = found.group(1), i
+        for j in range(i + 1, len(lines)):
+            if lines[j].rstrip() == indent + "end":
+                end = j
+                break
+            if lines[j].startswith(indent + "def "):
+                break  # an endless def: the next method starts before any `end` of this one
+        blocks[found.group(2)] = "\n".join(lines[i:end + 1])
+    wanted: list[str] = []
+    while True:
+        more = [name for name in blocks
+                if name not in wanted and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", callers)]
+        if not more:
+            return "\n\n".join(blocks[name] for name in blocks if name in wanted)
+        wanted += more
+        callers = "\n".join(blocks[name] for name in more)
+
+
 def _text(path: str) -> str | None:
     try:
         return (Path(os.environ["ERP_ROOT"]) / path).read_text()
@@ -80,10 +111,15 @@ def collect(paths: list[str], read=(), earlier=None, written=None) -> str:
         parts.append("## earlier findings (on the files before these diffs: report each one that still stands, with "
                      "the same category, and nothing that these diffs resolved)\n"
                      + "\n".join(f"[{f['category']}] {f['file']}:{f['line']} - {f['description']}" for f in earlier))
-    for path in neighbours(list(written or paths), read):
+    leaning = list(written or paths)
+    for path in neighbours(leaning, read):
         text = _text(path)
         if text is not None and len(text) <= WHOLE_FILE_LIMIT:
             parts.append(f"## context {path}\n{text}")
+        elif text is not None and path.endswith(".rb"):
+            called = called_methods(text, "\n".join(filter(None, map(_text, leaning))))[:WHOLE_FILE_LIMIT]
+            if called:
+                parts.append(f"## context {path} (the methods the change calls)\n{called}")
     for path in paths:
         text = _text(path)
         # A new file's diff is the file: sent twice in run a3's bundle.
@@ -97,18 +133,22 @@ def collect(paths: list[str], read=(), earlier=None, written=None) -> str:
     return "\n".join(parts)
 
 
-def findings(llm, family: str, bundle: str) -> list[dict] | None:
-    """The reviewer's findings, or None when it could not answer: then the mechanical gates decide alone."""
+def findings(llm, family: str, bundle: str, why: list[str] | None = None) -> list[dict] | None:
+    """The reviewer's findings, or None when it could not answer, with the reason appended to `why`: 147 of 154
+    recorded builds carried "Review: unavailable" and nothing said whether the call failed or the answer did."""
     user = f"family: {family}\n\n{bundle[:BUNDLE_LIMIT]}"
     with telemetry.tracer().start_as_current_span("review", openinference_span_kind="evaluator") as span:
         span.set_input(user)
         try:
             message, _ = llm.chat([{"role": "system", "content": prompts.get("review")}, {"role": "user", "content": user}],
                                   tools=None)
-        except (httpx.HTTPError, LLMError):
+        except (httpx.HTTPError, LLMError) as exc:
+            (why if why is not None else []).append(str(exc))
             return None
-        data = parse(message.get("content") or "")
+        content = message.get("content") or ""
+        data = parse(content)
         if not isinstance(data.get("findings"), list):
+            (why if why is not None else []).append(f"unparseable: {content[:120]}")
             return None
         found = [{"category": f["category"], "file": str(f.get("file", "")), "line": f.get("line"),
                   "inherited": bool(f.get("inherited")), "description": str(f.get("description", ""))}

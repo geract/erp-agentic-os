@@ -395,6 +395,12 @@ class Engine(FinishGates, Tracking):
             i = next((k for k, s in enumerate(plan.steps) if s.status != "done"), len(plan.steps))
             while i < len(plan.steps):
                 step = plan.steps[i]
+                if step.name in planner.BUILD_STEPS and (missing := self._tooling_missing(plan)):
+                    # --resume of such a plan with the tooling still absent: the same stop, before a round is spent.
+                    tracker.blocked = missing
+                    self.on_event("note", f"plan ready, not built: {missing}")
+                    stop_reason = "awaiting approval"
+                    break
                 step.status = "running"
                 self.on_event("step", f"-> {step.name}")
                 if step.name == "fix" and family in PROVEN_FAMILIES and tracker.rounds and not tracker.plan_trace \
@@ -437,6 +443,13 @@ class Engine(FinishGates, Tracking):
                         self.on_event("note", "no source change: " + ", ".join(s.name for s in plan.steps[i + 1:])
                                       + " skipped")
                         break
+                    if step.name == planner.PLAN_STEP.get(plan.family) and (missing := self._tooling_missing(plan)):
+                        # The plan is the answer, unbuilt: run 4dd8ee02 built on ($0.24 more) to pause at gates that could
+                        # never run, as preflight had said in its first line.
+                        tracker.blocked = missing
+                        self.on_event("note", f"plan ready, not built: {missing}")
+                        stop_reason = "awaiting approval"
+                        break
                     if not approve and (resume is None or revising) and step.name == planner.PLAN_STEP.get(plan.family):
                         # The plan is written; nothing is until the user says so. With an approval callable the run
                         # waits here and builds on in the same session (run 80f36044's build, a second process, re-read
@@ -470,14 +483,14 @@ class Engine(FinishGates, Tracking):
                         trace.get_current_span().get_span_context().trace_id)
                     self.on_event("note", f"paused: {planner.items_line(plan)}; continue with --resume {trace_id[:8]}")
                     break
-                target = replan.replan(plan, step, tracker, outcome, history)
+                # A gate that cannot run, or a reviewer that cannot answer, is not fixed by another fix pass.
+                target = None if outcome.startswith(("gates unavailable", "review unavailable")) \
+                    else replan.replan(plan, step, tracker, outcome, history)
                 if target is None and step.name == "gates":
-                    # The replans are spent: the report says what the gates still found instead of the run stopping.
-                    tracker.gates_outcome = outcome
-                    step.status = "done"
-                    self.on_event("note", f"gates: replans spent; reported as unresolved: {outcome}")
-                    i += 1
-                    continue
+                    trace_id = (prior or {}).get("trace_id") or format_trace_id(
+                        trace.get_current_span().get_span_context().trace_id)
+                    stop_reason = self._pause_gates(step, plan, tracker, outcome, trace_id)
+                    break
                 if target is None:
                     stop_reason = outcome
                     break
@@ -499,6 +512,27 @@ class Engine(FinishGates, Tracking):
                     backend_.close()
         return self._episode(instruction, family, plan.steps, stop_reason, tracker, started, history, recalled=recalled,
                              prior=prior, plan=plan)
+
+    @staticmethod
+    def _tooling_missing(plan) -> str:
+        """Why the plan cannot be built yet, or "": it writes under frontend/ and the frontend that declares its tooling
+        (package.json) has none installed, so tsc, eslint and vitest could only answer "not installed" and the gates
+        would pause the build after it was paid for. A plan that writes only api/ owes no frontend gate."""
+        targets = [target for item in plan.items for target in item.targets if layout.in_frontend(target)]
+        if not targets or node.tsc_installed() or not (files.frontend_root() / "package.json").is_file():
+            return ""
+        return (f"{layout.FRONTEND_DIR}/ has no node_modules/.bin/tsc and the plan writes {targets[0]}: tsc, eslint and "
+                f"vitest cannot judge it. Run npm ci in {os.path.join(os.environ.get('ERP_ROOT', ''), layout.FRONTEND_DIR)}, "
+                "then --resume")
+
+    def _pause_gates(self, step, plan, tracker, outcome: str, trace_id: str) -> str:
+        """The gates still refuse after the replans: the run pauses at them, like a budget spent in fix (--resume runs
+        them again). Until 2026-11-16 the step was marked done and the episode "success" with the suite red: run
+        b1a595b7 ended `result: success`, offered commits, and its report carried "ruby exited 1" as a footnote."""
+        step.status = "pending"
+        items = planner.items_line(plan)
+        self.on_event("note", f"paused: {outcome}; continue with --resume {trace_id[:8]}")
+        return f"paused (gates: {outcome}" + (f"; {items})" if items else ")")
 
     def _run_step(self, step, plan, history, tracker, system, guidance, boundary=0) -> str:
         rejected, refusals = "", []
@@ -749,7 +783,11 @@ class Engine(FinishGates, Tracking):
         tracker.proof_at = tracker.writes
         before = {path: tracker.pre_write[path] if path in tracker.pre_write else proof.text_at(path)
                   for path in tracker.written}
-        checks = proof.prove(sorted(tracker.written), before, tuple(tracker.failing_tests))
+        # A test red before the run cannot tell that a file is needed: among the known tests it made every file
+        # "fail a test when put back" (gates._judge_red accepts such a red; the proof must not lean on it).
+        predates = {test for s in tracker.test_summaries for test in s.get("predates") or ()}
+        checks = proof.prove(sorted(tracker.written), before,
+                             tuple(test for test in tracker.failing_tests if test not in predates))
         for check in checks:
             self.on_event("note", f"proof: {check.path} red without the change ({check.said})" if check.red
                           else f"proof: {check.path} no test fails without it ({check.said})")
@@ -891,6 +929,7 @@ class Engine(FinishGates, Tracking):
         offence or type error, a missing render test or a blocking finding is the step's verdict: replan returns to fix."""
         self._join_reproduce(plan, history, tracker)
         self._dispatch_gates(self._stale_gates(tracker), history, tracker, step.name, parallel=True)
+        self._judge_red(tracker, plan)
         lines = [f"{s.get('suite', 'rails')}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
                  for s in tracker.test_summaries if s["writes_at"] == tracker.writes_for(s.get("suite", "rails"))
                  and not s.get("paths")]
@@ -909,13 +948,19 @@ class Engine(FinishGates, Tracking):
         if os.environ.get("AGENT_REVIEW", "on") == "off":
             prove()
         else:
-            if tracker.review_at != tracker.writes:
-                self._review(tracker, plan.family, beside=prove)  # the proof's reverts take as long as the review reads
+            if tracker.review_at != tracker.writes or tracker.review is None:
+                # the proof's reverts take as long as the review reads
+                self._review(tracker, plan.family, beside=prove, asked=self._asked(tracker, plan))
             else:
                 prove()
-            lines.append("review: unavailable" if tracker.review is None else f"review: {len(tracker.review)} findings"
+            lines.append(f"review: unavailable ({tracker.review_error})" if tracker.review is None
+                         else f"review: {len(tracker.review)} findings"
                          + "".join(f"\n  [{f['category']}] {f['file']}:{f['line']} - {f['description']}" for f in tracker.review))
             step.evidence = "\n".join(lines)
+            if tracker.review is None:
+                # No reviewer read the diff: the gates are not green, whatever the suites said (147 of 154 recorded
+                # builds passed here with "Review: unavailable"). The run pauses; --resume asks again.
+                return f"review unavailable: {tracker.review_error}"
             blocking = [f for f in tracker.review or [] if f["category"] in ("critical", "bug_risk")]
             if blocking:
                 tracker.review_sent += blocking
@@ -947,8 +992,17 @@ class Engine(FinishGates, Tracking):
         lines = [labelled("Goal") or f"**Goal:** {plan.instruction}", labelled("Prior art") or "**Prior art:** none"]
         lines += [labelled("Risks")] if labelled("Risks") else []
         counted = [i for i in plan.items if i.status != "gate"]
+        written = tracker.written | tracker.written_before
         for item in counted:
             what = done_lines.get(item.n)
+            if what:
+                # The model's line stands, with the files of the item it names but never wrote beside it: run
+                # b1a595b7's report said "unit_cost ahora sale como decimal" of a serializer git showed untouched.
+                claimed = [p for p in dict.fromkeys(re.sub(r":\d+$", "", m.group(0)).rstrip(".,;")
+                                                    for m in planner.PATHS.finditer(what))
+                           if p in item.targets + item.follows and p not in written and not layout.is_test(p)]
+                if claimed:
+                    what += f" [not written: {', '.join(claimed)}]"
             tail = {"done": f" - done: {what}" if what else " - done", "deferred": f" - deferred: {item.reason}",
                     "skipped": f" - skipped: {item.reason}"}.get(item.status, " - pending")
             lines.append(f"{item.n}. {item.text}{tail}")
@@ -960,7 +1014,7 @@ class Engine(FinishGates, Tracking):
             def listed(findings) -> str:
                 return "".join(f"; [{f['category']}] {f['file']}:{f['line']} - {f['description']}" for f in findings)
             stale = tracker.review_at != tracker.writes  # the last fix was never reviewed: the replans ran out before
-            lines.append("Review: unavailable" if found is None else
+            lines.append(f"Review: unavailable ({tracker.review_error})" if found is None else
                          f"Review: {len(tracker.review_sent)} finding(s) sent back to fix{listed(tracker.review_sent)}"
                          + (f"; the fix after them was not reviewed again" if stale
                             else f"; last pass {len(found)} finding(s){listed(found)}"))
@@ -968,7 +1022,7 @@ class Engine(FinishGates, Tracking):
         if unchecked:
             lines.append("Unchecked by the gates: " + ", ".join(unchecked))
         if tracker.gates_outcome:
-            lines.append(f"Unresolved after the replans: {tracker.gates_outcome}")
+            lines.append(f"Disputed by the build (notes `gates:`): {tracker.gates_outcome}")
         discarded = next((k for k, line in enumerate(plan_text.splitlines()) if re.match(r"^\W*Discarded", line)), None)
         if discarded is not None:
             lines += [""] + plan_text.splitlines()[discarded:]
@@ -1224,6 +1278,9 @@ class Engine(FinishGates, Tracking):
         lines = []
         if plan.items and current.name in ("fix", "delete"):
             lines.append(f"Plan items: {planner.items_line(plan)}")
+            # The approved plan's text still shows the step: said here, the build does not write a guess.
+            lines += [f"Do not build item {i.n}: {i.reason}" for i in plan.items
+                      if i.status == "deferred" and i.reason == planner.UNCONFIRMED_REASON]
             pending = planner.pending_items(plan)
             if pending:
                 item = pending[0]
@@ -1310,6 +1367,10 @@ class Engine(FinishGates, Tracking):
         # The episode this run continues (run(): same instruction): its trace id, and its counts under this run's.
         prior = prior or {}
         items = plan.items if plan is not None else []
+        if stop_reason == "completed" and any(i.status == "pending" for i in items):
+            # Fix closed with items pending (the second finish goes through, gates._accept_finish): the build is
+            # not done, it is paused at them, never "stopped (completed)".
+            stop_reason = f"paused (items pending; {planner.items_line(plan)})"
         episode = {
             "trace_id": prior.get("trace_id") or format_trace_id(context.trace_id),
             "span_id": format_span_id(context.span_id),
@@ -1334,7 +1395,11 @@ class Engine(FinishGates, Tracking):
             # `Unchecked: none` having run neither the serializer on a real record nor the screen.
             "unchecked": list(dict.fromkeys(
                 unchecked_writes(tracker) + [f"no test fails without {path}" for path in tracker.proof_survivors]
-                + ([planner.APP_NOT_RUN] if tracker.written else []) + list(prior.get("unchecked") or []))),
+                + ([planner.APP_NOT_RUN] if tracker.written else [])
+                + [f"the suite was already red before this run: {', '.join(s['predates'])}"
+                   for s in tracker.test_summaries if s.get("predates")] + list(prior.get("unchecked") or []))),
+            # Why a plan was not built (_tooling_missing): this run's only, so a later --resume does not repeat it.
+            "blocked": tracker.blocked,
             "review": tracker.review,
             "hypothesis": hypothesis.line(tracker),
             # Which lessons guided the run: without it, whether recall helps is not in the record (101 episodes, 0 said).

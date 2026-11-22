@@ -2604,9 +2604,9 @@ def test_the_gates_step_blocks_on_a_review_finding_and_passes_when_clean():
         # The second review is a delta: the files written since, and the first review's findings to re-judge.
         assert bundles[1][0] == ["app/models/x.rb"] and bundles[1][1]["earlier"][0]["line"] == 12, bundles[1]
         assert notes[-2].endswith("(delta)"), notes
-        eng.llm = Fake("not json")  # the reviewer could not answer: the mechanical gates decide, as with the judge
-        assert eng._run_gates(gates, plan, [], unreviewed()) == "done"
-        assert "review unavailable" in notes, notes
+        eng.llm = Fake("not json")  # the reviewer could not answer, twice: the gates are not green without a review
+        assert eng._run_gates(gates, plan, [], unreviewed()) == "review unavailable: unparseable: not json"
+        assert eng.llm.calls == 2 and "review unavailable: unparseable: not json" in notes, notes
         os.environ["AGENT_REVIEW"] = "off"
         eng.llm = Fake('{"findings": [{"category": "critical", "file": "a.rb", "line": 1, "description": "x"}]}')
         assert eng._run_gates(gates, plan, [], unreviewed()) == "done" and eng.llm.calls == 0
@@ -3339,6 +3339,7 @@ def test_frontend_tools_find_node_and_refuse_an_absent_vitest():
         assert not seen, "npx would fetch an unpinned vitest and run it"
         (root / "frontend/node_modules/.bin").mkdir(parents=True)
         (root / "frontend/node_modules/.bin/vitest").write_text("")
+        (root / "frontend/node_modules/.bin/eslint").write_text("")
         assert node.run_vitest().ok
         node.run_eslint(["frontend/src/a.ts"])
     finally:
@@ -3351,7 +3352,8 @@ def test_tsc_that_could_not_run_is_not_a_clean_project():
     # With npx off PATH tsc printed nothing and exited 127: no error line read as "0 type errors" and tsc_ok went True.
     from agentic_os_harness.tools import node
     root = fake_root()
-    (root / "frontend").mkdir()
+    (root / "frontend/node_modules/.bin").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin/tsc").write_text("")  # installed: what fails here is npx, off PATH
     outputs = iter([(127, "", "env: npx: No such file or directory\n"),
                     (2, "src/a.ts(1,1): error TS2322: x\n", ""),
                     (0, "", "")])
@@ -3614,7 +3616,7 @@ def test_a_build_that_defers_every_item_finishes_without_a_write():
     # twice, the gate answered "no file has been written yet" both times and the run ended stopped.
     plan = planner.build_plan("bug")
     plan.items = planner.items("**Goal:** g\n1. api/app/controllers/x_controller.rb:28 — fix it — gate: "
-                               "api/test/controllers/x_test.rb (new file)\n2. no frontend change\nDiscarded: none", "bug")
+                               "api/test/controllers/x_test.rb (new file)\nDiscarded: frontend: no change", "bug")
     eng = Engine.__new__(Engine)
     fix = next(s for s in plan.steps if s.name == "fix")
     args = {"evidence": "1. api/app/controllers/x_controller.rb:28 - nothing changed", "notes": "item 1: the cause is not proven"}
@@ -3725,17 +3727,23 @@ def test_the_cli_prints_the_answer_before_the_postmortem():
         def wait(self):
             order.append("wait")
 
-    real = (sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer)
+    real = (sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer, cli.preflight)
     sys.argv, loop.Engine = ["agentic-os-harness", "why"], FakeEngine
     cli.print_answer = lambda episode: order.append("answer")
     cli.closing_lines = lambda episode: order.append("closing") or ""
     cli.printer = lambda kind, text: order.append(text.split(",")[0])
+    cli.preflight = lambda: ([], ["no tsc"])
     try:
         with pytest.raises(SystemExit) as stop:
             cli.main()
+        cli.preflight = lambda: (["phoenix unreachable"], [])
+        with pytest.raises(SystemExit) as refused:
+            cli.main()
     finally:
-        sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer = real
-    assert order == ["answer ready", "answer", "wait", "closing"] and stop.value.code == 0, order
+        sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer, cli.preflight = real
+    assert order == ["preflight: no tsc", "preflight ok (1 warning)", "answer ready", "answer", "wait", "closing"] \
+        and stop.value.code == 0, order
+    assert refused.value.code == "preflight failed, nothing run:\n  phoenix unreachable", "no engine, no token"
 
 
 # The plan the user approved in trace 3d14e304 (var/run-20261107-111139.log), cut to six of its fourteen steps.
@@ -3877,13 +3885,13 @@ def test_understand_reads_the_instruction_against_the_tree_and_tolerates_garbage
                     '"all": true, "assumes": []}')
         found = planner.understand(fake, "en el api faltan pruebas")
         assert found == {"verb": "agregar", "must_not": ["no demasiadas pruebas"], "scope": ["controllers", "models"],
-                         "all": True, "assumes": []}
+                         "all": True, "assumes": [], "asks": []}
         assert fake.prompts[0].startswith("understand: en el api faltan pruebas"), fake.prompts[0]
         assert "api/app: controllers/, models/" in fake.prompts[0], "the tree the scope expands against"
         assert planner.understand(Fake("no json here"), "x") is None
         assert planner.understand(Fake('["a"]'), "x") is None
         assert planner.understand(Fake('{"family": "bug"}'), "x") == {"verb": "", "must_not": [], "scope": [], "all": False,
-                                                                       "assumes": []}
+                                                                       "assumes": [], "asks": []}
     finally:
         prompts.get = real
     assert planner.understood_line(found) == ("verb: agregar; must not: no demasiadas pruebas; scope: controllers, models "
@@ -5258,7 +5266,7 @@ def test_the_gates_step_runs_every_gate_of_the_written_code_bases_itself():
         calls.append((name, args.get("paths"), step))
         return canned[name]
     registry.dispatch = dispatch
-    review.findings = lambda llm, family, bundle: [{"category": "typo", "file": "x", "line": 1, "inherited": False,
+    review.findings = lambda llm, family, bundle, why=None: [{"category": "typo", "file": "x", "line": 1, "inherited": False,
                                                     "description": "d"}]
     os.environ.pop("AGENT_REVIEW", None)
     try:
@@ -5318,7 +5326,7 @@ def test_the_gates_step_runs_every_gate_of_the_written_code_bases_itself():
         canned["run_tests"] = ToolResult(True, "SUMMARY runs=627 failures=0 errors=0")  # no new test
         outcome = eng._run_auto(planner.build_plan("add").steps[2], [], stale, plan2)
         assert outcome.startswith("gates failed: the last test run has 627 runs"), outcome
-        review.findings = lambda llm, family, bundle: [{"category": "bug_risk", "file": "api/app/models/p.rb", "line": 3,
+        review.findings = lambda llm, family, bundle, why=None: [{"category": "bug_risk", "file": "api/app/models/p.rb", "line": 3,
                                                         "inherited": False, "description": "nil"}]
         canned["run_tests"] = ToolResult(True, "SUMMARY runs=628 failures=0 errors=0")
         found = BudgetTracker()
@@ -5777,7 +5785,7 @@ def test_the_approved_plan_builds_on_in_the_same_run_and_session():
     recorded, approvals = [], []
     real_dispatch, real_findings = registry.dispatch, review.findings
     registry.dispatch = lambda name, args, step, llm=None: canned.get(name) or real_dispatch(name, args, step, llm)
-    review.findings = lambda llm, family, bundle: []
+    review.findings = lambda llm, family, bundle, why=None: []
     os.environ["AGENT_BASELINE_RUNS"] = "627"
     os.environ.pop("AGENT_MAX_ROUNDS", None)
     try:
@@ -6295,6 +6303,663 @@ def test_a_runaway_turn_is_interrupted_and_returns_what_it_wrote():
     assert usage["cost_usd"] == 0.01, "the interrupted turn is billed like any other"
     content, interrupts, _ = turn(["y" * 10] * 20, RUNAWAY_CHARS=50)
     assert content == "y" * 200 and len(interrupts) == 1, "past the cap the turn ends with what it wrote"
+
+
+def test_a_plan_item_that_edits_an_existing_file_closes_only_when_it_is_written():
+    # Run b1a595b7: item 1 opened with the serializer it edits (file:line, as the plan prompt asks) and named its new
+    # test after the dash. The test was written, the item closed, the report said the serializer changed, and git
+    # showed it untouched: the run ended "success" with the bug it was asked to fix still there.
+    line = ("1. api/app/serializers/branch_stock_serializer.rb:7 - reemplazar el atributo. Gate: test nuevo "
+            "api/test/serializers/branch_stock_serializer_test.rb (new file), que llama al serializer\n")
+    item = planner.items(line, "bug")[0]
+    assert item.targets == ["api/app/serializers/branch_stock_serializer.rb",
+                            "api/test/serializers/branch_stock_serializer_test.rb"], item.targets
+    plan = planner.build_plan("bug")
+    plan.items = [item]
+    tracker = BudgetTracker()
+    tracker.note_write("api/test/serializers/branch_stock_serializer_test.rb", created=True)
+    planner.refresh_items(plan, tracker)
+    assert item.status == "pending", "the test alone does not close the item"
+    tracker.note_write("api/app/serializers/branch_stock_serializer.rb")
+    planner.refresh_items(plan, tracker)
+    assert item.status == "done"
+    # The first file opens the line; a second existing file cited with a line is what the step follows, as before.
+    following = planner.items("1. api/app/models/a.rb:3 - like api/app/models/b.rb:9 does; gate run_tests\n", "bug")[0]
+    assert following.targets == ["api/app/models/a.rb"] and following.follows == ["api/app/models/b.rb"]
+    new_first = planner.items("1. api/app/services/a.rb (new), following api/app/services/b.rb:4-20 - the service\n", "add")[0]
+    assert new_first.targets == ["api/app/services/a.rb"], "a file marked new keeps the line to itself"
+
+
+def test_the_report_marks_a_done_line_that_claims_a_file_the_run_never_wrote():
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    plan = planner.build_plan("bug")
+    plan.steps[1].evidence = shaped("api/app/models/x.rb")
+    plan.items = planner.items("1. api/app/models/x.rb:3 - the guard, the twin in api/app/models/y.rb:8 too - gate run_tests\n",
+                               "bug")
+    plan.items[0].status = "done"
+    assert plan.items[0].follows == ["api/app/models/y.rb"]
+    fix = next(s for s in plan.steps if s.name == "fix")
+    fix.evidence = "1. api/app/models/x.rb:3 - guard added; api/app/models/y.rb:8 - the twin guarded too"
+    tracker = green_tracker(627)
+    tracker.note_write("api/app/models/x.rb")
+    os.environ["AGENT_REVIEW"] = "off"
+    try:
+        assert eng._run_report(plan.steps[-1], plan, tracker) == "done"
+    finally:
+        del os.environ["AGENT_REVIEW"]
+    assert ("- done: api/app/models/x.rb:3 - guard added; api/app/models/y.rb:8 - the twin guarded too "
+            "[not written: api/app/models/y.rb]") in plan.steps[-1].evidence, plan.steps[-1].evidence
+
+
+def test_gates_still_red_after_the_replans_pause_the_run_instead_of_finishing_it():
+    import time
+    eng = Engine.__new__(Engine)
+    notes = []
+    eng.on_event = lambda kind, text: notes.append(text)
+    plan = planner.build_plan("bug")
+    plan.items = planner.items("1. api/app/models/x.rb:3 - the guard - gate run_tests\n", "bug")
+    plan.items[0].status = "done"
+    gates = next(s for s in plan.steps if s.name == "gates")
+    gates.status = "failed"
+    tracker = BudgetTracker()
+    stop = eng._pause_gates(gates, plan, tracker, "gates red", "b1a595b7" * 4)
+    assert stop == "paused (gates: gates red; done 1/1)" and gates.status == "pending", (stop, gates.status)
+    assert notes[-1] == "paused: gates red; continue with --resume b1a595b7", notes
+    assert tracker.gates_outcome == "", "a red gate is no longer a footnote of the report"
+    # The episode of a build whose fix closed with items pending is paused too, never "stopped (completed)".
+    plan.items[0].status = "pending"
+    for step in plan.steps:
+        step.status = "done"
+
+    class Fake:
+        tokens_in = tokens_cached = tokens_out = 0
+        cost_usd = 0.0
+    eng.llm = eng.light = Fake()
+    eng.defer_postmortem = False
+    with _Patched():
+        episode = eng._episode("i", "bug", plan.steps, "completed", tracker, time.monotonic(), [], plan=plan)
+    assert episode["result"] == "paused" and episode["stop_reason"] == "paused (items pending; done 0/1 · pending: 1)", \
+        (episode["result"], episode["stop_reason"])
+
+
+def test_a_gate_that_cannot_run_is_unavailable_not_green():
+    from agentic_os_harness.tools import node
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    tracker = green_tracker(627)
+    tracker.runner_errors["run_tests"] = "run_tests ruby exited 1: bundler: command not found"
+    assert eng._gate_verdict(tracker, "bug") == "gates unavailable: run_tests ruby exited 1: bundler: command not found"
+    frontend = green_tracker(627)
+    frontend.note_write("frontend/src/services/X.ts")
+    frontend.note_tests({"runs": 627, "failures": 0, "errors": 0})
+    frontend.rubocop_ok = frontend.selfcheck_ok = frontend.tsc_ok = frontend.eslint_ok = True
+    frontend.gates["run_tsc"] = "tsc could not run"
+    real = node.vitest_installed
+    node.vitest_installed = lambda: False
+    try:
+        assert eng._gate_verdict(frontend, "bug") == "gates unavailable: run_tsc: tsc could not run"
+        del frontend.gates["run_tsc"]
+        assert eng._gate_verdict(frontend, "bug") is True, "no vitest and no test written: tsc and eslint were the gates"
+        frontend.note_write("frontend/src/services/__tests__/X.test.ts")
+        frontend.note_tests({"runs": 627, "failures": 0, "errors": 0})
+        frontend.rubocop_ok = frontend.selfcheck_ok = frontend.tsc_ok = frontend.eslint_ok = True
+        verdict = eng._gate_verdict(frontend, "bug")
+        assert verdict.startswith("gates unavailable: run_vitest: vitest is not installed"), verdict
+    finally:
+        node.vitest_installed = real
+
+
+def test_a_review_that_cannot_answer_keeps_its_reason_and_blocks_the_gates():
+    from agentic_os_harness.engine.backends import LLMError
+    from agentic_os_harness.reflect import review
+
+    class Broken:
+        def __init__(self, replies):
+            self.replies, self.calls = replies, 0
+
+        def chat(self, messages, tools):
+            self.calls += 1
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return {"role": "assistant", "content": reply}, {}
+    real_collect, real_get = review.collect, review.prompts.get
+    review.collect = lambda paths, read=(), **kw: "diff"
+    review.prompts.get = lambda name, **variables: name
+    os.environ.pop("AGENT_REVIEW", None)
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    plan = planner.build_plan("bug")
+    gates = plan.steps[3]
+    try:
+        tracker = green_tracker(627)
+        tracker.review, tracker.review_at = None, -1
+        eng.llm = Broken([LLMError("claude exited 1: rate limit"), "not json at all"])
+        outcome = eng._run_gates(gates, plan, [], tracker)
+        assert outcome == "review unavailable: unparseable: not json at all", outcome
+        assert eng.llm.calls == 2, "asked once more before giving up"
+        assert tracker.review is None and tracker.review_error == "unparseable: not json at all"
+        assert "review: unavailable (unparseable: not json at all)" in gates.evidence, gates.evidence
+        tracker.review_at = tracker.writes
+        eng.llm = Broken(['{"findings": []}'])
+        assert eng._run_gates(gates, plan, [], tracker) == "done", "a resumed run with no review asks again"
+        assert tracker.review == [] and tracker.review_error == ""
+    finally:
+        review.collect, review.prompts.get = real_collect, real_get
+
+
+def test_next_offers_commits_only_with_green_gates_and_a_review():
+    from agentic_os_harness import cli
+    fake_root()
+    built = {"result": "success", "family": "bug", "written": ["api/app/models/a.rb"], "files_read": [], "steps": [],
+             "trace_id": "ab" * 16, "gates": {"run_tests": "SUMMARY runs=627 failures=0 errors=0", "run_rubocop": "ok"},
+             "review": []}
+    assert cli.footer_lines(built)[-1].startswith("**Next:** commits on the current branch")
+    red = {**built, "gates": {**built["gates"], "run_tests": "ruby exited 1"}}
+    assert cli.footer_lines(red)[-1] == "**Next:** not ready for commits: run_tests: ruby exited 1 → `--resume abababab`", \
+        cli.footer_lines(red)[-1]
+    down = {**built, "gates": {**built["gates"], "run_tsc": "tsc could not run"}}
+    assert cli.footer_lines(down)[-1].startswith("**Next:** not ready for commits: run_tsc: tsc could not run")
+    judged = {**built, "gates": {**built["gates"], "run_rubocop": "ruby exited 1; 0 new in the files this run wrote",
+                                 "run_eslint": "env exited 2; 0 new in the files this run wrote"}}
+    assert cli.footer_lines(judged)[-1] == "**Next:** not ready for commits: run_eslint: env exited 2; 0 new in the files " \
+                                           "this run wrote → `--resume abababab`", "old offences are green; a runner that never ran is not"
+    unreviewed = {**built, "review": None}
+    assert cli.footer_lines(unreviewed)[-1] == "**Next:** not ready for commits: review unavailable → `--resume abababab`"
+    os.environ["AGENT_REVIEW"] = "off"
+    try:
+        assert cli.footer_lines(unreviewed)[-1].startswith("**Next:** commits on the current branch")
+    finally:
+        del os.environ["AGENT_REVIEW"]
+
+
+def test_claude_bin_resolves_the_binary_off_path():
+    from agentic_os_harness.engine import backends
+    home = Path(tempfile.mkdtemp())
+    (home / ".local/bin").mkdir(parents=True)
+    (home / ".local/bin/claude").write_text("#!/bin/sh\n")
+    (home / ".local/bin/claude").chmod(0o755)
+    real_home, real_path = os.environ.get("HOME"), os.environ.get("PATH")
+    os.environ["HOME"], os.environ["PATH"] = str(home), "/usr/bin"
+    os.environ.pop("CLAUDE_BIN", None)
+    backends.claude_bin.cache_clear()
+    try:
+        assert backends.claude_bin() == str(home / ".local/bin/claude")
+        assert backends.ClaudeCLI("sonnet")._base_cmd()[0] == str(home / ".local/bin/claude")
+        backends.claude_bin.cache_clear()
+        os.environ["CLAUDE_BIN"] = "/opt/elsewhere/claude"
+        assert backends.claude_bin() == "/opt/elsewhere/claude", "the env var wins, checked or not"
+    finally:
+        os.environ["HOME"], os.environ["PATH"] = real_home, real_path
+        os.environ.pop("CLAUDE_BIN", None)
+        backends.claude_bin.cache_clear()
+
+
+def test_preflight_names_what_is_missing_before_a_token_is_spent():
+    from agentic_os_harness import cli
+    from agentic_os_harness.engine import backends
+    root = fake_root()
+    (root / "api").mkdir()
+    (root / "frontend").mkdir()
+    real = (os.environ.get("PHOENIX_COLLECTOR_ENDPOINT"), os.environ.get("CLAUDE_BIN"), cli.probe)
+    os.environ["PHOENIX_COLLECTOR_ENDPOINT"] = "http://127.0.0.1:9"  # discard port: nothing listens
+    os.environ["CLAUDE_BIN"] = str(root / "no-claude")
+    backends.claude_bin.cache_clear()
+    probed = []
+    cli.probe = lambda cmd, problems: probed.append(cmd) or problems.append(f"{cmd[0]} exited 2: connection refused") or ""
+    try:
+        problems, warnings = cli.preflight()
+    finally:
+        cli.probe = real[2]
+        for key, value in (("PHOENIX_COLLECTOR_ENDPOINT", real[0]), ("CLAUDE_BIN", real[1])):
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        backends.claude_bin.cache_clear()
+    heads = ["claude not runnable: ", "phoenix unreachable at http://127.0.0.1:9 (", "postgres: ", f"{root}/api/.env missing"]
+    assert len(problems) == 4 and all(p.startswith(h) for p, h in zip(problems, heads, strict=True)), problems
+    assert probed and probed[0][0].endswith("psql") and "select 1" in " ".join(probed[0])
+    assert warnings == [f"frontend/node_modules/.bin has no tsc and no vitest: a run that writes under frontend/ pauses at "
+                        f"the gates (npm ci in {root}/frontend)"], warnings
+
+
+# The plan the user approved in run 4dd8ee02 (var/logs/run-20261116-095259.log), its four steps as the model wrote them.
+PLAN_4DD8EE02 = """**Goal:** el costo unitario sale como objeto Money y la ubicación no existe en la cadena
+**Prior art:** api/app/serializers/branch_stock_serializer.rb:13-15
+1. api/app/serializers/branch_stock_serializer.rb:7 - sustituir unit_cost por un bloque numérico y añadir location_name; \
+lo prueba api/test/serializers/branch_stock_serializer_test.rb (new file).
+2. frontend/src/services/StockService.ts:8-24 y frontend/src/services/StockService.ts:81-102 - añadir locationName; \
+lo prueba frontend/src/views/inventory/__tests__/StockTable.test.tsx (new file).
+3. frontend/src/views/inventory/StockTable.tsx:46-56 - añadir columna 'Ubicación'; mismo test del punto 2.
+4. Filtros: al leer el controlador de stocks en fix, corregir el parámetro que no filtre; lo prueba el mismo test del \
+punto 2 o una prueba nueva en api/test/requests/branch_stocks_request_test.rb solo si el cambio la deja roja.
+**Risks:** si unit_cost_cents es 0 el costo sigue mostrando '—'
+Discarded: api/app/models/bin_stock.rb: es la ubicación por contenedor."""
+WRITTEN_4DD8EE02 = ("api/app/serializers/branch_stock_serializer.rb", "api/test/serializers/branch_stock_serializer_test.rb",
+                    "frontend/src/services/StockService.ts", "frontend/src/views/inventory/__tests__/StockTable.test.tsx",
+                    "frontend/src/views/inventory/StockTable.tsx")
+
+
+def test_a_plan_step_that_names_no_file_to_write_stays_open_not_a_closing_check():
+    # Run 4dd8ee02: step 4 named only an existing test, read-only in a bug, so it became a "gate": the plan read
+    # "3 + 1 closing check", fix never opened the controller and the report said "done 3/3".
+    items = planner.items(PLAN_4DD8EE02, "bug")
+    assert (items[3].n, items[3].status, items[3].targets) == (4, "pending", [])
+    plan = planner.build_plan("bug")
+    plan.items = items
+    assert planner.items_line(plan) == "done 0/4 · pending: 1, 2, 3, 4"
+    planner.refresh_items(plan, BudgetTracker())
+    assert items[3].status == "pending", "no target is not every target written"
+    assert planner.items("4. Filtros: corregir el parámetro que no filtre", "bug")[0].status == "pending", \
+        "work that names no file is still work"
+    assert planner.items("5. Cierre: run_tests de toda la suite en verde, run_rubocop y self_check.", "bug")[0].status == "gate"
+
+
+def test_an_open_plan_item_closes_on_fixs_line_for_it_or_is_deferred_with_its_reason():
+    eng = Engine.__new__(Engine)
+
+    def built():
+        plan = planner.build_plan("bug")
+        plan.items = planner.items(PLAN_4DD8EE02, "bug")
+        tracker = BudgetTracker()
+        for path in WRITTEN_4DD8EE02:
+            tracker.note_write(path)
+        planner.refresh_items(plan, tracker)
+        return plan, tracker, next(s for s in plan.steps if s.name == "fix")
+    plan, tracker, fix = built()
+    evidence = "1. api/app/serializers/branch_stock_serializer.rb:7 - unit_cost sale como número"
+    first = eng._accept_finish(fix, {"evidence": evidence}, tracker, "bug", plan)
+    assert first.startswith("plan items still pending: 4 (no file named)"), first
+    # The note the build of run 4dd8ee02 wrote, word for word: the harness dropped it and printed "done 3/3".
+    notes = "item 4: no se hizo; no leí el controlador de stocks"
+    assert eng._accept_finish(fix, {"evidence": evidence, "notes": notes}, tracker, "bug", plan) is True
+    assert (plan.items[3].status, plan.items[3].reason) == ("deferred", "no se hizo; no leí el controlador de stocks")
+    assert planner.items_line(plan) == "done 3/4 · deferred: 4"
+    plan, tracker, fix = built()
+    tracker.note_write("api/app/controllers/api/v1/branch_stocks_controller.rb")
+    done = evidence + "\n4. api/app/controllers/api/v1/branch_stocks_controller.rb:46 - el filtro q también busca por nombre"
+    assert eng._accept_finish(fix, {"evidence": done}, tracker, "bug", plan) is True
+    assert plan.items[3].status == "done" and planner.items_line(plan) == "done 4/4"
+    plan, tracker, fix = built()
+    unwritten = evidence + "\n4. api/app/controllers/api/v1/branch_stocks_controller.rb:46 - ya filtraba"
+    assert eng._accept_finish(fix, {"evidence": unwritten}, tracker, "bug", plan) is not True, \
+        "a line that names an unwritten file"
+
+
+def test_a_plan_whose_step_names_no_file_is_refused_once_with_the_step_named():
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    plan = planner.build_plan("bug")
+    diagnose = next(s for s in plan.steps if s.name == "diagnose")
+    tracker = BudgetTracker()
+    for path in ("api/app/serializers/branch_stock_serializer.rb", "frontend/src/services/StockService.ts",
+                 "frontend/src/views/inventory/StockTable.tsx"):
+        tracker.note_read(path)
+    refusal = eng._accept_finish(diagnose, {"evidence": PLAN_4DD8EE02}, tracker, "bug", plan)
+    assert refusal is not True and refusal.startswith("step 4 names no file it changes"), refusal
+    assert "Discarded" in refusal and tracker.kept_evidence["diagnose"] == PLAN_4DD8EE02
+    assert eng._accept_finish(diagnose, {"evidence": PLAN_4DD8EE02}, tracker, "bug", plan) is True, "refused once"
+    whole = BudgetTracker()
+    whole.note_read("api/app/serializers/branch_stock_serializer.rb")
+    three = "\n".join(line for line in PLAN_4DD8EE02.splitlines() if not line.startswith(("4.", "punto 2 o")))
+    assert eng._accept_finish(diagnose, {"evidence": three}, whole, "bug", plan) is True, "every step names its file"
+
+
+RED_INVOICE = ("Failure:\nInvoiceSerializerTest#test_exposes_the_supplier_name "
+               "[test/serializers/invoice_serializer_test.rb:13]:\nExpected: \"Proveedora Acme\"\n  Actual: nil\n\n"
+               "bin/rails test test/serializers/invoice_serializer_test.rb:10\n\n")
+
+
+def test_a_suite_red_only_in_tests_red_before_the_run_is_not_the_runs_gate():
+    # Run 4dd8ee02: InvoiceSerializerTest was red on master (b945c2a) and "gates red" has no way out for a bug, whose
+    # existing tests are read-only. Judged as rubocop's offences are: what the tree carried before the run is not the run's.
+    from agentic_os_harness import cli
+    from agentic_os_harness.tools.format import ToolResult
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    invoice = "api/test/serializers/invoice_serializer_test.rb"
+
+    def after_suite(failures=1, wrote=(), plan_text="**Goal:** g\n1. app/models/x.rb:1 - the fix\nDiscarded: none"):
+        tracker = green_tracker(627)
+        for path in wrote:
+            tracker.note_write(path)
+        tracker.rubocop_ok = tracker.selfcheck_ok = True
+        tracker.review, tracker.review_at = [], tracker.writes
+        eng._track("run_tests", {}, ToolResult(False, RED_INVOICE + f"SUMMARY runs=628 failures={failures} errors=0",
+                                               error="the suite is red"), tracker)
+        plan = planner.build_plan("bug")
+        next(s for s in plan.steps if s.name == "diagnose").evidence = plan_text
+        return tracker, plan
+
+    def before(red=True):
+        asked = []
+        result = (ToolResult(False, RED_INVOICE + "SUMMARY runs=2 failures=1 errors=0", error="the suite is red") if red
+                  else ToolResult(True, "SUMMARY runs=2 failures=0 errors=0"))
+        return asked, lambda suite, tests, written: asked.append((suite, tests)) or result
+    tracker, plan = after_suite()
+    assert tracker.test_summaries[-1]["failing"] == [invoice]
+    assert eng._gate_verdict(tracker, "bug") == "gates red"
+    asked, tracker.baselines.red_before = before()
+    eng._judge_red(tracker, plan)
+    assert asked == [("rails", [invoice])] and tracker.test_summaries[-1]["predates"] == [invoice]
+    assert tracker.gates["run_tests"] == f"SUMMARY runs=628 failures=1 errors=0; 0 new (already red before this run: {invoice})"
+    assert eng._gate_verdict(tracker, "bug") is True
+    assert not cli.NOT_GREEN.search(tracker.gates["run_tests"]) and cli.NOT_GREEN.search("SUMMARY runs=628 failures=1 errors=0")
+    eng._judge_red(tracker, plan)
+    assert len(asked) == 1, "judged once per suite run"
+    # The same red, green without the run's files: the run broke it.
+    tracker, plan = after_suite()
+    asked, tracker.baselines.red_before = before(red=False)
+    eng._judge_red(tracker, plan)
+    assert asked and eng._gate_verdict(tracker, "bug") == "gates red"
+    # More failures now than without the run's files: one of them is new.
+    tracker, plan = after_suite(failures=2)
+    asked, tracker.baselines.red_before = before()
+    eng._judge_red(tracker, plan)
+    assert eng._gate_verdict(tracker, "bug") == "gates red"
+    # A red test the run wrote, or one the plan names as its gate, is never the project's: nothing is measured.
+    for kwargs in ({"wrote": (invoice,)}, {"plan_text": f"**Goal:** g\n1. app/models/x.rb:1 - turns {invoice} green"}):
+        tracker, plan = after_suite(**kwargs)
+        asked, tracker.baselines.red_before = before()
+        eng._judge_red(tracker, plan)
+        assert asked == [] and eng._gate_verdict(tracker, "bug") == "gates red", kwargs
+    # Named only under Discarded ("rojo del proyecto, no se toca") it is still the project's.
+    tracker, plan = after_suite(plan_text=f"**Goal:** g\n1. app/models/x.rb:1 - the fix\nDiscarded: {invoice}: ajeno")
+    asked, tracker.baselines.red_before = before()
+    eng._judge_red(tracker, plan)
+    assert asked and eng._gate_verdict(tracker, "bug") is True
+
+
+def test_red_before_runs_the_tests_with_the_runs_files_put_back_and_restores_them():
+    from agentic_os_harness.engine import baseline
+    from agentic_os_harness.tools.format import ToolResult
+    root = fake_root()
+    edited, created = root / "api/app/models/x.rb", root / "api/app/models/y.rb"
+    edited.parent.mkdir(parents=True)
+    edited.write_text("after")
+    created.write_text("created by the run")
+    baselines = baseline.Baselines()
+    baselines.old = {"api/app/models/x.rb": "before", "api/app/models/y.rb": None}
+    seen = {}
+    real = baseline.ruby.run_tests
+
+    def suite(paths):
+        seen.update(edited=edited.read_text(), created=created.exists(), paths=paths)
+        return ToolResult(True, "SUMMARY runs=1 failures=0 errors=0")
+    baseline.ruby.run_tests = suite
+    try:
+        result = baselines.red_before("rails", ["api/test/models/a_test.rb"], {"api/app/models/x.rb", "api/app/models/y.rb"})
+    finally:
+        baseline.ruby.run_tests = real
+    assert result.ok and seen == {"edited": "before", "created": False, "paths": ["api/test/models/a_test.rb"]}, seen
+    assert edited.read_text() == "after" and created.read_text() == "created by the run", "the tree goes back"
+
+
+def test_frontend_tools_without_their_binary_say_not_installed_and_never_call_npx():
+    # Run 4dd8ee02: no node_modules, so npx fetched ESLint 10.15.0 for a project on ^9.17.0 ("env exited 2") and printed
+    # tsc's red "This is not the tsc command you are looking for" banner, whose blank first line became the Verify line.
+    from agentic_os_harness.engine import gates, tracking
+    from agentic_os_harness.tools import node
+    from agentic_os_harness.tools.format import ToolResult
+    root = fake_root()
+    (root / "frontend/src").mkdir(parents=True)
+    (root / "frontend/src/a.ts").write_text("export const a = 1\n")
+    real = node.run_command, node.subprocess.run
+
+    def npx(*args, **kwargs):
+        raise AssertionError("npx must not run")
+    node.run_command = node.subprocess.run = npx
+    try:
+        tsc, eslint = node.run_tsc(["frontend/src/a.ts"]), node.run_eslint(["frontend/src/a.ts"])
+    finally:
+        node.run_command, node.subprocess.run = real
+    assert tsc.error == "tsc is not installed in frontend/ (npm ci)", tsc.error
+    assert eslint.error == "eslint is not installed in frontend/ (npm ci)", eslint.error
+    assert tracking.gate_line("run_tsc", tsc) == tsc.error and gates.UNAVAILABLE.search(tsc.error)
+    banner = ToolResult(False, "\x1b[41m          \x1b[0m\nThis is not the tsc command you are looking for",
+                        error="tsc could not run")
+    assert tracking.gate_line("run_tsc", banner) == "tsc could not run"
+    counted = ToolResult(False, "71 type errors in the project, 3 in the given files\nsrc/a.ts(1,1): error TS1: x",
+                         error="type errors in the given files")
+    assert tracking.gate_line("run_tsc", counted) == "71 type errors in the project, 3 in the given files"
+
+
+def test_a_plan_that_writes_the_frontend_without_its_tooling_is_not_built():
+    # Run 4dd8ee02: preflight said "a run that writes under frontend/ pauses at the gates", then "preflight ok", and the
+    # build spent $0.24 to reach that pause.
+    root = fake_root()
+    (root / "frontend").mkdir()
+    plan = planner.build_plan("bug")
+    plan.items = planner.items(PLAN_4DD8EE02, "bug")
+    assert Engine._tooling_missing(plan) == "", "no package.json: not a frontend that declares tooling"
+    (root / "frontend/package.json").write_text("{}")
+    said = Engine._tooling_missing(plan)
+    assert said.startswith("frontend/ has no node_modules/.bin/tsc and the plan writes "
+                           "frontend/src/services/StockService.ts"), said
+    assert f"npm ci in {root}/frontend" in said
+    plan.items = planner.items("1. api/app/models/x.rb:1 - the fix", "bug")
+    assert Engine._tooling_missing(plan) == "", "a plan that writes only api/ owes no frontend gate"
+    plan.items = planner.items(PLAN_4DD8EE02, "bug")
+    (root / "frontend/node_modules/.bin").mkdir(parents=True)
+    (root / "frontend/node_modules/.bin/tsc").write_text("")
+    assert Engine._tooling_missing(plan) == ""
+
+
+def test_a_frontend_plan_without_tooling_ends_planned_before_the_approval_is_awaited():
+    root = fake_root()
+    (root / "frontend/src").mkdir(parents=True)
+    (root / "frontend/package.json").write_text("{}")
+    (root / "frontend/src/a.ts").write_text("export const a = 1\n")
+    plan_text = ("**Goal:** g\\n**Prior art:** none\\n**Risks:** none\\n"
+                 "1. frontend/src/a.ts:1 - the fix; gate run_tsc\\nDiscarded: none")
+
+    class Fake:
+        model = "fake"
+        tokens_in = tokens_out = 0
+
+        def __init__(self):
+            self.replies = ['<function=read_file{"path": "frontend/src/a.ts"}></function>',
+                            f'<function=finish_step{{"evidence": "{plan_text}"}}></function>']
+
+        def chat(self, messages, tools):
+            if tools is None:
+                return {"role": "assistant", "content": '{"family": "add"}'}, {}
+            return {"role": "assistant", "content": self.replies.pop(0)}, {}
+    waited = []
+    with _Patched():
+        eng = _engine_for(Fake())
+        episode = eng._run("add a", approve=False, approval=lambda trace_id: waited.append(trace_id) or "ok")
+    assert episode["result"] == "planned" and waited == [], (episode["result"], episode["stop_reason"], waited)
+    from agentic_os_harness import cli
+    assert "npm ci" in episode["blocked"] and any("npm ci" in line for line in cli.footer_lines(episode)), episode["blocked"]
+    assert any("plan ready, not built" in e for e in eng.events), eng.events
+
+
+def test_the_result_line_names_a_pause_once():
+    from agentic_os_harness import cli
+    episode = {"result": "paused", "stop_reason": "paused (gates: gates unavailable: run_eslint: env exited 2; done 3/3)",
+               "rounds": 19, "duration": 144.3, "tokens_in": 10, "tokens_cached": 4, "tokens_out": 2, "cost_usd": 0.47}
+    assert cli.result_line(episode).startswith(
+        "result: paused (gates: gates unavailable: run_eslint: env exited 2; done 3/3) after 19 rounds"), cli.result_line(episode)
+    done = {**episode, "result": "success", "stop_reason": "completed"}
+    assert cli.result_line(done).startswith("result: success (completed) after 19 rounds")
+
+
+ASKS_4DD8EE02 = ["los filtros funcionen", "costo unitario muestre el precio", "campo con la ubicación del producto"]
+
+
+def test_understand_reads_the_asks_and_the_plan_answers_each_or_is_refused_once():
+    # Run 4dd8ee02: three things asked, a plan whose Risks line said the cost still shows '—' at 0, and no step for filters.
+    fake_root()
+
+    class Fake:
+        def chat(self, messages, tools):
+            return {"role": "assistant", "content": json.dumps({"verb": "fix", "must_not": [], "scope": [], "all": False,
+                                                                "assumes": [], "asks": ASKS_4DD8EE02})}, {}
+    real = planner.prompts.get
+    planner.prompts.get = lambda name, **variables: ""
+    try:
+        found = planner.understand(Fake(), "Stock ...")
+    finally:
+        planner.prompts.get = real
+    assert found["asks"] == ASKS_4DD8EE02
+    assert planner.understood_line(found).endswith(
+        "; asks: (1) los filtros funcionen; (2) costo unitario muestre el precio; (3) campo con la ubicación del producto")
+    old = {"verb": "fix", "must_not": [], "scope": [], "all": False, "assumes": []}
+    assert "asks" not in planner.understood_line(old), "an episode recorded before asks existed prints as before"
+    plan = planner.build_plan("bug")
+    plan.understood = found
+    diagnose = next(s for s in plan.steps if s.name == "diagnose")
+    tracker = BudgetTracker()
+    partial = "1. a.rb:1 - número (ask 2)\n2. b.tsx:1 - columna (ask 3)\nDiscarded: none"
+    refusal = Engine._asks_covered(diagnose, partial, tracker, "bug", plan)
+    assert refusal.startswith("the plan answers no ask 1 (los filtros funcionen)"), refusal
+    assert tracker.kept_evidence["diagnose"] == partial
+    assert Engine._asks_covered(diagnose, partial, tracker, "bug", plan) is True, "refused once"
+    whole = partial + "\n- filtros: el parámetro q ya filtra en el controlador (ask 1)"
+    assert Engine._asks_covered(diagnose, whole, BudgetTracker(), "bug", plan) is True
+    plan.understood = {**old, "asks": ["una sola cosa"]}
+    assert Engine._asks_covered(diagnose, "1. a.rb:1 - x", BudgetTracker(), "bug", plan) is True, "one ask: nothing to map"
+    plan.understood = old
+    assert Engine._asks_covered(diagnose, "1. a.rb:1 - x", BudgetTracker(), "bug", plan) is True
+
+
+def test_the_reviewer_reads_the_instruction_and_its_asks():
+    # Until run 4dd8ee02 the reviewer got the family and the diff: nothing told it what the change was for.
+    from agentic_os_harness.reflect import review
+    fake_root()
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    eng.llm = None
+    seen = []
+    real = review.collect, review.findings
+    review.collect = lambda paths, read=(), **kw: "## diff a.rb\n+x"
+    review.findings = lambda llm, family, bundle, why=None: seen.append(bundle) or []
+    plan = planner.build_plan("bug")
+    plan.understood = {"verb": "fix", "must_not": [], "scope": [], "all": False, "assumes": [], "asks": ASKS_4DD8EE02}
+    next(s for s in plan.steps if s.name == "diagnose").evidence = PLAN_4DD8EE02
+    tracker = green_tracker(627)
+    tracker.review, tracker.review_at = None, -1  # not reviewed yet: the first pass reads the whole diff
+    tracker.instruction = "Stock: debe mostrar el precio"
+    try:
+        eng._review(tracker, "bug", asked=eng._asked(tracker, plan))
+        eng._review(tracker, "bug", asked=eng._asked(tracker, plan))
+    finally:
+        review.collect, review.findings = real
+    assert seen[0] == ("## instruction\nStock: debe mostrar el precio\n(1) los filtros funcionen\n"
+                       "(2) costo unitario muestre el precio\n(3) campo con la ubicación del producto\n"
+                       "Discarded: api/app/models/bin_stock.rb: es la ubicación por contenedor.\n\n## diff a.rb\n+x"), seen[0]
+    # Run 9efb9538: the second pass held one new test, the reviewer read the asks against it, reported "asks (2) and
+    # (3) are not delivered" and the run paused on a finding about files it was never shown.
+    assert seen[1] == "## diff a.rb\n+x", "a second pass reads only what was written since: the asks are not judged on it"
+    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    assert '"## instruction"' in src and '"asks": [' in src and "(ask N)" in planner.PLAN_REPORT
+
+
+def test_run_runner_runs_ruby_in_the_test_environment_rolled_back_and_only_before_the_build():
+    # Run 4dd8ee02 planned on "lo más probable es que unit_cost salga como un objeto Money": nothing could run the line.
+    from agentic_os_harness.tools.format import ToolResult
+    fake_root()
+    seen = {}
+    real = ruby.run_command, ruby.ruby_bin, ruby.ruby_env
+
+    def ran(cmd, cwd, timeout, env=None):
+        seen.update(cmd=cmd, timeout=timeout, env=env)
+        return ToolResult(True, '{"cents" => 1, "currency_iso" => "MXN"}')
+    ruby.run_command, ruby.ruby_bin, ruby.ruby_env = ran, lambda: "ruby", lambda: {"PATH": "/bin"}
+    try:
+        result = registry.dispatch("run_runner", {"code": "puts Money.new(1).as_json"}, "diagnose")
+        in_fix = registry.dispatch("run_runner", {"code": "puts 1"}, "fix")
+        empty = registry.dispatch("run_runner", {"code": "  "}, "diagnose")
+    finally:
+        ruby.run_command, ruby.ruby_bin, ruby.ruby_env = real
+    assert result.ok and "currency_iso" in result.content
+    assert seen["cmd"][:5] == ["ruby", "bin/rails", "runner", "-e", "test"] and "ActiveRecord::Rollback" in seen["cmd"][5]
+    assert seen["env"] == {"PATH": "/bin", "AGENT_RUNNER_CODE": "puts Money.new(1).as_json"} and seen["timeout"] == 60
+    assert in_fix.error == "unknown tool run_runner in step fix" and empty.error == "name the Ruby to run"
+    offered = {step: [t["function"]["name"] for t in registry.tools_for_step(step)] for step in ("diagnose", "locate", "fix")}
+    assert "run_runner" in offered["diagnose"] and "run_runner" in offered["locate"] and "run_runner" not in offered["fix"]
+
+
+def test_the_test_map_asks_for_the_value_that_makes_the_changed_line_run():
+    # Run 4dd8ee02's serializer test built BranchStock.new and asserted location_name is nil: the lookup never ran.
+    root = fake_root()
+    (root / "api/test/models").mkdir(parents=True)
+    (root / "api/test/models/x_test.rb").write_text("class XTest\nend\n" * 40)
+    assert "not only nil" in planner.test_map(), planner.test_map()
+
+
+# Step 5 of the plan run ad907ae9 built (var/logs/run-20261116-133844.log): the judge found its filter hides barcode matches.
+UNCONFIRMED_STEP = ("5. frontend/src/views/inventory/StockTable.tsx:24 - sustituir `const filtered = data` por un filtro local "
+                    "sobre searchValue. Gate: el mismo StockTable.test.tsx del punto 4. Causa sin confirmar (no se leyó "
+                    "ListFilterBar.tsx). (ask 1)")
+
+
+def test_a_step_whose_cause_the_plan_calls_unconfirmed_is_refused_once_then_deferred_not_built():
+    # Run ad907ae9: the plan said "Causa sin confirmar", the harness counted the step as any other, the build wrote it,
+    # and the reviewer had no way to know the cause was a guess.
+    fake_root()
+    plan_text = ("**Goal:** g\n**Prior art:** none\n4. frontend/src/views/inventory/StockTable.tsx:46-56 - columna Ubicación\n"
+                 + UNCONFIRMED_STEP + "\n**Risks:** none\nDiscarded: none")
+    items = planner.items(plan_text, "bug")
+    assert [(i.n, i.status) for i in items] == [(4, "pending"), (5, "deferred")]
+    assert items[1].reason == planner.UNCONFIRMED_REASON
+    assert planner.items("1. api/app/models/x.rb:3 - the guard; the cause is unconfirmed", "bug")[0].status == "deferred"
+    assert planner.items("1. api/app/models/x.rb:3 - the guard, confirmed with run_runner", "bug")[0].status == "pending"
+    plan = planner.build_plan("bug")
+    plan.items = items
+    tracker = BudgetTracker()
+    tracker.note_write("frontend/src/views/inventory/StockTable.tsx")
+    planner.refresh_items(plan, tracker)
+    assert [i.status for i in plan.items] == ["done", "deferred"], "item 4 wrote the same file: item 5 was still not built"
+    assert planner.items_line(plan) == "done 1/2 · deferred: 5"
+    fix = next(s for s in plan.steps if s.name == "fix")
+    assert f"Do not build item 5: {planner.UNCONFIRMED_REASON}" in Engine._plan_status(plan, fix, tracker)
+    eng = Engine.__new__(Engine)
+    eng.on_event = lambda kind, text: None
+    diagnose = next(s for s in plan.steps if s.name == "diagnose")
+    reading = BudgetTracker()
+    reading.note_read("frontend/src/views/inventory/StockTable.tsx")
+    refusal = eng._accept_finish(diagnose, {"evidence": plan_text}, reading, "bug", planner.build_plan("bug"))
+    assert refusal is not True and refusal.startswith("step 5 calls its cause unconfirmed"), refusal
+    assert "run_runner" in refusal and "Discarded" in refusal and reading.kept_evidence["diagnose"] == plan_text
+    again = eng._accept_finish(diagnose, {"evidence": plan_text}, reading, "bug", planner.build_plan("bug"))
+    assert again is True, "refused once"
+    assert "unconfirmed" in planner.PLAN_REPORT and "is a step, not a risk" in planner.PLAN_REPORT
+
+
+def test_the_reviewer_reads_the_methods_the_change_calls_in_a_neighbour_too_long_to_send():
+    # Run ad907ae9: the serializer called warehouse_location.full_path; warehouse_location.rb (6,102 characters, over
+    # WHOLE_FILE_LIMIT) was dropped from the bundle, so no reader saw that full_path walks parent once per row.
+    import subprocess
+    from agentic_os_harness.reflect import review
+    root = fake_root()
+    subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+    (root / "api/app/models").mkdir(parents=True)
+    (root / "api/app/serializers").mkdir(parents=True)
+    filler = "".join(f"  def other_{n}\n    {n}\n  end\n\n" for n in range(260))
+    model = ("class WarehouseLocation < ApplicationRecord\n" + filler
+             + "  def ancestors\n    node, list = parent, []\n    while node\n      list.unshift(node)\n"
+               "      node = node.parent\n"
+               "    end\n    list\n  end\n\n  def full_path\n    (ancestors.map(&:name) + [ name ]).join(\" › \")\n  end\nend\n")
+    assert len(model) > review.WHOLE_FILE_LIMIT
+    (root / "api/app/models/warehouse_location.rb").write_text(model)
+    serializer = "api/app/serializers/branch_stock_serializer.rb"
+    (root / serializer).write_text("class BranchStockSerializer\n  attribute :location_name do |bs|\n"
+                                   "    WarehouseLocation.none; bs.default_location&.warehouse_location&.full_path\n  end\nend\n")
+    bundle = review.collect([serializer], {"api/app/models/warehouse_location.rb"})
+    assert "## context api/app/models/warehouse_location.rb (the methods the change calls)" in bundle, bundle[:400]
+    assert "def full_path" in bundle and "def ancestors" in bundle, "full_path, and what full_path itself calls"
+    assert "node = node.parent" in bundle and "def other_7" not in bundle
+    src = (Path(__file__).resolve().parents[1] / "seed_prompts.py").read_text()
+    for phrase in ("does not preload", "reads every tenant's rows"):
+        assert phrase in src, phrase
 
 
 if __name__ == "__main__":

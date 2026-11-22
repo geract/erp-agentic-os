@@ -19,7 +19,7 @@ from agentic_os_harness.cli import interrupt_on_signals, load_env, printer
 from agentic_os_harness.engine.loop import PATH_LINE, TEST_SUMMARY, Engine, backend
 from agentic_os_harness.research import index
 from agentic_os_harness.tools import node, ruby
-from agentic_os_harness.tools.format import ToolResult
+from agentic_os_harness.tools.format import ToolResult, probe, psql_bin  # noqa: F401 - the eval's preflight shares the CLI's
 from evals import judge, labels, mutate
 
 RESULT_BLOCK = re.compile(r"^\s*(tool )?result:\s*$", re.MULTILINE)
@@ -208,29 +208,6 @@ def task_diff(root: str, task: dict, mutated: str | None) -> str:
         diff += "".join(difflib.unified_diff(mutated.splitlines(keepends=True), final.splitlines(keepends=True),
                                              f"a/{mutation['file']}", f"b/{mutation['file']}", n=CONTEXT))
     return diff
-
-
-def probe(cmd: list[str], problems: list[str]) -> str:
-    """A preflight check that cannot run is not a clean check: an absent binary or a failing
-    command must reach `problems`, or an empty stdout reads as "nothing wrong here"."""
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except OSError as exc:
-        problems.append(f"{cmd[0]} could not run ({exc}); preflight cannot clear this machine")
-        return ""
-    # pgrep exits 1 with no output when nothing matched, which is the answer, not a failure.
-    if proc.returncode not in (0, 1) or (proc.returncode == 1 and proc.stderr.strip()):
-        problems.append(f"{cmd[0]} exited {proc.returncode}: {proc.stderr.strip()[:200]}")
-    return proc.stdout.strip()
-
-
-def psql_bin() -> str:
-    """psql as node_bin() finds node: the shell that launches an eval need not carry Postgres on its PATH
-    (2026-11-06: six rows died in preflight on `psql: No such file`). The bare name stays as the last resort
-    so probe() reports the absence as before."""
-    candidates = (shutil.which("psql"), "/opt/homebrew/opt/postgresql@14/bin/psql", "/opt/homebrew/bin/psql",
-                  "/Applications/Postgres.app/Contents/Versions/latest/bin/psql")
-    return next((c for c in candidates if c and os.access(c, os.X_OK)), "psql")
 
 
 def preflight(root: str, task: dict | None = None):

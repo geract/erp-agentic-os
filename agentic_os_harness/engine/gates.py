@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from agentic_os_harness import layout
 from agentic_os_harness.engine import planner
-from agentic_os_harness.engine.tracking import PATH_LINE, WRITING_FAMILIES
+from agentic_os_harness.engine.tracking import PATH_LINE, RAILS_FAILED, TEST_SUMMARY, VITEST_FAILED, WRITING_FAMILIES
 from agentic_os_harness.memory.working import PATHS
 from agentic_os_harness.reflect import review
 from agentic_os_harness.tools import files, node
@@ -73,12 +73,35 @@ def rendered_by_a_test(view: str) -> bool:
     return any(imports(test, name) or any(imports(test, parent) for parent in parents) for test in tests)
 
 
+UNAVAILABLE = re.compile(r"could not run|not installed|No such file|command not found|exited 12[67]|env exited \d")
+RAILS_GATES = ("run_tests", "run_rubocop", "self_check")
+FRONTEND_GATES = ("run_vitest", "run_tsc", "run_eslint")
+
+
+def unavailable_gates(tracker, rails: bool, frontend) -> list[str]:
+    """The gates of the code bases the run owes that never ran: a runner that did not start (tracker.runner_errors),
+    a tool that could not run (its gate line), or vitest absent while the run wrote a frontend test."""
+    # A runner error already opens with the tool's name (tracking._track); a gate line does not.
+    said = {**{name: f"{name}: {line}" for name, line in tracker.gates.items()}, **tracker.runner_errors}
+    owed = (RAILS_GATES if rails else ()) + (FRONTEND_GATES if frontend else ())
+    down = [said[name] for name in owed if name in said and UNAVAILABLE.search(said[name])]
+    if frontend and not node.vitest_installed() and any(layout.is_test(p) for p in frontend) and "run_vitest" not in said:
+        down.append(f"run_vitest: {node.NO_VITEST}")
+    return down
+
+
+def is_red(summary: dict) -> bool:
+    """Failures or errors that are the run's: a red measured as already there before the run wrote (FinishGates._judge_red)
+    is the project's, as an offence a file already carried is."""
+    return bool(summary["failures"] or summary["errors"]) and not summary.get("predates")
+
+
 def red_suites(tracker) -> set[str]:
     """The suites whose last run is red: rails, vitest, both or neither."""
     last: dict[str, dict] = {}
     for summary in tracker.test_summaries:
         last[summary.get("suite", "rails")] = summary
-    return {suite for suite, summary in last.items() if summary["failures"] or summary["errors"]}
+    return {suite for suite, summary in last.items() if is_red(summary)}
 
 
 def refused(family: str, name: str, args: dict, forbidden=(), red=(), created=()) -> str:
@@ -221,11 +244,13 @@ class FinishGates:
             # never returned to. Once per step, like the unread files: the second finish goes through and the
             # report lists what stayed pending, for --resume.
             planner.defer_items(plan, args.get("notes") or "")
+            planner.close_open_items(plan, evidence, tracker.written | tracker.written_before)
             pending = planner.pending_items(plan)
             if pending and step.name not in tracker.items_nudged:
                 tracker.items_nudged.add(step.name)
                 tracker.kept_evidence[step.name] = evidence
-                return ("plan items still pending: " + "; ".join(f"{i.n} ({', '.join(i.targets)})" for i in pending)
+                return ("plan items still pending: "
+                        + "; ".join(f"{i.n} ({', '.join(i.targets) or 'no file named'})" for i in pending)
                         + ". Write each one, or defer it with a notes line `item N: why`. Your evidence is kept")
         if step.name == "confirm":
             if tracker.impact is None:
@@ -296,6 +321,11 @@ class FinishGates:
         verdict = self._report_shape(step, evidence, tracker, family, bool(no_change))
         if verdict is not True:
             return verdict
+        if not no_change:
+            for covered in (self._steps_named, self._steps_confirmed, self._asks_covered):
+                verdict = covered(step, evidence, tracker, family, plan)
+                if verdict is not True:
+                    return verdict
         return self._scope_covered(step, evidence, tracker, family, plan)
 
     def _gate_verdict(self, tracker, family):
@@ -304,6 +334,11 @@ class FinishGates:
         with), True when every gate of every written code base is green."""
         rails, frontend = self._owes(tracker)
         owed = ({"rails"} if rails else set()) | ({"vitest"} if frontend else set())
+        down = unavailable_gates(tracker, rails, frontend)
+        if down:
+            # A runner that never started is not a verdict on the code: run b1a595b7 carried "tsc could not run",
+            # "env exited 2" and "vitest is not installed" through two replans and into a "success".
+            return "gates unavailable: " + "; ".join(down)
         if red_suites(tracker) & owed:
             return "gates red"
         verdicts = []
@@ -313,7 +348,49 @@ class FinishGates:
                 verdicts.append(verdict)
         return "gates failed: " + "; ".join(verdicts) if verdicts else True
 
-    def _review(self, tracker, family, beside=None):
+    @staticmethod
+    def _asked(tracker, plan) -> str:
+        """What the change is for, as the reviewer reads it: the instruction, its numbered asks and what the approved plan
+        discarded with why. Without it the reviewer judged a diff against nothing: run 4dd8ee02 was asked to show a price
+        and no reader could say the diff still showed none at 0."""
+        plan_step = next((s for s in plan.steps if s.name == planner.PLAN_STEP.get(plan.family)), None)
+        lines = (plan_step.evidence if plan_step else "").splitlines()
+        cut = next((k for k, line in enumerate(lines) if re.match(r"^\W*Discarded", line)), len(lines))
+        asks = [f"({n}) {ask}" for n, ask in enumerate((plan.understood or {}).get("asks") or [], 1)]
+        return "\n".join([getattr(tracker, "instruction", ""), *asks, *lines[cut:]]).strip()
+
+    def _judge_red(self, tracker, plan):
+        """A suite the gates found red, judged as rubocop's offences are (Baselines.judge): red only in test files the
+        run did not write and its plan does not name outside Discarded, and as red with the run's files put back, is
+        the project's. Run 4dd8ee02 met InvoiceSerializerTest, red on master since b945c2a: "gates red" sent a bug
+        back to fix, where the existing tests are read-only, and no run that wrote under api/ could close. A red with
+        no test file to name, or with more failures than the tree had, stays the run's."""
+        plan_step = next((s for s in plan.steps if s.name == planner.PLAN_STEP.get(plan.family)), None)
+        named = planner.without_discarded(plan_step.evidence if plan_step else "")
+        written = tracker.written | tracker.written_before
+        for suite, name, failed in (("rails", "run_tests", RAILS_FAILED), ("vitest", "run_vitest", VITEST_FAILED)):
+            last = next((s for s in reversed(tracker.test_summaries)
+                         if s.get("suite", "rails") == suite and not s.get("paths")), None)
+            if last is None or not is_red(last) or last.get("judged") or last["writes_at"] != tracker.writes_for(suite):
+                continue
+            last["judged"] = True
+            failing = last.get("failing") or []
+            if not failing or any(t in written or t in named or t.rsplit("/", 1)[-1] in named for t in failing):
+                continue
+            try:
+                before = tracker.baselines.red_before(suite, failing, written)
+            except Exception:  # no ruby, no api/: nothing measured, so the red stays the run's, as before
+                continue
+            counts = TEST_SUMMARY.search(before.content)
+            prefix = layout.FRONTEND_DIR if suite == "vitest" else layout.API_DIR
+            red_before = {f"{prefix}/{path}" for path in failed.findall(before.content)}
+            if counts and set(failing) <= red_before \
+                    and int(counts.group(2)) + int(counts.group(3)) >= last["failures"] + last["errors"]:
+                last["predates"] = failing
+                tracker.gates[name] = f"{tracker.gates.get(name, '')}; 0 new (already red before this run: {', '.join(failing)})"
+                self.on_event("note", f"{name}: red before this run, not its gate: {', '.join(failing)}")
+
+    def _review(self, tracker, family, beside=None, asked=""):
         """The independent read of the diff, once per state of the tree; the files the run read that the written
         ones lean on travel with it (run b7162acf's review never saw the sidebar the written page renders). A second
         review reads only the diffs of the files written since the first and that one's findings: run 80f36044 sent
@@ -323,17 +400,80 @@ class FinishGates:
         earlier = tracker.review if tracker.review_at >= 0 and tracker.review is not None else None
         changed = sorted(tracker.changed_since_review) if earlier is not None else sorted(tracker.written)
         bundle = review.collect(changed, read, earlier=earlier, written=sorted(tracker.written))
+        if asked and earlier is None:
+            # First, so the BUNDLE_LIMIT cut never takes it. Not on a second pass, which holds only the files written
+            # since the first: run 9efb9538's held one new test, and the asks read against it came back "not delivered".
+            bundle = f"## instruction\n{asked}\n\n{bundle}"
+        why: list[str] = []
         if beside is None:
-            found = review.findings(self.llm, family, bundle)
+            found = review.findings(self.llm, family, bundle, why)
         else:
             with ThreadPoolExecutor(1) as pool:
-                reading = pool.submit(contextvars.copy_context().run, review.findings, self.llm, family, bundle)
+                reading = pool.submit(contextvars.copy_context().run, review.findings, self.llm, family, bundle, why)
                 beside()
                 found = reading.result()
+        if found is None:
+            found = review.findings(self.llm, family, bundle, why)  # once more: a rate limit or a garbled answer passes
         tracker.review, tracker.review_at = found, tracker.writes
+        tracker.review_error = "" if found is not None else (why[-1] if why else "no answer")
         tracker.changed_since_review.clear()
-        self.on_event("note", "review unavailable" if found is None else f"review: {len(found)} findings"
+        self.on_event("note", f"review unavailable: {tracker.review_error}" if found is None else f"review: {len(found)} findings"
                       + (" (delta)" if earlier is not None else ""))
+
+    @staticmethod
+    def _steps_named(step, evidence, tracker, family, plan):
+        """Every step of the plan that is not a closing check names the file it changes. Run 4dd8ee02's step 4 said
+        "al leer el controlador de stocks en fix, corregir el parámetro que no filtre": the diagnosis put off to the
+        build, which never made it. Refused once, while the step can still read; after that the item stays open and the
+        build closes or defers it (planner.close_open_items)."""
+        key = f"{step.name}:open"  # beside fix's own key in items_nudged: the same debt, asked at the plan
+        if family not in WRITING_FAMILIES or step.name != planner.PLAN_STEP.get(family) or key in tracker.items_nudged:
+            return True
+        unnamed = [str(i.n) for i in planner.items(planner.without_discarded(evidence), family)
+                   if i.status == "pending" and not i.targets]
+        if not unnamed:
+            return True
+        tracker.items_nudged.add(key)
+        tracker.kept_evidence[step.name] = evidence
+        return (f"step {', '.join(unnamed)} names no file it changes: read the file that holds what it changes and open the "
+                "step with its file:line, or move it to a Discarded line with why nothing changes. Your evidence is kept")
+
+    @staticmethod
+    def _steps_confirmed(step, evidence, tracker, family, plan):
+        """A step the plan calls unconfirmed is sent back once, while the step can still read and run: run ad907ae9 wrote
+        "Causa sin confirmar (no se leyó ListFilterBar.tsx)" one read_file away from knowing. Left unconfirmed, the item
+        is deferred with that reason and the build is told not to write it (planner.items, Engine._plan_status)."""
+        key = f"{step.name}:unconfirmed"  # beside the other debts of the plan's items
+        if family not in WRITING_FAMILIES or step.name != planner.PLAN_STEP.get(family) or key in tracker.items_nudged:
+            return True
+        guessed = [str(i.n) for i in planner.items(planner.without_discarded(evidence), family)
+                   if i.reason == planner.UNCONFIRMED_REASON]
+        if not guessed:
+            return True
+        tracker.items_nudged.add(key)
+        tracker.kept_evidence[step.name] = evidence
+        return (f"step {', '.join(guessed)} calls its cause unconfirmed: confirm it now (read_file what it left unread, "
+                "run_runner what only running shows) and rewrite the step without the word, or move it to a Discarded line "
+                "that says what would confirm it. A step left unconfirmed is not built. Your evidence is kept")
+
+    @staticmethod
+    def _asks_covered(step, evidence, tracker, family, plan):
+        """Every ask understand() numbered is answered by a step or a Discarded line that ends with (ask N). Run 4dd8ee02
+        was asked for working filters, a price in the cost column and a location field; its plan had no step that
+        fixed the filters and a Risks line saying the cost still shows nothing at 0. Refused once. An instruction with
+        one ask has nothing to map."""
+        asks = (plan.understood or {}).get("asks") if plan is not None else None
+        key = f"{step.name}:asks"  # beside the scope's key: the same kind of coverage
+        if not asks or len(asks) < 2 or step.name != planner.PLAN_STEP.get(family) or key in tracker.scope_nudged:
+            return True
+        text = evidence.lower()
+        missing = [f"{n} ({ask})" for n, ask in enumerate(asks, 1) if f"(ask {n})" not in text]
+        if not missing:
+            return True
+        tracker.scope_nudged.add(key)
+        tracker.kept_evidence[step.name] = evidence
+        return ("the plan answers no ask " + ", ".join(missing) + ": end the step that answers each with (ask N), or a "
+                "Discarded line that says why nothing changes for it. Your evidence is kept")
 
     @staticmethod
     def _scope_covered(step, evidence, tracker, family, plan):
@@ -382,12 +522,12 @@ class FinishGates:
         # for "8 runs", and spent its budget on a re-run that hung.
         summaries = [s for s in tracker.test_summaries if s.get("suite", "rails") == "rails"]
         last = summaries[-1] if summaries else None
-        green = last is not None and not (last["failures"] or last["errors"])
+        green = last is not None and not is_red(last)
         writes = tracker.writes_by["api"]
         for i in range(len(summaries) - 1, -1, -1):
             if summaries[i]["runs"] >= baseline:
                 if summaries[i]["writes_at"] == writes and \
-                        not any(s["failures"] or s["errors"] for s in summaries[i:]):
+                        not any(is_red(s) for s in summaries[i:]):
                     last, green = summaries[i], True
                 break
         if last is None or last["writes_at"] != writes:
@@ -426,14 +566,14 @@ class FinishGates:
             last = summaries[-1] if summaries else None
             if last is None or last["writes_at"] != tracker.writes_by["frontend"]:
                 return "run run_vitest after the last write"
-            if last["failures"] or last["errors"]:
+            if is_red(last):
                 return f"the last vitest run is red: {last['failures']} failures, {last['errors']} errors"
             if last["runs"] < baseline:
                 return (f"the last vitest run has {last['runs']} tests, fewer than {baseline}"
                         + (": an add needs a new test" if family == "add" else "; call run_vitest without paths"))
         elif typescript:
-            # The ERP's frontend declares no vitest (frontend/CLAUDE.md), so a summary could never arrive and
-            # no run that wrote there could finish. Once it is installed the suite gates again.
+            # A frontend whose node_modules holds no vitest: a summary could never arrive and no run that wrote there
+            # could finish. Once it is installed (frontend/package.json declares it; npm ci) the suite gates again.
             self.on_event("note", f"vitest is not installed in {layout.FRONTEND_DIR}/: verify runs tsc and eslint only")
         if not typescript:
             return True

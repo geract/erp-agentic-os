@@ -66,8 +66,10 @@ def gate_line(name: str, result) -> str:
     if name in ("run_eslint", "self_check") and result.ok:
         return "ok"  # a green eslint prints the files it read (run 5ec09e0e's Verify line showed a path), not a verdict
     first = next((line.strip() for line in result.content.splitlines() if line.strip()), "")
-    if name == "run_tsc" and first:
-        return first  # "71 type errors in the project, 3 in the given files" says more than "type errors in the given files"
+    if name == "run_tsc" and first and (result.ok or first[0].isdigit()):
+        # "71 type errors in the project, 3 in the given files" says more than "type errors in the given files". Only a
+        # count: run 4dd8ee02's line was the blank red bar npx prints above "This is not the tsc command you are looking for".
+        return first
     return result.error or first or "ok"
 
 
@@ -157,14 +159,17 @@ class Tracking:
             if hits:
                 tracker.last_failure = " ".join(lines[hits[0]:hits[0] + 3])[:300]
             prefix, red = ((layout.FRONTEND_DIR, VITEST_FAILED) if name == "run_vitest" else (layout.API_DIR, RAILS_FAILED))
-            tracker.failing_tests += [path for path in (f"{prefix}/{p}" for p in dict.fromkeys(red.findall(result.content)))
-                                      if path not in tracker.failing_tests]
+            failing = [f"{prefix}/{p}" for p in dict.fromkeys(red.findall(result.content))]
+            tracker.failing_tests += [path for path in failing if path not in tracker.failing_tests]
             match = TEST_SUMMARY.search(result.content)
             if match:
                 runs, failures, errors = (int(group) for group in match.groups())
                 tracker.note_tests({"runs": runs, "failures": failures, "errors": errors,
                                     "suite": "rails" if name == "run_tests" else "vitest",
-                                    "paths": list(args.get("paths") or [])})
+                                    "paths": list(args.get("paths") or []),
+                                    # This run's red files, apart from the episode's: the gates ask of them alone
+                                    # whether the tree was already red (gates._judge_red).
+                                    "failing": failing})
             elif not result.timed_out and not result.error.startswith("not under"):
                 # No summary and no timeout: the runner never started, and its first line says why. A path
                 # the tool refused is the model's mistake, not the machine's.

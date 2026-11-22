@@ -20,6 +20,16 @@ NEW_PAREN = re.compile(r"\((?:(?:archivo|file)\s+)?(?:nuevo|nueva|new)\b[^)]*\)"
 # The plan shape puts the files first, then a dash, then the change: what comes after the dash cites evidence
 # ("como users.rb:17-20"), not a file the step writes.
 HEAD = re.compile(r"\s[—–-]\s")
+# How a step that only checks opens ("14. Cierre: run_tests de toda la suite", "Run the suite"). A step that names no
+# file and opens any other way is work: run 4dd8ee02's "4. Filtros: … corregir el parámetro que no filtre" was read as
+# a closing check, nobody opened the controller and the report said "done 3/3".
+# A step the plan itself calls a guess. The prompts tell the model to write the word (run_runner's description, family-bug);
+# run ad907ae9 wrote "Causa sin confirmar (no se leyó ListFilterBar.tsx)", the step was built like any other and its
+# client-side filter hid the rows the server had matched by barcode.
+UNCONFIRMED = re.compile(r"sin confirmar|no confirmad[ao]|unconfirmed|not confirmed", re.I)
+UNCONFIRMED_REASON = "the plan calls its cause unconfirmed: not built until it is confirmed"
+CLOSING = re.compile(r"(?:cierre|closing|close|final\w*|verif\w*|check|corre\w*|ejecuta\w*|run|gates?|suite|run_\w+|"
+                     r"rubocop|tsc|eslint|vitest|self_check)\b", re.I)
 # What understand reads beside the instruction: the top of each code base, so "toda la api" expands to real directories.
 LISTED_DIRS = (f"{layout.API_DIR}/app", f"{layout.API_DIR}/lib", f"{layout.API_DIR}/test", f"{layout.FRONTEND_DIR}/src")
 
@@ -47,10 +57,14 @@ NO_NEW_TESTS = ("a file a step creates is marked (new file); no new test: behavi
                 "stands is the gate")
 PLAN_REPORT = ("finish_step's evidence here is the plan the user approves before anything is written, in the language "
                "of the instruction: **Goal:** one line; **Prior art:** one line; numbered steps, each with its file:line, "
-               "the change and the gate that will prove it; {tests}; **Risks:** one line: what the change does "
-               "when a value it starts reading is 0, nil or absent, responses cached before it included; Discarded: one "
+               "the change and the gate that will prove it; a step whose cause you could not confirm says `unconfirmed` and "
+               "is not built: confirm it first (read the file, run_runner) or leave it to a Discarded line; {tests}; "
+               "**Risks:** one line: what the change does "
+               "when a value it starts reading is 0, nil or absent, responses cached before it included; what leaves an "
+               "ask unmet for some value (a price that still shows nothing at 0) is a step, not a risk; Discarded: one "
                "bullet per thing you will not touch, with why. Every area the Understood line names is a numbered step or a "
-               "Discarded line")
+               "Discarded line. Every ask the Understood line numbers is answered: the step that answers it, or the "
+               "Discarded line that says why nothing changes for it, ends with (ask N)")
 # The fix's evidence is the report's body: run 80f36044 paid a verify step of the model (5 chats, $0.25, 63 s) to
 # re-run gates by hand and write a report the harness already had the parts of.
 FIX_EVIDENCE = ("finish_step's evidence: one line per plan item, `N. file:line - what changed`, in the language of the "
@@ -147,7 +161,9 @@ class PlanItem:
     n: int
     text: str
     targets: list[str] = field(default_factory=list)  # the files whose write completes the item
-    status: str = "pending"  # pending | done | deferred | skipped (no_change) | gate (names no file: the closing suite run)
+    # pending | done | deferred | skipped (no_change) | gate (a closing check: the suite run, or the red test that is the
+    # step's gate). Pending with no targets is an open item: work that named no file, closed by close_open_items.
+    status: str = "pending"
     reason: str = ""  # why it was deferred, from finish_step's notes ("item 6: …")
     follows: list[str] = field(default_factory=list)  # existing files the item cites with a line: the pattern it follows
 
@@ -171,8 +187,8 @@ TESTS_READ_ONLY = ("bug", "refactor")
 
 def items(evidence: str, family: str = "") -> list[PlanItem]:
     """The numbered steps of a plan, each with the files that complete it: the test files named before the dash,
-    the files marked new anywhere, else the first file it names. A step without a file is a gate (the closing
-    suite run) and never pending."""
+    the files marked new anywhere, else the first file it names. A step without a file to write is a gate when it is a
+    closing check (CLOSING) or opens with the read-only test that is its gate; otherwise it stays pending, open."""
     found = []
     for line in evidence.splitlines():
         match = NUMBERED.match(line)
@@ -201,16 +217,24 @@ def items(evidence: str, family: str = "") -> list[PlanItem]:
             if path not in new and NEW_MARK.match(line, hit.end()):
                 new.append(path)
             inside = any(start < hit.start() < end for start, end in patterned)
+            # The file that opens the line, cited with the line it edits (the plan prompt's `file:line, the change`),
+            # is written by the step: run b1a595b7's item 1 opened with the serializer and closed on its new test alone,
+            # and the report said the serializer changed while git showed it untouched.
+            edited = len(paths) == 1 and path in lined and not layout.is_test(path)
             if path not in targets and not inside and \
-                    (NEW_MARK.match(line, hit.end()) or (hit.end() <= len(head) and layout.is_test(path))):
+                    (NEW_MARK.match(line, hit.end()) or edited or (hit.end() <= len(head) and layout.is_test(path))):
                 targets.append(path)
         # Beside a file marked new, a test cited with its lines is what the new one follows (experiment 46,
         # add_scope_product: item 2 stayed pending on product_attribute_test.rb:5-13 and factories/products.rb:4-9).
         if new:
-            targets = [path for path in targets if path in new or path not in lined]
+            targets = [path for path in targets if path in new or path not in lined or not layout.is_test(path)]
         targets = targets or paths[:1]
+        opens = line[match.end():].lstrip(" `[*")
+        closing = any(opens.startswith(path) for path in examples) if examples else bool(CLOSING.match(opens))
+        unconfirmed = bool(UNCONFIRMED.search(line)) and (bool(targets) or not closing)
         found.append(PlanItem(int(match.group(1)), line[match.end():].strip(), targets,
-                              status="pending" if targets else "gate",
+                              status="deferred" if unconfirmed else "pending" if targets or not closing else "gate",
+                              reason=UNCONFIRMED_REASON if unconfirmed else "",
                               follows=[path for path in paths if path not in targets] + examples))
     return found
 
@@ -221,7 +245,9 @@ def refresh_items(plan: Plan, tracker):
     deferred item 3 as "the counter kept it pending" after writing it and running it green four times)."""
     written = tracker.written | tracker.written_before
     for item in plan.items:
-        if item.status in ("pending", "deferred") and all(t in written for t in item.targets):
+        # Not an unconfirmed one: its file is often another item's too (run ad907ae9's steps 4 and 5 both edit StockTable.tsx).
+        if item.status in ("pending", "deferred") and item.reason != UNCONFIRMED_REASON and item.targets \
+                and all(t in written for t in item.targets):
             item.status = "done"
             tracker.item_started_at = tracker.rounds
 
@@ -232,6 +258,16 @@ def defer_items(plan: Plan, notes: str):
         for item in plan.items:
             if item.n == int(match.group(1)) and item.status == "pending":
                 item.status, item.reason = "deferred", match.group(2).strip()
+
+
+def close_open_items(plan: Plan, evidence: str, written: set[str]):
+    """An item that named no file closes on the build's own line for it, `N. file:line - what changed`, once that file
+    was written; a line that names a file the run never wrote closes nothing."""
+    said = {int(m.group(1)): line for line in evidence.splitlines() if (m := NUMBERED.match(line))}
+    for item in plan.items:
+        if item.status == "pending" and not item.targets and any(
+                re.sub(r":\d+$", "", hit.group(0)).rstrip(".,;") in written for hit in PATHS.finditer(said.get(item.n, ""))):
+            item.status = "done"
 
 
 def pending_items(plan: Plan) -> list[PlanItem]:
@@ -326,7 +362,9 @@ def test_map() -> str:
     # build spent 9 rounds and $0.30 finding how to build them; runs a5 and a6 called the method with a Struct in one round.
     return ("Tests, so the plan does not search for how they are written: " + "; ".join(said) + ". A new test calls the "
             "unit whose behaviour changed, directly: a serializer's or a model's method on a Struct or an unsaved record, "
-            "a parser on a JSON literal, a component rendered with the props the change feeds it. Through a request, routes "
+            "a parser on a JSON literal, a component rendered with the props the change feeds it. It feeds the value that "
+            "makes the changed line run (a record that has the location, a cost above zero), not only nil or an empty "
+            "record. Through a request, routes "
             "and database records only when the change is in a route, a controller or a query. The step names the example "
             "it follows; the build reads no further.") if said else ""
 
@@ -353,7 +391,9 @@ def understand(llm, instruction: str) -> dict | None:
                  "must_not": [str(x) for x in found.get("must_not") or []],
                  "scope": [str(x) for x in found.get("scope") or []],
                  "all": bool(found.get("all")),
-                 "assumes": [str(x) for x in found.get("assumes") or []]}
+                 "assumes": [str(x) for x in found.get("assumes") or []],
+                 # Each separate thing asked: run 4dd8ee02 was asked three, planned two and a half, and nothing said so.
+                 "asks": [str(x) for x in found.get("asks") or []]}
         span.set_output(json.dumps(found))
         return found
 
@@ -377,7 +417,10 @@ def understood_line(understood: dict | None) -> str:
         return ""
     return (f"verb: {understood['verb'] or '?'}; must not: {', '.join(understood['must_not']) or 'none'}; "
             f"scope: {', '.join(understood['scope']) or 'what the instruction names'}"
-            f"{' (all of it)' if understood['all'] else ''}; assumes: {', '.join(understood['assumes']) or 'nothing'}")
+            f"{' (all of it)' if understood['all'] else ''}; assumes: {', '.join(understood['assumes']) or 'nothing'}"
+            # .get: an episode recorded before asks existed is resumed with the reading it has.
+            + ("; asks: " + "; ".join(f"({n}) {ask}" for n, ask in enumerate(understood["asks"], 1))
+               if understood.get("asks") else ""))
 
 
 def classify(llm, instruction: str) -> str | None:

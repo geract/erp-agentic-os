@@ -9,6 +9,7 @@ import re
 import threading
 
 from agentic_os_harness import layout
+from agentic_os_harness.engine import proof
 from agentic_os_harness.tools import files, node, ruby
 from agentic_os_harness.tools.format import ToolResult
 
@@ -134,6 +135,31 @@ class Baselines:
         finally:
             target.write_bytes(kept)
         return store[path]
+
+    def red_before(self, suite: str, tests: list[str], written: set[str]) -> ToolResult:
+        """The named tests run on the tree as it was before the run wrote: every written file put back (one the run
+        created, removed), then restored whatever happens, as _before does for one file. What is red here was red
+        without the run. The gates have ended when this runs, so nothing else reads the tree meanwhile."""
+        kept: dict = {}
+        try:
+            for path in sorted(written):
+                target = files.resolve(path)
+                if target is None:
+                    continue
+                # As proof puts a file back (Engine._prove): what the run saw before its first write, else HEAD's.
+                old = self.old[path] if path in self.old else proof.text_at(path)
+                kept[target] = target.read_bytes() if target.is_file() else None
+                if old is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_text(old)
+            return (node.run_vitest if suite == "vitest" else ruby.run_tests)(tests)
+        finally:
+            for target, data in kept.items():
+                if data is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_bytes(data)
 
     def judge(self, name: str, result, written: set[str]) -> bool:
         """Whether the gate accepts the tool's result for the files the run wrote: red on pre-existing offences only,

@@ -1,6 +1,8 @@
+import functools
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -15,6 +17,19 @@ from agentic_os_harness import telemetry
 from agentic_os_harness.memory import working
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@functools.cache
+def claude_bin() -> str:
+    """The claude binary, as format.ruby_bin finds ruby: CLAUDE_BIN, then PATH, then where the installer puts it. The
+    bare name depends on the launching shell's PATH, and 19 recorded runs died on `[Errno 2] No such file: 'claude'`."""
+    if os.environ.get("CLAUDE_BIN"):
+        return os.environ["CLAUDE_BIN"]
+    home = os.path.expanduser("~")
+    for path in (shutil.which("claude"), f"{home}/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        if path and os.access(path, os.X_OK):
+            return path
+    return "claude"
 # Characters a live session has been sent before the next step boundary restarts it on the compacted transcript:
 # about 50k tokens. Run b7162acf's build ended at 117k tokens a call, 2.89M cache-read tokens over the task.
 REBASE_CHARS = 200_000
@@ -162,7 +177,7 @@ class ClaudeCLI:
         return self._turn(messages, tools)
 
     def _base_cmd(self) -> list[str]:
-        return ["claude", "-p", "--model", self.model, "--effort", self.effort, "--tools", "", "--strict-mcp-config"]
+        return [claude_bin(), "-p", "--model", self.model, "--effort", self.effort, "--tools", "", "--strict-mcp-config"]
 
     def _one_shot(self, messages):
         system, prompt = cli_prompt(messages, None)

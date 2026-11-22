@@ -48,9 +48,14 @@ scope     the parts of the code base it covers, named as the listing names them
 all       true when it says all / every / todas / toda / todo
 assumes   what it treats as existing (a file, a method, an error in a named place); []
           when nothing
+asks      each separate thing it asks for, in order, one short phrase each in the
+          instruction's own language and with its own condition ("el costo unitario
+          muestre el precio", not "arreglar el costo"): a complaint to fix, a value to
+          show, a field to add. An instruction that asks one thing gives one
 
 Answer with one line of JSON and nothing else:
-{"verb": "add", "must_not": ["no demasiadas pruebas"], "scope": ["controllers", "models"], "all": true, "assumes": []}
+{"verb": "add", "must_not": ["no demasiadas pruebas"], "scope": ["controllers", "models"], "all": true, "assumes": [], \
+"asks": ["pruebas para controllers", "pruebas para models"]}
 
 Instruction: """
 
@@ -172,7 +177,10 @@ diagnose   name the files involved and state the root cause citing file:line
            first, then search_repo for what the graph does not hold, then read
            every file either listed; graph_impact on the method you will change
            says what else the fix touches, and search_corpus finds the comment
-           or commit that explains the line. When what runs is not the source
+           or commit that explains the line. When the cause is what a line
+           returns at run time (what a serializer emits, what a scope selects),
+           run_runner shows it; a cause you could run and did not is written as
+           unconfirmed. When what runs is not the source
            (a compiled build, a generated file, the environment), search it
            with search_repo and its path. Its evidence is the plan the user
            approves (the system rules say its shape); the run stops there
@@ -471,7 +479,7 @@ finding unless the reasoning is wrong. A defect copied from existing code is
 reported with "inherited": true and names the line it came from. An empty list
 is a valid answer and the usual one.
 
-Three things the suite never catches are bug_risk when the diff shows them; the
+Five things the suite never catches are bug_risk when the diff shows them; the
 "## context" files are the neighbours the changed files lean on, read them for
 these:
 - a screen state the change adds that the user can enter but with no control to leave it
@@ -482,6 +490,20 @@ these:
 - a query narrowed by policy_scope or a permission whose new tests only run as
   super_admin or another role that bypasses the scope: the restrictive path is
   untested
+- a value computed for every row of a list by a method that reads an association
+  the query does not preload (it calls parent, ancestors, find_by or where on each
+  record): one query per row. A "## context" section headed "the methods the change
+  calls" shows what such a method does
+- a query on a tenant's table that nothing narrows to the current organization
+  (Model.count, Model.maximum or Model.where in a controller or a cache key, with
+  no policy_scope and no organization): it reads every tenant's rows
+
+A bundle that opens with "## instruction" carries what the user asked, each
+separate ask numbered, and the lines the approved plan discarded with why. An
+ask the diff leaves unmet, or meets only for some values (a column that must show
+a price and still shows nothing when the stored value is 0), is bug_risk: name
+the ask and the line that leaves it unmet. An ask a Discarded line answers with a
+reason the diff and the context files do not contradict is not a finding.
 
 A bundle with a "## earlier findings" section is a second pass over the same
 change: its diffs are only of the files written since the first review. Report

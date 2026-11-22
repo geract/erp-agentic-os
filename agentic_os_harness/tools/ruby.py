@@ -61,6 +61,28 @@ def run_tests(paths: list[str] | None = None) -> ToolResult:
     return result
 
 
+RUNNER_TIMEOUT = 60
+# The snippet arrives in the environment, so its quotes never meet a shell. Always rolled back: the test database is the
+# suites', and a probe leaves it as it found it. An exception is printed, not raised: its message is the answer.
+RUNNER = ("ActiveRecord::Base.transaction do\n"
+          "  begin\n"
+          "    eval(ENV.fetch('AGENT_RUNNER_CODE'), TOPLEVEL_BINDING)\n"
+          "  rescue Exception => e\n"
+          "    puts \"#{e.class}: #{e.message}\"\n"
+          "  end\n"
+          "  raise ActiveRecord::Rollback\n"
+          "end\n")
+
+
+def run_runner(code: str) -> ToolResult:
+    """A few lines of Ruby inside the API's test environment: what a line returns, read off the code that runs. Run
+    4dd8ee02 planned on "lo más probable es que unit_cost salga como un objeto Money" because nothing could run it."""
+    if not code.strip():
+        return ToolResult(False, error="name the Ruby to run")
+    return run_command([ruby_bin(), "bin/rails", "runner", "-e", "test", RUNNER], cwd=str(files.api_root()),
+                       timeout=RUNNER_TIMEOUT, env={**ruby_env(), "AGENT_RUNNER_CODE": code})
+
+
 def run_rubocop(paths: list[str] | None = None, autocorrect: bool = False) -> ToolResult:
     return run_command([ruby_bin(), "bin/rubocop", *(["-a"] if autocorrect else []), *(layout.api_relative(p) for p in paths or [])],
                        cwd=str(files.api_root()), timeout=120, env=ruby_env())
