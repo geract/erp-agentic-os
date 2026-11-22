@@ -5,14 +5,9 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
-from pathlib import Path
 
 from agentic_os_harness import layout
-from agentic_os_harness.tools import files, git, node, ruby
-from agentic_os_harness.tools.format import node_bin
-
-EXECUTABLE = (".rb", ".ts", ".tsx")
-TS_EMIT = Path(__file__).resolve().parents[2] / "extract" / "ts_emit.cjs"
+from agentic_os_harness.tools import files, git
 
 
 @dataclass
@@ -31,22 +26,13 @@ def text_at(path: str, ref: str = "HEAD") -> str | None:
     return shown.stdout if shown.returncode == 0 else None
 
 
-def _emitted(path: str, text: str) -> str:
-    """What TypeScript leaves of the file once its types are erased; the text itself when the compiler is not there."""
-    typescript = files.frontend_root() / "node_modules" / "typescript"
-    if not typescript.is_dir():
-        return text
-    done = subprocess.run([node_bin(), str(TS_EMIT), str(typescript), path], input=text, capture_output=True, text=True)
-    return done.stdout if done.returncode == 0 else text
-
-
 def executable_change(path: str, before: str | None, after: str | None) -> bool:
-    """Whether the change can make a test fail at all: a test, a type or a file no runner loads cannot."""
-    if not path.endswith(EXECUTABLE) or layout.is_test(path) or after is None or before == after:
+    """Whether the change can make a test fail at all: a test, a file no runner loads, or what only a compiler reads
+    (a type: the file's toolchain says, where it can tell) cannot."""
+    if not path.endswith(layout.suffixes()) or layout.is_test(path) or after is None or before == after:
         return False
-    if before is None or path.endswith(".rb"):
-        return True
-    return _emitted(path, before) != _emitted(path, after)
+    executable = layout.hook(path, "executable")
+    return True if before is None or executable is None else executable(path, before, after)
 
 
 def _reverted(path: str, before: str | None, tests: list[str], run) -> Check:
@@ -73,16 +59,20 @@ def _side(paths: list[str], before: dict, tests: list[str], run) -> list[Check]:
 
 
 def prove(written: list[str], before: dict[str, str | None], known_tests: tuple[str, ...] = ()) -> list[Check]:
-    """One check per executable file written, the two code bases side by side. Only the tests this run wrote or saw red
-    can tell: every other test was green before the change, so putting the code back cannot turn it red."""
+    """One check per executable file written, the components side by side, each against its own suite. Only the tests
+    this run wrote or saw red can tell: every other test was green before the change, so putting the code back cannot
+    turn it red."""
     def current(path: str) -> str | None:
         target = files.resolve(path)
         return target.read_text(errors="replace") if target is not None and target.is_file() else None
 
+    def of(suite, paths) -> list[str]:
+        return [p for p in paths if (found := layout.component_of(p)) is not None and found.name == suite.component]
+
     candidates = [path for path in written if executable_change(path, before.get(path), current(path))]
     tests = sorted({path for path in [*written, *known_tests] if layout.is_test(path) and files.resolve(path).is_file()})
-    with ThreadPoolExecutor(2) as pool:
-        sides = [pool.submit(copy_context().run, _side, [p for p in candidates if inside(p)], before,
-                             [t for t in tests if inside(t)], run)
-                 for inside, run in ((layout.in_api, ruby.run_tests), (layout.in_frontend, node.run_vitest))]
+    suites = layout.checks(role="test")
+    with ThreadPoolExecutor(max(1, len(suites))) as pool:
+        sides = [pool.submit(copy_context().run, _side, of(suite, candidates), before, of(suite, tests), suite.run)
+                 for suite in suites]
     return [check for side in sides for check in side.result()]

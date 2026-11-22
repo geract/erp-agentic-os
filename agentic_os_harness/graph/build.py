@@ -117,6 +117,21 @@ def graphed_files(root: str) -> list[str]:
     return [p for p in out if (base / p).is_file()]
 
 
+def extras(component: layout.Component) -> list[str]:
+    """The files of a component the graph reads besides its code: the Rails schema and the seeded permissions."""
+    return [component.options[key] for key in ("schema", "permissions") if component.options.get(key)]
+
+
+def is_graphed(path: str) -> bool:
+    """Whether the graph is built from this file: a write anywhere else leaves it as it was."""
+    component = layout.component_of(path)
+    if component is None:
+        return False
+    inner = component.inside(path)
+    return inner in extras(component) or (path.endswith(component.suffixes)
+                                          and any(inner.startswith(d + "/") for d in component.source))
+
+
 def stale(root: str) -> list[str]:
     """The graphed files changed, added or deleted since the graph was saved. Everything when there is no graph."""
     saved = VAR / "graph.json"

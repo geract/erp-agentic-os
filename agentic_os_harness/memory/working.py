@@ -1,5 +1,7 @@
 import re
 
+from agentic_os_harness import layout
+
 # Rounds, not messages: a round of the question family carries about eight tool results (trace
 # 4487a572: 93 calls in 11 rounds), so KEEP_RECENT = 16 messages was two rounds, and files read in
 # round 10 were already compacted when round 11 wrote the answer, which then made no claim about them.
@@ -7,7 +9,7 @@ KEEP_ROUNDS = 3
 COMPACT_OVER = 1200
 # What a compacted result keeps: the paths and path:line cites it showed, so the model still knows which
 # files it has read and can cite or re-read them, and a search's whole file list.
-PATHS = re.compile(r"(?:api|frontend)/[\w./-]+(?::\d+)?")
+PATHS = re.compile(layout.path_pattern() + r"(?::\d+)?")
 MAX_PATHS = 40
 
 

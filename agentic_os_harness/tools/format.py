@@ -29,7 +29,10 @@ def ruby_bin() -> str:
     seen = []
     # The gems sit under the ruby of api/.ruby-version. A launching shell that carried RBENV_VERSION=4.0.1
     # put another one first on PATH, and bin/rails died in bundler/setup before any test ran (trace 9ecb9e07).
-    pin = os.path.join(os.environ.get("ERP_ROOT", ""), layout.API_DIR, ".ruby-version")
+    try:
+        pin = str(layout.root() / layout.served("ruby").path / ".ruby-version")
+    except LookupError:  # no root set, or a project without a Ruby component: the first ruby on PATH with prism
+        pin = ""
     pinned = None
     if os.path.isfile(pin):
         with open(pin) as version:

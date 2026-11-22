@@ -1,0 +1,112 @@
+# The ERP: a Rails API and a React frontend under one root. Every value here was a constant of the harness until
+# 2026-11-22. What the model reads (tool descriptions, prompt fragments, plan texts) is kept character for character:
+# tests/test_profile.py holds the hashes.
+[project]
+name = "erp"
+state = "var"
+# Locale files are never owed a read: trace 619dbe42 seeded en.json and es.json and carried them for fourteen turns.
+skip = ["/locales/"]
+# The order the model reads the tools in.
+tool_order = ["read_file", "git_status", "git_diff", "git_commit", "gh_pr_create", "edit_file", "write_file", "list_files", "search_repo", "run_tests", "run_runner", "run_vitest", "run_tsc", "run_eslint", "run_rubocop", "graph_query", "graph_impact", "graph_schema", "graph_permissions", "graph_overview", "graph_hubs", "search_corpus", "delete_file", "remove_method", "research", "self_check"]
+
+[[component]]
+name = "api"
+path = "api"
+adapter = "ruby"
+source = ["app", "lib"]
+search = ["app", "lib", "config", "db", "test"]
+listed = ["app", "lib", "test"]
+suffixes = [".rb"]
+tests = ["test/*"]
+# api/AGENTS.md's rules, checked on the AST: self_check and every Ruby write run it.
+rules = "extract/selfcheck.rb"
+# The permission catalogue graph_permissions reads.
+permissions = "db/seeds.rb"
+schema = "db/schema.rb"
+
+[[component]]
+name = "frontend"
+path = "frontend"
+adapter = "node"
+source = ["src"]
+suffixes = [".ts", ".tsx"]
+# vitest under src/**/__tests__/ or *.test.ts(x) (frontend/CLAUDE.md).
+tests = ["__tests__/*", "*/__tests__/*", "*.test.ts", "*.test.tsx"]
+# A screen written under it owes a test that renders it.
+views = "src/views"
+# A read of a file owes the modules it imports from src/store.
+owed_imports = "store"
+
+# What the plan step is told, where the ERP's wording says more than its components do.
+[plan]
+map = "Start from the code graph: graph_schema for each table the task names, graph_query and graph_impact for each class, method, column or frontend symbol, graph_overview or graph_hubs when it spans the codebase, graph_permissions when it concerns authorization; then search_repo for the names and strings the graph does not hold, and read_file on every file either one listed: a dependent shown as path:a-b as that range (start_line, end_line), the files the task names or will edit whole"
+proving_tests = "every file whose behaviour changes fails a test when put back: a test already red for the change is that test and the plan adds none beside it; otherwise a new test, its path marked (new file): a frontend test feeds the API's JSON through the real parser, so one test proves both"
+gates = "Run by the harness after fix: every stale gate of the code base the run wrote (api/: the suite, run_rubocop and self_check; frontend/: run_vitest, run_tsc and run_eslint) and the review of its diff; a red gate or a blocking finding returns the run to fix with the reason"
+test_advice = "A new test calls the unit whose behaviour changed, directly: a serializer's or a model's method on a Struct or an unsaved record, a parser on a JSON literal, a component rendered with the props the change feeds it. It feeds the value that makes the changed line run (a record that has the location, a cost above zero), not only nil or an empty record. Through a request, routes and database records only when the change is in a route, a controller or a query. The step names the example it follows; the build reads no further."
+# The tools a replanned fix is reminded of, in the order run dcc41ecc's message named them.
+fix_tools = "run_tsc, run_eslint, run_tests and run_vitest"
+verify = "after the build, the gates of what it writes: api/ suite, rubocop and self_check; frontend/ tsc and eslint, vitest where installed"
+
+# What every run needs before a token is spent: 21 of 373 recorded episodes died on one of these after the plan was read.
+[[preflight]]
+label = "postgres"
+cmd = ["psql", "-d", "erp_backend_test", "-X", "-At", "-c", "select 1"]
+
+[[preflight]]
+file = "api/.env"
+why = "the suite needs its secrets (JWT_SECRET_KEY)"
+
+# What the model reads of each tool where the ERP's wording says more than the toolchain's.
+[tools.gh_pr_create]
+description = '''Push the branch the harness created and open a pull request against the branch it came from, with the title and the Markdown body. Nothing else is pushed. repo names the sibling repository (api or frontend) and is omitted when erp/ itself is the repository.'''
+
+[tools.edit_file]
+description = '''Replace one exact occurrence of old with new in a repository file. old must match the file text exactly once, without line numbers. Ruby that does not parse is rejected.'''
+
+[tools.write_file]
+description = '''Create a new repository file. Existing files are changed with edit_file. Ruby that does not parse is rejected.'''
+
+[tools.search_repo]
+description = '''List repository files containing the pattern (extended regex, as grep -E) - each file once, not every match - under api/app, api/lib, api/config, api/db, api/test and frontend/src. With path (a file or a directory anywhere in the repository: frontend/build, frontend/.env, a bundle) it answers with the matching lines instead, as path:line and the text around each match: that is how a build artifact or a minified file is searched.'''
+
+[tools.run_tests]
+description = '''Run the Rails API's Minitest suite (api/) and report the summary. Without paths the whole suite runs; with paths only those files run. Pass paths that list_files or search_repo showed, never guessed ones: tests live in api/test/models, api/test/requests, api/test/services, api/test/integration and api/test/channels, and api/test/controllers is empty. In fix, paths are required: the test file of the plan item you just wrote; the gates step runs the whole suite.'''
+
+[tools.run_runner]
+description = '''Run a few lines of Ruby inside the Rails API (test environment, rolled back afterwards) and read what they print: what a serializer emits for a record (puts XSerializer.new(X.new(a: 1)).serializable_hash), what a method returns, the SQL of a scope (puts X.where(a: 1).to_sql). The test database has no records: build them unsaved, or create them, they are rolled back. For a cause the files suggest and only running shows: a cause you could run and did not is written in the plan as unconfirmed.'''
+
+[tools.run_vitest]
+description = '''Run the frontend's vitest suite (frontend/) and report the summary. Without paths the whole suite runs; with paths only those files run. In fix, paths are required: the test file of the plan item you just wrote; the gates step runs the whole suite.'''
+
+[tools.run_tsc]
+description = '''Type-check the frontend with tsc --noEmit and report the errors in the given files. The project has pre-existing type errors, in the files you wrote too: the bar is no new error in them, and the result says when every error shown predates the run. In fix, paths are required: the files you wrote; the gates step runs it over every file the run wrote.'''
+
+[tools.run_eslint]
+description = '''Run eslint on the given frontend files. The bar is no new error in the files you wrote: an error they carried before the run is not yours to fix, and the result says when the gate accepts them. In fix, paths are required: the files you wrote.'''
+
+[tools.run_rubocop]
+description = '''Run rubocop on the Rails API (api/), optionally on specific files. The bar is no new offence in the files you wrote: an offence they carried before the run is not yours to fix.'''
+
+[tools.graph_query]
+description = '''Show a code graph node (class, Owner#method, table:name, column:table.name, permission:subject:action:scope, frontend/src/x.ts or frontend/src/x.ts#Symbol) with every edge in and out (defines, calls, belongs_to, has_many, includes, inherits, imports, validates, reads, writes, backed_by) and the file:line of each neighbour. The first call for any class, method or symbol a task names: it lists the files a text search cannot, and each one listed under api/app, api/lib or frontend/src is read or dismissed before the step finishes.'''
+
+[tools.graph_impact]
+description = '''List everything that depends on a node (callers, subclasses, includers, associations, importers, and for a column the methods that read or write it), transitively, each with its file:line.'''
+
+[tools.graph_schema]
+description = '''Columns, types and foreign keys of a database table, the model backed by it, and the methods that read, write or validate its columns.'''
+
+[tools.graph_permissions]
+description = '''The permissions seeded in api/db/seeds.rb as subject_class:action:scope with their names; scope is all or own. Pass subject (user, invoice, warehouse, ...) to see one subject's permissions.'''
+
+[tools.graph_hubs]
+description = '''The most central classes, methods and frontend symbols of the code graph (pagerank and betweenness), each with its file:line: where a change ripples furthest.'''
+
+[tools.search_corpus]
+description = '''One retrieval hop over the indexed corpus, no LLM: the why-comments of api/ and frontend/, api/AGENTS.md, frontend/CLAUDE.md, the Cursor rules, docs/, the commits of both repositories, the Rails guides, the gem READMEs and the Rails source comments, nearest first with a score. kinds narrows to any of comment, project_doc, commit, guide, book, rails_source, lesson. For the reason behind a line (its comment, the commit that made it, the convention it follows); research is the multi-pass version with a written, graded answer.'''
+
+[tools.research]
+description = '''Ask the researcher a question (English or Spanish): it searches the repository's own why-comments, api/AGENTS.md, frontend/CLAUDE.md, the Cursor rules of both, docs/, the commits of both repositories, the books in corpus/, the Rails 8.1.4 guides, the READMEs of the gems and npm packages in use and the Rails framework's own source comments, grades what it finds, adds the code graph's callers and callees of each useful comment, and answers with sources or says it found nothing.'''
+
+[tools.self_check]
+description = '''Check the rules of api/AGENTS.md over api/app and api/lib: concerns are included as ::Name, never Services::X or Concerns::X; every IndexService overrides build_scope, apply_filters, cache_key_prefix and serializer_class.'''

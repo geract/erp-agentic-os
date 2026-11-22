@@ -38,9 +38,9 @@ class BudgetTracker:
         self.dismissed: set[str] = set()  # surfaced files a finish already named with why they do not matter
         self.kept_evidence: dict[str, str] = {}  # by step: the evidence of a finish refused for unread files
         self.writes = 0
-        # Per code base: a Ruby edit must not send vitest, tsc and eslint again (run b7162acf: 73 s, $0.15 for one
+        # Per component: a Ruby edit must not send vitest, tsc and eslint again (run b7162acf: 73 s, $0.15 for one
         # rubocop fix), nor a TypeScript edit the Rails suite. The suites compare against their own counter.
-        self.writes_by: dict[str, int] = {"api": 0, "frontend": 0}
+        self.writes_by: dict[str, int] = {component.name: 0 for component in layout.components()}
         self.written: set[str] = set()
         self.written_before: set[str] = set()  # by the episode this run resumes: they complete plan items, not gates
         self.created: set[str] = set()
@@ -55,10 +55,8 @@ class BudgetTracker:
         self.graph_calls = 0  # graph_query/impact/schema/hubs that answered: the episode says whether the graph was used
         self.test_summaries: list[dict] = []
         self.runner_errors: dict[str, str] = {}  # run_tests/run_vitest that printed no summary: why each never started
-        self.rubocop_ok = False
-        self.selfcheck_ok = False
-        self.tsc_ok = False
-        self.eslint_ok = False
+        # Whether each lint, typecheck and rules check accepts the tree as the last write left it.
+        self.ok: dict[str, bool] = {check.name: False for check in layout.checks() if check.role != "test"}
         # What each gate last said after the last write, for the report's Verify line: cleared by a write.
         self.gates: dict[str, str] = {}
         # The project's own red, measured before the run wrote (engine/baseline.py): the bar is no new offence in a
@@ -139,34 +137,30 @@ class BudgetTracker:
             self.created.add(path)  # the report's Rollback line deletes these and checks out the rest
         self.writes += 1
         self.changed_since_review.add(path)
-        # A write invalidates the earlier green signals of its code base: they described other code.
+        # A write invalidates the earlier green signals of its component: they described other code. A file of none
+        # counts for all.
         side = self.side_of(path)
-        for name in ("api", "frontend"):
+        for name in self.writes_by:
             if side in (name, None):
                 self.writes_by[name] += 1
-        if side in ("api", None):
-            self.rubocop_ok = False
-            self.selfcheck_ok = False
-            for gate in ("run_tests", "run_rubocop", "self_check"):
-                self.gates.pop(gate, None)
-        if side in ("frontend", None):
-            self.tsc_ok = False
-            self.eslint_ok = False
-            for gate in ("run_vitest", "run_tsc", "run_eslint"):
-                self.gates.pop(gate, None)
+                for check in layout.checks(name):
+                    self.gates.pop(check.name, None)
+                    if check.name in self.ok:
+                        self.ok[check.name] = False
         self._evidence = True
 
     @staticmethod
     def side_of(path: str) -> str | None:
-        """Which code base a path belongs to: api, frontend, or None for a file of neither (it counts for both)."""
-        return "api" if layout.in_api(path) else "frontend" if layout.in_frontend(path) else None
+        """The component a path belongs to, by name (the ERP's api or frontend), or None for a file of none."""
+        found = layout.component_of(path)
+        return found.name if found else None
 
     def writes_for(self, suite: str) -> int:
-        """The write counter a suite's run is dated with: rails against api/, vitest against frontend/."""
-        return self.writes_by["api" if suite == "rails" else "frontend"]
+        """The write counter a suite's run is dated with: its component's (rails against api/, vitest against frontend/)."""
+        return self.writes_by[layout.suite(suite).component]
 
     def note_tests(self, summary: dict):
-        summary["writes_at"] = self.writes_for(summary.get("suite", "rails"))
+        summary["writes_at"] = self.writes_for(summary.get("suite") or layout.suite().label)
         if not self.test_summaries or summary != self.test_summaries[-1]:
             self._evidence = True
         self.test_summaries.append(summary)

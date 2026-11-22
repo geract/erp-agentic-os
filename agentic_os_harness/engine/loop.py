@@ -18,23 +18,23 @@ from agentic_os_harness.engine import planner, proof, replan
 from agentic_os_harness.engine.backends import (CALL_RULE, LLM, RESULT_LABEL, ClaudeCLI, LLMError, Router, backend,
                                                 cli_prompt, cut_fabricated, result_line, traced_chat)
 from agentic_os_harness.engine.budget import ROUNDS_PER_ITEM, BudgetTracker
-from agentic_os_harness.engine.gates import FinishGates, red_suites, refused, unchecked_writes  # noqa: F401 - re-exported
+from agentic_os_harness.engine.baseline import FINDING_ROLES
+from agentic_os_harness.engine.gates import FinishGates, red_suites, refused, suite_of, unchecked_writes  # noqa: F401 - re-exported
 from agentic_os_harness.graph import local as graph_local
-from agentic_os_harness.engine.tracking import (GRAPHED, PATH_LINE, STAT_PATH, SURFACED, TEST_SUMMARY, WRITING_FAMILIES,
-                                                Tracking)
+from agentic_os_harness.engine.tracking import PATH_LINE, STAT_PATH, TEST_SUMMARY, WRITING_FAMILIES, Tracking
 from agentic_os_harness.memory import episodic, semantic, working
 from agentic_os_harness.reflect import hypothesis, postmortem
 from agentic_os_harness.research.agent import parse
-from agentic_os_harness.tools import files, git, node, registry, ruby
+from agentic_os_harness.tools import files, git, registry
 
 # The backends, the finish gates and the tool tracking lived in this file until 2026-11-06; the tests and
 # the evals still import them from here.
-__all__ = ["CALL_RULE", "GRAPHED", "LLM", "PATH_LINE", "RESULT_LABEL", "STAT_PATH", "SURFACED", "TEST_SUMMARY",
+__all__ = ["CALL_RULE", "LLM", "PATH_LINE", "RESULT_LABEL", "STAT_PATH", "TEST_SUMMARY",
            "TAG_CALL", "TEXT_CALL", "ClaudeCLI", "Engine", "LLMError", "Router", "backend", "cli_prompt", "cut_fabricated",
            "refused", "result_line", "subject_of", "text_calls", "traced_chat", "unchecked_writes"]
 
 # The line a lesson cites travels with the path: `jsonApi.ts:676-681` seeds the window that holds 676, not 1-100.
-LESSON_PATH = re.compile(r"\b((?:api|frontend)/[\w./-]+\.\w+)(?::(\d+))?")
+LESSON_PATH = re.compile(rf"\b({layout.path_pattern()}\.\w+)(?::(\d+))?")
 # Llama sometimes writes the call as text instead of a structured tool_call.
 TEXT_CALL = re.compile(r"<function=(\w+)>?(\{.*?\})>?</function>", re.DOTALL)
 # A reply with no call this long, in a step whose evidence is prose, is the evidence: trace ae0fdf38 R6 (4,581
@@ -42,7 +42,7 @@ TEXT_CALL = re.compile(r"<function=(\w+)>?(\{.*?\})>?</function>", re.DOTALL)
 PROSE_ANSWER = 400
 # What a question names that the graph may hold: a constant (TenantScoped, Accounting::PostInvoice), optionally with
 # its method (Product.recent, Product#recent), and repository paths. Resolved against the graph before round 1.
-NAMED = re.compile(r"\b[A-Z]\w+(?:::[A-Z]\w+)*(?:[#.]\w+[?!]?)?|\b(?:api|frontend)/[\w./-]+\.\w+")
+NAMED = re.compile(rf"\b[A-Z]\w+(?:::[A-Z]\w+)*(?:[#.]\w+[?!]?)?|\b{layout.path_pattern()}\.\w+")
 SEEDS = 4  # nodes seeded at most: more is a map, not a question
 
 
@@ -79,8 +79,7 @@ FAILING_TESTS = 2  # red test files seeded at most: the first two name the bug, 
 # What the commit grouping call reads of each file's diff: the unit and the message need the gist. Whole diffs and the
 # build's report were 7,129 new tokens of run ef572e63's last call, for two groups.
 COMMIT_FILE_DIFF = 600
-SUITES = ("run_tests", "run_vitest")
-FRONTEND_GATES = ("run_vitest", "run_tsc", "run_eslint")
+SUITES = tuple(check.name for check in layout.checks(role="test"))  # the ERP's run_tests and run_vitest
 # The families whose change a test can tell from the code before it: a refactor keeps behaviour, a delete leaves no file.
 PROVEN_FAMILIES = ("bug", "add")
 PLAN_WINDOW = 60  # lines of a read from start_line while a plan is written, when it names no end_line
@@ -94,34 +93,19 @@ PLAN_SEEDS = 12  # files of the approved plan read before the build's first repl
 # The live CLI session can be rebased on the compacted transcript before a step (ClaudeCLI.rebase). No step asks for it
 # now: in run 80f36044 the replay cost 23.4k cache-write tokens and three re-reads, more than the cache reads it saved.
 REBASE_STEPS: tuple[str, ...] = ()
-RELATIVE_IMPORT = re.compile(r"""from\s+['"](\.{1,2}/[\w./-]+)['"]""")
-RUBY_CONSTANT = re.compile(r"\b[A-Z]\w+(?:::[A-Z]\w+)*")
-TEST_CLASS = re.compile(r"^class (\w+)Test\b", re.M)
 
 
 def subject_of_test(test: str, graph) -> str | None:
-    """The file a red test exercises: the module it imports from its own tree (TS), or the class its name carries,
-    else the first constant it names that the code graph defines (Ruby). Trace 04f033ff reached useAuthority.ts in
-    round 12; the test named it on line 2."""
+    """The file a red test exercises, as its toolchain reads it off the test: the module a TypeScript test imports from
+    its own tree, the class a Ruby test's name carries. Trace 04f033ff reached useAuthority.ts in round 12; the test
+    named it on line 2."""
     target = files.resolve(test)
-    if target is None or not target.is_file():
+    subject = layout.hook(test, "subject_of_test")
+    if subject is None or target is None or not target.is_file():
         return None
-    text = target.read_text(errors="replace")
-    if layout.in_frontend(test):
-        for rel in RELATIVE_IMPORT.findall(text):
-            base = os.path.normpath(os.path.join(os.path.dirname(test), rel))
-            for candidate in (f"{base}.ts", f"{base}.tsx", f"{base}/index.ts", f"{base}/index.tsx"):
-                found = files.resolve(candidate)
-                if found is not None and found.is_file():
-                    return candidate
-        return None
-    if graph is None:
-        return None
-    for constant in TEST_CLASS.findall(text) + RUBY_CONSTANT.findall(text):
-        data = graph.nodes.get(constant)
-        if data and data.get("file") and not constant.endswith("Test"):
-            return data["file"]
-    return None
+    return subject(test, target.read_text(errors="replace"), graph)
+
+
 # Sonnet on the claude CLI (no native tools) falls back to its own syntax: <invoke name="x"><parameter name="k">v
 # </parameter></invoke>, or <function=x> with the same <parameter> tags. Trace 0d3684f7 wrote 8 of its 28 rounds
 # that way; none was executed, each was answered with a nudge and re-read 34-69k cached tokens.
@@ -264,7 +248,7 @@ class Engine(FinishGates, Tracking):
         after_build = planner.follows_build(instruction, resume)
         prior = resume if resume and (instruction == resume["instruction"] or revising or after_build is not None) else None
         try:
-            system = prompts.get("system", ERP_ROOT=os.environ["ERP_ROOT"])
+            system = prompts.get("system", ERP_ROOT=layout.raw_root())
             # classify waits ~3 s on its own process (trace 6486630e: 3.64 s, then recall 1.68 s, then the
             # session boot inside chat 1): recall, the boot and the graph check need no family, so they run under it.
             # understand() reads the instruction alone, so it runs beside classify instead of after it (6.7 s in series
@@ -360,7 +344,7 @@ class Engine(FinishGates, Tracking):
             for step in plan.steps:
                 self.on_event("plan", f"{step.name}: {step.goal}")
             if family in WRITING_FAMILIES:
-                tracker.baselines.start_tsc()
+                tracker.baselines.start_whole()
                 if plan.items:
                     tracker.size_for(len(planner.pending_items(plan)))
                     tracker.item_started_at = tracker.rounds
@@ -406,7 +390,7 @@ class Engine(FinishGates, Tracking):
                 if step.name == "fix" and family in PROVEN_FAMILIES and tracker.rounds and not tracker.plan_trace \
                         and not prior and hasattr(self.llm, "restart") and planner.pending_items(plan):
                     seeded = self._fresh_build(history, tracker, plan)
-                    system = prompts.get("build", ERP_ROOT=os.environ["ERP_ROOT"])
+                    system = prompts.get("build", ERP_ROOT=layout.raw_root())
                     guidance = ("The lines the plan cites are read below: do not read them again. There is no search here."
                                 + (" The existing tests are read-only for a bug; the only new file you may create is a test."
                                    if family == "bug" else ""))
@@ -515,15 +499,20 @@ class Engine(FinishGates, Tracking):
 
     @staticmethod
     def _tooling_missing(plan) -> str:
-        """Why the plan cannot be built yet, or "": it writes under frontend/ and the frontend that declares its tooling
-        (package.json) has none installed, so tsc, eslint and vitest could only answer "not installed" and the gates
-        would pause the build after it was paid for. A plan that writes only api/ owes no frontend gate."""
-        targets = [target for item in plan.items for target in item.targets if layout.in_frontend(target)]
-        if not targets or node.tsc_installed() or not (files.frontend_root() / "package.json").is_file():
-            return ""
-        return (f"{layout.FRONTEND_DIR}/ has no node_modules/.bin/tsc and the plan writes {targets[0]}: tsc, eslint and "
-                f"vitest cannot judge it. Run npm ci in {os.path.join(os.environ.get('ERP_ROOT', ''), layout.FRONTEND_DIR)}, "
-                "then --resume")
+        """Why the plan cannot be built yet, or "": it writes in a component whose toolchain is declared and not installed
+        (the ERP's frontend: a package.json and no node_modules), so its gates could only answer "not installed" and
+        would pause the build after it was paid for. A plan that writes elsewhere owes none of them."""
+        targets: dict[str, list[str]] = {}
+        for target in (target for item in plan.items for target in item.targets):
+            found = layout.component_of(target)
+            if found is not None:
+                targets.setdefault(found.name, []).append(target)
+        for name, paths in targets.items():
+            missing = getattr(layout.adapter(layout.component(name)), "missing", None)
+            why = missing(layout.component(name), paths) if missing else ""
+            if why:
+                return why
+        return ""
 
     def _pause_gates(self, step, plan, tracker, outcome: str, trace_id: str) -> str:
         """The gates still refuse after the replans: the run pauses at them, like a budget spent in fix (--resume runs
@@ -690,27 +679,26 @@ class Engine(FinishGates, Tracking):
                 or planner.pending_items(plan)):
             return False
         tests = sorted(p for p in tracker.written if layout.is_test(p))
-        runs = [(name, {"paths": paths}) for name, paths in
-                (("run_tests", [p for p in tests if layout.in_api(p)]), ("run_vitest", [p for p in tests if layout.in_frontend(p)]))
-                if paths]
+        runs = [(check.name, {"paths": paths}) for check in layout.checks(role="test")
+                if (paths := [p for p in tests if layout.component_of(p).name == check.component])]
         if not runs:
             return False
         # The checks the gates would send back, beside the tests: run a9's gates found a type the build had not changed
         # and the replan cost a second fix and gates pass (38 s). Accepted here, the gates do not run them again.
-        ts_files = sorted(p for p in tracker.written if layout.in_frontend(p) and p.endswith((".ts", ".tsx")))
-        ruby_files, _ = self._ruby_files(tracker)
-        new_ruby = [p for p in ruby_files if p in tracker.created]
-        if new_ruby and not tracker.rubocop_ok:
-            # Style in a file the run created is the project's to settle, not a round's: run a10 spent two replans on the
-            # quotes of its new test. Only safe corrections (-a), only files nobody else wrote.
-            ruby.run_rubocop(new_ruby, autocorrect=True)
-        checks = ([("run_tsc", {"paths": ts_files})] if ts_files and not tracker.tsc_ok and node.tsc_installed() else []) \
-            + ([("run_eslint", {"paths": ts_files})] if ts_files and not tracker.eslint_ok else []) \
-            + ([("run_rubocop", {"paths": ruby_files})] if ruby_files and not tracker.rubocop_ok else [])
+        checks = []
+        for component in layout.components():
+            mine = sorted(p for p in tracker.written if layout.component_of(p) is component)
+            findings = [check for check in layout.checks(component.name) if check.role in FINDING_ROLES]
+            created = [p for p in mine if p in tracker.created and p.endswith(component.suffixes)]
+            tidy = getattr(layout.adapter(component), "tidy", None)
+            if tidy and created and not all(tracker.ok.get(check.name) for check in findings):
+                tidy(created)  # what its toolchain settles by itself in a file the run created (rubocop -a)
+            checks += [(check.name, {"paths": paths}) for check in findings
+                       if (paths := [p for p in mine if p.endswith(check.suffixes)]) and not tracker.ok.get(check.name)
+                       and (check.installed is None or check.installed())]
         self._join_reproduce(plan, history, tracker)
         results = self._dispatch_gates(runs + checks, history, tracker, "gates", parallel=True)
-        accepted = {"run_tsc": tracker.tsc_ok, "run_eslint": tracker.eslint_ok, "run_rubocop": tracker.rubocop_ok}
-        if not all(result.ok or accepted.get(name) for (name, _), result in zip(runs + checks, results, strict=True)):
+        if not all(result.ok or tracker.ok.get(name) for (name, _), result in zip(runs + checks, results, strict=True)):
             history.append({"role": "user", "content": "The checks above are red: fix what they name in the files you "
                                                        "wrote; they run again when your next reply ends."})
             return False
@@ -804,7 +792,7 @@ class Engine(FinishGates, Tracking):
     def _start_reproduce(self, step, tracker) -> str:
         """Both suites behind the plan: nothing the instruction says is red, so diagnose has nothing to wait for. A red
         one reopens the plan at its finish (_settle_reproduce)."""
-        pool = ThreadPoolExecutor(len(SUITES))
+        pool = ThreadPoolExecutor(max(1, len(SUITES)))
         tracker.reproducing = [(name, pool.submit(contextvars.copy_context().run, registry.dispatch, name, {}, step.name))
                                for name in SUITES]
         pool.shutdown(wait=False)
@@ -847,7 +835,7 @@ class Engine(FinishGates, Tracking):
             # after the build's edits, for the suite of the new code and never ran it.
             summary["writes_at"] = -1
             summary["before_run"] = True
-        lines = [f"{s.get('suite', 'rails')}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
+        lines = [f"{suite_of(s)}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
                  for s in tracker.test_summaries if s.get("before_run")] + [
             f"{name}: {why}" for name, why in tracker.runner_errors.items()]
         next(s for s in plan.steps if s.name == "reproduce").evidence = "\n".join(lines)
@@ -911,7 +899,7 @@ class Engine(FinishGates, Tracking):
             return "test runner could not start: " + "; ".join(tracker.runner_errors.values())
         history.append({"role": "assistant", "content": "", "tool_calls": calls})
         history.extend(results)
-        lines = [f"{s.get('suite', 'rails')}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
+        lines = [f"{suite_of(s)}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
                  for s in tracker.test_summaries]
         lines += [f"{name}: {why}" for name, why in tracker.runner_errors.items()]
         if tracker.last_failure:
@@ -930,8 +918,8 @@ class Engine(FinishGates, Tracking):
         self._join_reproduce(plan, history, tracker)
         self._dispatch_gates(self._stale_gates(tracker), history, tracker, step.name, parallel=True)
         self._judge_red(tracker, plan)
-        lines = [f"{s.get('suite', 'rails')}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
-                 for s in tracker.test_summaries if s["writes_at"] == tracker.writes_for(s.get("suite", "rails"))
+        lines = [f"{suite_of(s)}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
+                 for s in tracker.test_summaries if s["writes_at"] == tracker.writes_for(suite_of(s))
                  and not s.get("paths")]
         lines += [f"{name}: {said}" for name, said in tracker.gates.items() if name not in ("run_tests", "run_vitest")]
         lines += [f"{name}: {why}" for name, why in tracker.runner_errors.items()]
@@ -1116,12 +1104,6 @@ class Engine(FinishGates, Tracking):
                       else "no approval: the run ends as planned" if answer is None else "plan revision requested")
         return answer, waited, episode
 
-    @staticmethod
-    def _ruby_files(tracker) -> tuple[list[str], list[str]]:
-        """The Ruby files the run wrote (rubocop's paths) and those under app/ and lib/ (self_check's)."""
-        ruby_files = sorted(p for p in tracker.written if layout.in_api(p) and p.endswith(".rb"))
-        return ruby_files, [p for p in ruby_files if p.startswith((f"{layout.API_DIR}/app/", f"{layout.API_DIR}/lib/"))]
-
     def _dispatch_gates(self, runs, history, tracker, step_name: str, parallel: bool = False) -> list:
         """Run the named tools and put them in the transcript as a round the model asked for; their results, in order.
         parallel: the gates only read the tree, so none waits for another; what they said is tracked here, in order."""
@@ -1129,10 +1111,13 @@ class Engine(FinishGates, Tracking):
             return []
         ran = None
         if parallel:
-            # One code base at a time: run a3's Rails suite took 37.9 s beside tsc against 7.7 s alone. Inside one, side by side.
+            # One component at a time: run a3's Rails suite took 37.9 s beside tsc against 7.7 s alone. Inside one, side by
+            # side. A tool that is no component's check goes with the first's.
             ran = [None] * len(runs)
-            for inside in (layout.API_DIR, layout.FRONTEND_DIR):
-                batch = [i for i, (name, _) in enumerate(runs) if (name in FRONTEND_GATES) == (inside == layout.FRONTEND_DIR)]
+            first = layout.components()[0].name
+            sides = [found.component if (found := layout.check(name)) else first for name, _ in runs]
+            for component in layout.components():
+                batch = [i for i, side in enumerate(sides) if side == component.name]
                 if not batch:
                     continue
                 with ThreadPoolExecutor(len(batch)) as pool:
@@ -1157,31 +1142,30 @@ class Engine(FinishGates, Tracking):
         return outcomes
 
     def _stale_gates(self, tracker) -> list[tuple[str, dict]]:
-        """The gates of the code bases the run wrote whose last verdict a write made stale: the first pass runs them all,
+        """The gates of the components the run wrote whose last verdict a write made stale: the first pass runs them all,
         a pass after a fix of frontend files runs the frontend's only (run 80f36044's second pass re-ran the Rails suite,
-        rubocop and self_check, 10.4 s, with no Ruby file changed)."""
-        rails, ts_files = self._owes(tracker)
-        ts_files = sorted(p for p in ts_files if p.endswith((".ts", ".tsx")))
-        ruby_files, app_files = self._ruby_files(tracker)
-
+        rubocop and self_check, 10.4 s, with no Ruby file changed). A suite runs for a write to its component's code (or
+        to anything of it, when its adapter says so); a linter or typecheck over the files of its own it wrote; the
+        project's rules always, over the code written under the source directories or over all of it."""
         def fresh(suite: str) -> bool:
-            return any(s.get("suite", "rails") == suite and not s.get("paths")
+            return any(suite_of(s) == suite and not s.get("paths")
                        and s["writes_at"] == tracker.writes_for(suite) for s in tracker.test_summaries)
         runs: list[tuple[str, dict]] = []
-        if rails:
-            if not fresh("rails"):
-                runs.append(("run_tests", {}))
-            if ruby_files and not tracker.rubocop_ok:
-                runs.append(("run_rubocop", {"paths": ruby_files}))
-            if not tracker.selfcheck_ok:
-                runs.append(("self_check", {"paths": app_files} if app_files else {}))
-        if ts_files:
-            if node.vitest_installed() and not fresh("vitest"):
-                runs.append(("run_vitest", {}))
-            if not tracker.tsc_ok:
-                runs.append(("run_tsc", {"paths": ts_files}))
-            if not tracker.eslint_ok:
-                runs.append(("run_eslint", {"paths": ts_files}))
+        for name, written in self._owes(tracker).items():
+            component = layout.component(name)
+            code = [p for p in written if p.endswith(component.suffixes)]
+            for check in layout.checks(name):
+                paths = [p for p in written if p.endswith(check.suffixes)]
+                if check.role == "test":
+                    if (check.always or code) and (check.installed is None or check.installed()) and not fresh(check.label):
+                        runs.append((check.name, {}))
+                elif tracker.ok.get(check.name):
+                    continue
+                elif check.role == "rules":
+                    inside = [p for p in paths if any(p.startswith(component.under(d) + "/") for d in component.source)]
+                    runs.append((check.name, {"paths": inside} if inside else {}))
+                elif paths:
+                    runs.append((check.name, {"paths": paths}))
         return runs
 
     def _run_branch(self, step, plan, history, tracker) -> str:
@@ -1313,7 +1297,7 @@ class Engine(FinishGates, Tracking):
                 target = files.resolve(path)
                 # Locales are never owed (SURFACED skips them, _track drops them): trace 619dbe42 seeded
                 # en.json and es.json lines 1-100 and carried them for fourteen turns.
-                if path in reads or "/locales/" in path or target is None or not target.is_file() \
+                if path in reads or layout.skipped(path) or target is None or not target.is_file() \
                         or path in [a.get("path") for _, a in seeds]:
                     continue
                 reads[path] = {"path": path, "start_line": int(line)} if line else {"path": path}

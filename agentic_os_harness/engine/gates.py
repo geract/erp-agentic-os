@@ -5,10 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from agentic_os_harness import layout
 from agentic_os_harness.engine import planner
-from agentic_os_harness.engine.tracking import PATH_LINE, RAILS_FAILED, TEST_SUMMARY, VITEST_FAILED, WRITING_FAMILIES
+from agentic_os_harness.engine.tracking import PATH_LINE, TEST_SUMMARY, WRITING_FAMILIES
 from agentic_os_harness.memory.working import PATHS
 from agentic_os_harness.reflect import review
-from agentic_os_harness.tools import files, node
+from agentic_os_harness.tools import files
 
 NUMBERED = re.compile(r"^\s*\d+\.")
 GATES_NOTE = re.compile(r"^\s*gates:\s*(.+)$", re.M)  # a replanned fix's notes: why nothing is written for the finding
@@ -45,48 +45,25 @@ def edited(evidence: str) -> list[str]:
     return found
 
 
-def rendered_by_a_test(view: str) -> bool:
-    """Whether some test under frontend/src renders the view: it imports the view, or it imports a view that imports
-    it (run 5ec09e0e's InventoryPage.test.tsx exercised the sidebar's "Todos los almacenes" button through the page,
-    and the gate asked for a sidebar test all the same)."""
-    name = view.rsplit("/", 1)[-1].removesuffix(".tsx")
-    src = files.frontend_root() / "src"
-    if not src.is_dir():
-        return False
-    tests, views = [], {}
-    for path in src.rglob("*.ts*"):
-        rel = f"{layout.FRONTEND_DIR}/{path.relative_to(files.frontend_root())}"
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
-            continue
-        if layout.is_test(rel):
-            tests.append(text)
-        elif "/src/views/" in rel and rel.endswith(".tsx"):
-            views[path.name.removesuffix(".tsx")] = text
-
-    def imports(text: str, module: str) -> bool:
-        return f"/{module}'" in text or f'/{module}"' in text
-    parents = [other for other, text in views.items() if other != name and imports(text, name)]
-    return any(imports(test, name) or any(imports(test, parent) for parent in parents) for test in tests)
-
-
 UNAVAILABLE = re.compile(r"could not run|not installed|No such file|command not found|exited 12[67]|env exited \d")
-RAILS_GATES = ("run_tests", "run_rubocop", "self_check")
-FRONTEND_GATES = ("run_vitest", "run_tsc", "run_eslint")
 
 
-def unavailable_gates(tracker, rails: bool, frontend) -> list[str]:
-    """The gates of the code bases the run owes that never ran: a runner that did not start (tracker.runner_errors),
-    a tool that could not run (its gate line), or vitest absent while the run wrote a frontend test."""
+def suite_of(summary: dict) -> str:
+    """The suite a summary is of: its label (the ERP's rails, vitest); one recorded before they said is the first's."""
+    return summary.get("suite") or layout.suite().label
+
+
+def unavailable_gates(tracker, owed: dict[str, list[str]]) -> list[str]:
+    """The gates of the components the run owes that never ran: a runner that did not start (tracker.runner_errors),
+    a tool that could not run (its gate line), or a suite absent while the run wrote a test of its component."""
     # A runner error already opens with the tool's name (tracking._track); a gate line does not.
     said = {**{name: f"{name}: {line}" for name, line in tracker.gates.items()}, **tracker.runner_errors}
-    owed = (RAILS_GATES if rails else ()) + (FRONTEND_GATES if frontend else ())
-    down = [said[name] for name in owed if name in said and UNAVAILABLE.search(said[name])]
-    if frontend and not node.vitest_installed() and any(layout.is_test(p) for p in frontend) and "run_vitest" not in said:
-        down.append(f"run_vitest: {node.NO_VITEST}")
+    checks = [check for name in owed for check in layout.checks(name)]
+    down = [said[check.name] for check in checks if check.name in said and UNAVAILABLE.search(said[check.name])]
+    for check in checks:
+        if (check.role == "test" and check.installed is not None and not check.installed() and check.name not in said
+                and any(layout.is_test(p) for p in owed[check.component])):
+            down.append(f"{check.name}: {check.says.get('absent') or f'{check.label} is not installed'}")
     return down
 
 
@@ -97,10 +74,10 @@ def is_red(summary: dict) -> bool:
 
 
 def red_suites(tracker) -> set[str]:
-    """The suites whose last run is red: rails, vitest, both or neither."""
+    """The suites whose last run is red, by label: for the ERP rails, vitest, both or neither."""
     last: dict[str, dict] = {}
     for summary in tracker.test_summaries:
-        last[summary.get("suite", "rails")] = summary
+        last[suite_of(summary)] = summary
     return {suite for suite, summary in last.items() if is_red(summary)}
 
 
@@ -113,11 +90,12 @@ def refused(family: str, name: str, args: dict, forbidden=(), red=(), created=()
         return f"the instruction forbids writing {path}; the plan must not touch it"
     if family == "bug" and name in ("edit_file", "write_file") and len(red) == 1:
         # Experiment 45: a recalled lesson sent three bug fixes into frontend/src/locales/lang/en.json while the
-        # rails suite was the red one. The red suite says which code base holds the bug; the other is not its fix.
-        side, other = ("api/", "frontend/") if "rails" in red else ("frontend/", "api/")
-        if path.startswith(other):
-            return f"the red suite is {side}: a write to {other} is not its fix"
-    if name == "write_file" and layout.in_frontend(path) and path.endswith((".ts", ".tsx")) and not layout.is_test(path):
+        # rails suite was the red one. The red suite says which component holds the bug; another with a suite of its
+        # own is not its fix.
+        side, other = layout.component(layout.suite(next(iter(red))).component), layout.component_of(path)
+        if other is not None and other is not side and layout.checks(other.name, "test"):
+            return f"the red suite is {side.path or side.name}/: a write to {other.path or other.name}/ is not its fix"
+    if name == "write_file" and path.endswith((".ts", ".tsx")) and not layout.is_test(path):
         # Experiment 49 graded add_frontend_util 4.55 twice for "the extra default export and its identity test":
         # the named export the task asked for, exported again as default, and a test that the two are the same object.
         content = args.get("content") or ""
@@ -137,17 +115,21 @@ def refused(family: str, name: str, args: dict, forbidden=(), red=(), created=()
 
 
 def unchecked_writes(tracker) -> list[str]:
-    """Files this run wrote that none of its gates can read: Ruby for the API, TypeScript for the frontend."""
-    return sorted(path for path in tracker.written if not path.endswith((".rb", ".ts", ".tsx")))
+    """Files this run wrote that none of its gates can read: for the ERP anything but Ruby and TypeScript."""
+    return sorted(path for path in tracker.written if not path.endswith(layout.suffixes()))
 
 
 class FinishGates:
     # What finish_step must show before a step closes. Mixed into Engine: the gates read self.llm and self.on_event.
     @staticmethod
-    def _owes(tracker) -> tuple[bool, list[str]]:
-        """Whose gates a run owes: the Ruby ones unless it wrote only frontend files, and the frontend files it wrote."""
-        frontend = [p for p in tracker.written if layout.in_frontend(p)]
-        return len(frontend) < len(tracker.written) or not frontend, frontend
+    def _owes(tracker) -> dict[str, list[str]]:
+        """Whose gates a run owes: per component, the files it wrote there. A file of none counts for the first, and so
+        does a run that wrote nothing (the ERP: the Ruby gates unless it wrote only frontend files)."""
+        first = layout.components()[0]
+        by = {component.name: [] for component in layout.components()}
+        for path in sorted(tracker.written):
+            by[(layout.component_of(path) or first).name].append(path)
+        return {name: paths for name, paths in by.items() if paths} or {first.name: []}
 
     @staticmethod
     def _final_evidence(step, args, tracker) -> str:
@@ -332,18 +314,17 @@ class FinishGates:
         """What the gates say of the tree after the last write: "gates red" for a red suite of a code base the run
         wrote, "gates failed: …" for a stale or failing gate (the verdicts the model's verify used to be refused
         with), True when every gate of every written code base is green."""
-        rails, frontend = self._owes(tracker)
-        owed = ({"rails"} if rails else set()) | ({"vitest"} if frontend else set())
-        down = unavailable_gates(tracker, rails, frontend)
+        owed = self._owes(tracker)
+        down = unavailable_gates(tracker, owed)
         if down:
             # A runner that never started is not a verdict on the code: run b1a595b7 carried "tsc could not run",
             # "env exited 2" and "vitest is not installed" through two replans and into a "success".
             return "gates unavailable: " + "; ".join(down)
-        if red_suites(tracker) & owed:
+        if red_suites(tracker) & {check.label for name in owed for check in layout.checks(name, "test")}:
             return "gates red"
         verdicts = []
-        for owes, judge in ((rails, self._verify_rails), (frontend, self._verify_frontend)):
-            verdict = judge(tracker, family) if owes else True
+        for name, written in owed.items():
+            verdict = self._verify(name, written, tracker, family)
             if verdict is not True:
                 verdicts.append(verdict)
         return "gates failed: " + "; ".join(verdicts) if verdicts else True
@@ -368,22 +349,22 @@ class FinishGates:
         plan_step = next((s for s in plan.steps if s.name == planner.PLAN_STEP.get(plan.family)), None)
         named = planner.without_discarded(plan_step.evidence if plan_step else "")
         written = tracker.written | tracker.written_before
-        for suite, name, failed in (("rails", "run_tests", RAILS_FAILED), ("vitest", "run_vitest", VITEST_FAILED)):
+        for check in layout.checks(role="test"):
+            suite, name, failed = check.label, check.name, check.failed
             last = next((s for s in reversed(tracker.test_summaries)
-                         if s.get("suite", "rails") == suite and not s.get("paths")), None)
+                         if suite_of(s) == suite and not s.get("paths")), None)
             if last is None or not is_red(last) or last.get("judged") or last["writes_at"] != tracker.writes_for(suite):
                 continue
             last["judged"] = True
             failing = last.get("failing") or []
-            if not failing or any(t in written or t in named or t.rsplit("/", 1)[-1] in named for t in failing):
+            if failed is None or not failing or any(t in written or t in named or t.rsplit("/", 1)[-1] in named for t in failing):
                 continue
             try:
                 before = tracker.baselines.red_before(suite, failing, written)
             except Exception:  # no ruby, no api/: nothing measured, so the red stays the run's, as before
                 continue
             counts = TEST_SUMMARY.search(before.content)
-            prefix = layout.FRONTEND_DIR if suite == "vitest" else layout.API_DIR
-            red_before = {f"{prefix}/{path}" for path in failed.findall(before.content)}
+            red_before = {layout.component(check.component).under(path) for path in failed.findall(before.content)}
             if counts and set(failing) <= red_before \
                     and int(counts.group(2)) + int(counts.group(3)) >= last["failures"] + last["errors"]:
                 last["predates"] = failing
@@ -515,15 +496,38 @@ class FinishGates:
                                      "does when a value it reads is 0, nil or absent, responses cached before it included")
                 + ", then Discarded: one bullet per thing left untouched, with why")
 
-    def _verify_rails(self, tracker, family):
-        baseline = int(os.environ.get("AGENT_BASELINE_RUNS", "627")) + (1 if family == "add" else 0)
-        # The whole suite green after the last write is the verdict; a green named-file run after
-        # it only adds a check. Episode 957f8d7a ran three files after its green suite, was refused
-        # for "8 runs", and spent its budget on a re-run that hung.
-        summaries = [s for s in tracker.test_summaries if s.get("suite", "rails") == "rails"]
+    def _verify(self, name: str, written: list[str], tracker, family):
+        """One component's gates over what the run wrote there: its suite green after the last write, then every check
+        that reads those files (the bar is nothing new in them), then what its toolchain alone asks (a screen's render
+        test). A check with nothing of its own written is not asked: a .env or a .json is one of unchecked_writes,
+        named in the evidence instead."""
+        component = layout.component(name)
+        code = [p for p in written if p.endswith(component.suffixes)]
+        for check in layout.checks(name):
+            if check.role == "test":
+                verdict = self._verify_suite(check, tracker, family) if check.always or code else True
+                if verdict is not True:
+                    return verdict
+            elif (check.role == "rules" or any(p.endswith(check.suffixes) for p in written)) and not tracker.ok.get(check.name):
+                # The verdicts name the finding: the model reads them in fix, where no verify step runs the gate again.
+                return self._new(check, tracker)
+        extra = getattr(layout.adapter(component), "verify", None)
+        return extra(component, written, tracker) if extra else True
+
+    def _verify_suite(self, check, tracker, family):
+        """The whole suite green after the last write is the verdict, with at least the baseline's runs (one more for
+        an add); a green named-file run after it only adds a check. Episode 957f8d7a ran three files after its green
+        suite, was refused for "8 runs", and spent its budget on a re-run that hung."""
+        if check.installed is not None and not check.installed():
+            # A project whose toolchain holds no such suite: a summary could never arrive and no run that wrote there
+            # could finish. Once it is installed (the frontend's package.json declares vitest; npm ci) it gates again.
+            self.on_event("note", check.says.get("skipped") or f"{check.label} is not installed: the other checks run alone")
+            return True
+        baseline = int(os.environ.get(*check.baseline)) + (1 if family == "add" else 0)
+        summaries = [s for s in tracker.test_summaries if suite_of(s) == check.label]
         last = summaries[-1] if summaries else None
         green = last is not None and not is_red(last)
-        writes = tracker.writes_by["api"]
+        writes = tracker.writes_by[check.component]
         for i in range(len(summaries) - 1, -1, -1):
             if summaries[i]["runs"] >= baseline:
                 if summaries[i]["writes_at"] == writes and \
@@ -531,66 +535,22 @@ class FinishGates:
                     last, green = summaries[i], True
                 break
         if last is None or last["writes_at"] != writes:
-            return "run the test suite after the last write"
+            return check.says.get("stale") or f"run {check.name} after the last write"
+        run = check.says.get("last") or f"the last {check.label} run"
         if not green:
-            return f"the last test run is red: {last['failures']} failures, {last['errors']} errors"
+            return f"{run} is red: {last['failures']} failures, {last['errors']} errors"
         if last["runs"] < baseline:
-            # run_tests takes paths now, and a named-file run lands here: saying so beats
+            # A check takes paths, and a named-file run lands here: saying so beats
             # leaving the model to guess why a green suite was refused.
-            return (f"the last test run has {last['runs']} runs, fewer than {baseline}"
+            return (f"{run} has {last['runs']} {check.says.get('runs') or 'tests'}, fewer than {baseline}"
                     + (": an add needs a new test" if family == "add"
-                       else "; call run_tests without paths, verify needs the whole suite"))
-        # The verdicts name the finding: the model reads them in fix, where no verify step runs the gate again.
-        if not tracker.rubocop_ok:
-            return self._new("rubocop", "offence", tracker, "run_rubocop")
-        if not tracker.selfcheck_ok:
-            return f"self_check: {tracker.gates.get('self_check', 'the rules of api/AGENTS.md are violated')}"
+                       else check.says.get("whole") or f"; call {check.name} without paths"))
         return True
 
     @staticmethod
-    def _new(label: str, unit: str, tracker, name: str) -> str:
-        found = tracker.baselines.new.get(name) or []
+    def _new(check, tracker) -> str:
+        found = tracker.baselines.new.get(check.name) or []
         if not found:
-            return f"{label}: {tracker.gates.get(name, 'not run after the last write')}"
-        return (f"{label}: {len(found)} new {unit}{'s' if len(found) != 1 else ''} in the files this run wrote: "
+            return f"{check.label}: {tracker.gates.get(check.name, 'not run after the last write')}"
+        return (f"{check.label}: {len(found)} new {check.unit}{'s' if len(found) != 1 else ''} in the files this run wrote: "
                 + "; ".join(found[:5]))
-
-    def _verify_frontend(self, tracker, family):
-        # The same shape as the Ruby gates: vitest green after the last write, with at least the
-        # baseline's tests (one more for an add), then tsc on the written files and eslint.
-        # tsc and eslint read TypeScript. A .env or a .json is one of unchecked_writes: named in the evidence instead.
-        typescript = any(p.endswith((".ts", ".tsx")) for p in tracker.written if layout.in_frontend(p))
-        if node.vitest_installed():
-            baseline = int(os.environ.get("AGENT_FRONTEND_BASELINE_RUNS", "0")) + (1 if family == "add" else 0)
-            summaries = [s for s in tracker.test_summaries if s.get("suite") == "vitest"]
-            last = summaries[-1] if summaries else None
-            if last is None or last["writes_at"] != tracker.writes_by["frontend"]:
-                return "run run_vitest after the last write"
-            if is_red(last):
-                return f"the last vitest run is red: {last['failures']} failures, {last['errors']} errors"
-            if last["runs"] < baseline:
-                return (f"the last vitest run has {last['runs']} tests, fewer than {baseline}"
-                        + (": an add needs a new test" if family == "add" else "; call run_vitest without paths"))
-        elif typescript:
-            # A frontend whose node_modules holds no vitest: a summary could never arrive and no run that wrote there
-            # could finish. Once it is installed (frontend/package.json declares it; npm ci) the suite gates again.
-            self.on_event("note", f"vitest is not installed in {layout.FRONTEND_DIR}/: verify runs tsc and eslint only")
-        if not typescript:
-            return True
-        if not tracker.tsc_ok:
-            return self._new("tsc", "type error", tracker, "run_tsc")
-        if not tracker.eslint_ok:
-            return self._new("eslint", "error", tracker, "run_eslint")
-        # A screen the run wrote is seen by a test that renders it (testing-library and jsdom are installed,
-        # frontend/package.json), or the report says it was not. Refused once, like the other once-gates.
-        views = [p for p in sorted(tracker.written) if layout.in_frontend(p) and "/src/views/" in p
-                 and p.endswith(".tsx") and not layout.is_test(p)]
-        if views:
-            untested = [view for view in views if not rendered_by_a_test(view)]
-            tracker.render_tested = not untested
-            if untested and not tracker.render_nudged:
-                tracker.render_nudged = True
-                return (f"render test for {untested[0]} missing: @testing-library/react and jsdom are installed "
-                        f"({layout.FRONTEND_DIR}/package.json); write_file one under __tests__ that renders it and asserts "
-                        "what the user sees (a new test is allowed in every family), then run_vitest with its path")
-        return True

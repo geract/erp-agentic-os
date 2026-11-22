@@ -526,7 +526,7 @@ def green_tracker(runs):
     tracker = BudgetTracker()
     tracker.note_write("app/models/x.rb")
     tracker.note_tests({"runs": runs, "failures": 0, "errors": 0})
-    tracker.rubocop_ok = tracker.selfcheck_ok = True
+    tracker.ok["run_rubocop"] = tracker.ok["self_check"] = True
     tracker.review, tracker.review_at = [], tracker.writes  # reviewed clean already: these engines have no llm to call
     return tracker
 
@@ -1403,7 +1403,7 @@ def test_the_gates_keep_a_green_whole_suite_over_a_later_named_file_check():
     stale = green_tracker(627)
     stale.note_write("app/models/y.rb")
     stale.note_tests({"runs": 8, "failures": 0, "errors": 0})
-    stale.rubocop_ok = stale.selfcheck_ok = True
+    stale.ok["run_rubocop"] = stale.ok["self_check"] = True
     assert "without paths" in eng._gate_verdict(stale, "bug"), "the suite predates the write"
 
 
@@ -2089,7 +2089,7 @@ def test_the_report_names_files_the_ruby_gates_cannot_see():
     tracker = green_tracker(627)
     tracker.note_write("app/javascript/controllers/session_controller.js")
     tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})  # green again after that write
-    tracker.rubocop_ok = tracker.selfcheck_ok = True  # note_write clears both
+    tracker.ok["run_rubocop"] = tracker.ok["self_check"] = True  # note_write clears both
     assert eng._gate_verdict(tracker, "bug") is True, "no gate reads a .js: the gates do not refuse it"
     plan = planner.build_plan("bug")
     plan.steps[1].evidence = shaped("app/models/x.rb")
@@ -2298,8 +2298,17 @@ def test_labels_close_every_stop_reason_and_gate_the_loop_produces():
     assert [labels.outcome(s) for s in stops] == ["completed", "verify_red", "dependents_found", "llm_error", "interrupted",
                                                   "finish_rejected", "round_budget", "time_budget", "no_progress"], stops
     # Every verdict _accept_finish returns, read off its own source: a new gate must get a label.
-    verdicts = re.findall(r'return \(?f?"([^"]+)"', inspect.getsource(Engine._accept_finish)
-                          + inspect.getsource(Engine._verify_rails) + inspect.getsource(Engine._verify_frontend))
+    verdicts = re.findall(r'return \(?f?"([^"]+)"', inspect.getsource(Engine._accept_finish))
+    # The gates of the checks word their verdicts from each check (its label, what its adapter kept of the old words):
+    # every one a check can produce is spelled here as the engine spells it.
+    from agentic_os_harness import layout
+    for check in layout.checks():
+        if check.role == "test":
+            run = check.says.get("last") or f"the last {check.label} run"
+            verdicts += [check.says.get("stale") or f"run {check.name} after the last write", f"{run} is red: 1 failures",
+                         f"{run} has 3 tests, fewer than 7"]
+        else:
+            verdicts.append(f"{check.label}: 1 new {check.unit} in the files this run wrote")
     assert len(verdicts) >= 18, verdicts
     assert [v for v in verdicts if labels.gate(v) == labels.OTHER] == [], "unlabelled gate"
     assert labels.gate("the last test run must be green (0 failures)") == "suite_red", "the wording recorded in 2026-09 episodes"
@@ -2598,7 +2607,7 @@ def test_the_gates_step_blocks_on_a_review_finding_and_passes_when_clean():
         assert bundles[0][1]["earlier"] is None and bundles[0][0] == ["app/models/x.rb"], bundles
         tracker.note_write("app/models/x.rb")
         tracker.note_tests({"runs": 627, "failures": 0, "errors": 0})
-        tracker.rubocop_ok = tracker.selfcheck_ok = True
+        tracker.ok["run_rubocop"] = tracker.ok["self_check"] = True
         eng.llm = Fake('{"findings": []}')
         assert eng._run_gates(gates, plan, [], tracker) == "done" and eng.llm.calls == 1
         # The second review is a delta: the files written since, and the first review's findings to re-judge.
@@ -2633,16 +2642,19 @@ def test_judge_and_review_prompts_answer_the_shape_the_parsers_read():
 
 def test_layout_tells_the_two_code_bases_apart():
     from agentic_os_harness import layout
-    from agentic_os_harness.engine.loop import GRAPHED, PATH_LINE
-    assert layout.in_api("api/app/x.rb") and not layout.in_api("frontend/src/x.ts") and not layout.in_api("app/x.rb")
-    assert layout.api_relative("api/test/x_test.rb") == "test/x_test.rb"
-    assert layout.frontend_relative("frontend/src/a.ts") == "src/a.ts"
+    from agentic_os_harness.engine.loop import PATH_LINE
+    from agentic_os_harness.graph import build
+    api, frontend = layout.components()
+    assert layout.component_of("api/app/x.rb") is api and layout.component_of("frontend/src/x.ts") is frontend
+    assert layout.component_of("app/x.rb") is None, "unprefixed: no component's path"
+    assert api.inside("api/test/x_test.rb") == "test/x_test.rb" and frontend.inside("frontend/src/a.ts") == "src/a.ts"
+    assert api.inside("frontend/src/a.ts") == "frontend/src/a.ts", "a path it does not hold comes back as it was"
     assert layout.is_test("api/test/models/x_test.rb") and layout.is_test("frontend/src/a/__tests__/b.test.tsx")
     assert layout.is_test("frontend/src/a.test.ts") and not layout.is_test("frontend/src/a.ts")
     assert not layout.is_test("api/app/x.rb")
     graphed = ("api/app/x.rb", "api/lib/y.rb", "api/db/schema.rb", "frontend/src/x.tsx", "frontend/src/a/b.ts",
                "frontend/vite.config.ts", "api/test/x_test.rb", "app/x.rb")
-    assert [bool(GRAPHED.match(p)) for p in graphed] == [True, True, True, True, True, False, False, False]
+    assert [build.is_graphed(p) for p in graphed] == [True, True, True, True, True, False, False, False]
     assert PATH_LINE.findall("at api/app/x.rb:12 and frontend/src/y.tsx:3 but not z.js:4") == \
         ["api/app/x.rb:12", "frontend/src/y.tsx:3"]
 
@@ -2682,14 +2694,14 @@ def test_tsc_is_judged_on_the_files_the_run_wrote():
     tracker.note_write("frontend/src/views/mine.tsx")
     output = ToolResult(True, "3 type errors in the project, 0 in the given files\nsrc/views/other.tsx(4,1): error TS2322: x")
     eng._track("run_tsc", {"paths": ["frontend/src/views/mine.tsx"]}, output, tracker)
-    assert tracker.tsc_ok
+    assert tracker.ok["run_tsc"]
     output = ToolResult(True, "1 type errors\nsrc/views/mine.tsx(9,2): error TS2322: y")
     eng._track("run_tsc", {"paths": []}, output, tracker)
-    assert not tracker.tsc_ok, "an error in a written file fails the gate whatever paths the model named"
+    assert not tracker.ok["run_tsc"], "an error in a written file fails the gate whatever paths the model named"
     eng._track("run_eslint", {"paths": ["frontend/src/views/mine.tsx"]}, ToolResult(True, ""), tracker)
-    assert tracker.eslint_ok
+    assert tracker.ok["run_eslint"]
     tracker.note_write("frontend/src/views/mine.tsx")
-    assert not tracker.tsc_ok and not tracker.eslint_ok, "a write invalidates the frontend gates like the Ruby ones"
+    assert not tracker.ok["run_tsc"] and not tracker.ok["run_eslint"], "a write invalidates the frontend gates like the Ruby ones"
 
 
 def test_the_gates_judge_the_code_base_the_run_wrote():
@@ -5090,7 +5102,7 @@ def test_a_write_in_one_code_base_keeps_the_other_ones_gates():
         assert eng._gate_verdict(tracker, "bug") is True
         tracker.note_write("api/app/models/p.rb")  # a rubocop fix: Ruby only
         assert eng._gate_verdict(tracker, "bug") == "gates failed: run the test suite after the last write"
-        assert tracker.tsc_ok and tracker.eslint_ok and tracker.gates["run_vitest"] == "SUMMARY runs=7 failures=0 errors=0", \
+        assert tracker.ok["run_tsc"] and tracker.ok["run_eslint"] and tracker.gates["run_vitest"] == "SUMMARY runs=7 failures=0 errors=0", \
             "the frontend gates still stand"
         eng._track("run_tests", {}, ToolResult(True, "SUMMARY runs=627 failures=0 errors=0"), tracker)
         eng._track("run_rubocop", {"paths": ["api/app/models/p.rb"]}, ToolResult(True, "1 file inspected, no offenses detected"),
@@ -5099,7 +5111,7 @@ def test_a_write_in_one_code_base_keeps_the_other_ones_gates():
         assert eng._gate_verdict(tracker, "bug") is True, "no vitest, tsc or eslint run again"
         tracker.note_write("frontend/src/utils/x.ts")
         assert eng._gate_verdict(tracker, "bug") == "gates failed: run run_vitest after the last write"
-        assert tracker.rubocop_ok and tracker.selfcheck_ok, "the Ruby gates still stand"
+        assert tracker.ok["run_rubocop"] and tracker.ok["self_check"], "the Ruby gates still stand"
     finally:
         del os.environ["AGENT_REVIEW"], os.environ["AGENT_FRONTEND_BASELINE_RUNS"]
 
@@ -5285,7 +5297,7 @@ def test_the_gates_step_runs_every_gate_of_the_written_code_bases_itself():
         assert by_name["self_check"][0] == ["api/app/controllers/x_controller.rb"]
         assert by_name["run_tsc"][0] == by_name["run_eslint"][0] == ["frontend/src/services/S.ts",
                                                                      "frontend/src/services/__tests__/S.test.ts"]
-        assert tracker.rubocop_ok and tracker.selfcheck_ok and tracker.tsc_ok and tracker.eslint_ok
+        assert tracker.ok["run_rubocop"] and tracker.ok["self_check"] and tracker.ok["run_tsc"] and tracker.ok["run_eslint"]
         assert tracker.review_at == tracker.writes and tracker.review[0]["category"] == "typo"
         assert history[0]["role"] == "assistant" and {m["name"] for m in history[1:]} == set(canned)
         assert "rails: SUMMARY runs=628 failures=0 errors=0" in gates.evidence and "review: 1 findings" in gates.evidence
@@ -5861,7 +5873,7 @@ def test_eslint_is_judged_against_what_the_file_carried_before_the_run():
     (root / view).write_text("const x = 1\n")
     red = ToolResult(False, ESLINT_262.format(root=root), error="env exited 1")
     rule = ("@typescript-eslint/no-unused-vars", "'allNonTransferable' is assigned a value but never used")
-    assert baseline.eslint_errors(red.content) == {view: {rule: "262:15"}}, "warnings are not the gate's"
+    assert node.eslint_errors(red.content) == {view: {rule: "262:15"}}, "warnings are not the gate's"
     eng = Engine.__new__(Engine)
     notes = []
     eng.on_event = lambda kind, text: notes.append(text)
@@ -5876,7 +5888,7 @@ def test_eslint_is_judged_against_what_the_file_carried_before_the_run():
     assert notes == [f"eslint baseline: 1 offences already in {view}"], notes
     tracker.note_write(view)
     eng._track("run_eslint", {"paths": [view]}, red, tracker)
-    assert tracker.eslint_ok, "the offence predates the run"
+    assert tracker.ok["run_eslint"], "the offence predates the run"
     assert tracker.gates["run_eslint"] == "✖ 2 problems (1 error, 1 warning); 0 new in the files this run wrote", tracker.gates
     note = eng._baseline_note("run_eslint", red, tracker)
     assert note.startswith("\n(the offences above predate this run"), "the model hears the gate"
@@ -5885,8 +5897,8 @@ def test_eslint_is_judged_against_what_the_file_carried_before_the_run():
         "270:3   error    'y' is defined but never used                          @typescript-eslint/no-unused-vars"),
         error="env exited 1")
     eng._track("run_eslint", {"paths": [view]}, newer, tracker)
-    assert not tracker.eslint_ok
-    tracker.tsc_ok = True
+    assert not tracker.ok["run_eslint"]
+    tracker.ok["run_tsc"] = True
     assert eng._gate_verdict(tracker, "bug") == (
         f"gates failed: eslint: 1 new error in the files this run wrote: {view}:270:3 'y' is defined but never used "
         "(@typescript-eslint/no-unused-vars)")
@@ -5899,20 +5911,20 @@ def test_the_verify_line_says_when_the_tsc_gate_accepted_pre_existing_errors():
     eng.on_event = lambda kind, text: None
     fake_root()
     tracker = BudgetTracker()
-    tracker.baselines.tsc = {("src/utils/jsonApi.ts", "error TS2322: Type 'A' is not assignable to type 'B'.")}
+    tracker.baselines.whole["run_tsc"] = {("src/utils/jsonApi.ts", "error TS2322: Type 'A' is not assignable to type 'B'.")}
     tracker.note_write("frontend/src/utils/jsonApi.ts")
     red = ToolResult(False, "71 type errors in the project, 1 in the given files\n"
                             "src/utils/jsonApi.ts(183,5): error TS2322: Type 'A' is not assignable to type 'B'.",
                      error="type errors in the given files")
     eng._track("run_tsc", {"paths": ["frontend/src/utils/jsonApi.ts"]}, red, tracker)
-    assert tracker.tsc_ok and tracker.baselines.accepted("run_tsc", red, tracker)
+    assert tracker.ok["run_tsc"] and tracker.baselines.accepted("run_tsc", red, tracker)
     assert tracker.gates["run_tsc"] == "71 type errors in the project, 1 in the given files; 0 new in the files this run wrote"
     fresh = ToolResult(False, "72 type errors in the project, 2 in the given files\n" + red.content.splitlines()[1]
                        + "\nsrc/utils/jsonApi.ts(1532,5): error TS2339: Property 'z' does not exist.",
                        error="type errors in the given files")
     eng._track("run_tsc", {"paths": ["frontend/src/utils/jsonApi.ts"]}, fresh, tracker)
-    assert not tracker.tsc_ok and tracker.gates["run_tsc"] == "72 type errors in the project, 2 in the given files"
-    tracker.eslint_ok = True
+    assert not tracker.ok["run_tsc"] and tracker.gates["run_tsc"] == "72 type errors in the project, 2 in the given files"
+    tracker.ok["run_eslint"] = True
     assert eng._gate_verdict(tracker, "bug") == ("gates failed: tsc: 1 new type error in the files this run wrote: "
                                                  "src/utils/jsonApi.ts: error TS2339: Property 'z' does not exist.")
 
@@ -6193,7 +6205,7 @@ def test_an_offence_an_edit_moved_is_not_new():
     fake_root()
     path = "api/app/x.rb"
     baselines = Baselines()
-    baselines.rubocop = {path: {("Layout/EndAlignment", "end at 52, 0 is not aligned with module at 4, 2.")}}
+    baselines.before["run_rubocop"] = {path: {("Layout/EndAlignment", "end at 52, 0 is not aligned with module at 4, 2.")}}
     moved = ToolResult(False, "app/x.rb:24:1: W: [Correctable] Layout/EndAlignment: "
                               "end at 24, 0 is not aligned with module at 4, 2.\n")
     assert baselines.judge("run_rubocop", moved, {path}) is True, baselines.new
@@ -6394,7 +6406,7 @@ def test_a_gate_that_cannot_run_is_unavailable_not_green():
     frontend = green_tracker(627)
     frontend.note_write("frontend/src/services/X.ts")
     frontend.note_tests({"runs": 627, "failures": 0, "errors": 0})
-    frontend.rubocop_ok = frontend.selfcheck_ok = frontend.tsc_ok = frontend.eslint_ok = True
+    frontend.ok["run_rubocop"] = frontend.ok["self_check"] = frontend.ok["run_tsc"] = frontend.ok["run_eslint"] = True
     frontend.gates["run_tsc"] = "tsc could not run"
     real = node.vitest_installed
     node.vitest_installed = lambda: False
@@ -6404,7 +6416,7 @@ def test_a_gate_that_cannot_run_is_unavailable_not_green():
         assert eng._gate_verdict(frontend, "bug") is True, "no vitest and no test written: tsc and eslint were the gates"
         frontend.note_write("frontend/src/services/__tests__/X.test.ts")
         frontend.note_tests({"runs": 627, "failures": 0, "errors": 0})
-        frontend.rubocop_ok = frontend.selfcheck_ok = frontend.tsc_ok = frontend.eslint_ok = True
+        frontend.ok["run_rubocop"] = frontend.ok["self_check"] = frontend.ok["run_tsc"] = frontend.ok["run_eslint"] = True
         verdict = eng._gate_verdict(frontend, "bug")
         assert verdict.startswith("gates unavailable: run_vitest: vitest is not installed"), verdict
     finally:
@@ -6629,7 +6641,7 @@ def test_a_suite_red_only_in_tests_red_before_the_run_is_not_the_runs_gate():
         tracker = green_tracker(627)
         for path in wrote:
             tracker.note_write(path)
-        tracker.rubocop_ok = tracker.selfcheck_ok = True
+        tracker.ok["run_rubocop"] = tracker.ok["self_check"] = True
         tracker.review, tracker.review_at = [], tracker.writes
         eng._track("run_tests", {}, ToolResult(False, RED_INVOICE + f"SUMMARY runs=628 failures={failures} errors=0",
                                                error="the suite is red"), tracker)
@@ -6687,16 +6699,17 @@ def test_red_before_runs_the_tests_with_the_runs_files_put_back_and_restores_the
     baselines = baseline.Baselines()
     baselines.old = {"api/app/models/x.rb": "before", "api/app/models/y.rb": None}
     seen = {}
-    real = baseline.ruby.run_tests
+    from agentic_os_harness.tools import ruby
+    real = ruby.run_tests
 
     def suite(paths):
         seen.update(edited=edited.read_text(), created=created.exists(), paths=paths)
         return ToolResult(True, "SUMMARY runs=1 failures=0 errors=0")
-    baseline.ruby.run_tests = suite
+    ruby.run_tests = suite
     try:
         result = baselines.red_before("rails", ["api/test/models/a_test.rb"], {"api/app/models/x.rb", "api/app/models/y.rb"})
     finally:
-        baseline.ruby.run_tests = real
+        ruby.run_tests = real
     assert result.ok and seen == {"edited": "before", "created": False, "paths": ["api/test/models/a_test.rb"]}, seen
     assert edited.read_text() == "after" and created.read_text() == "created by the run", "the tree goes back"
 

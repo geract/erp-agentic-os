@@ -1,7 +1,7 @@
-import os
 import subprocess
 from pathlib import Path
 
+from agentic_os_harness import layout
 from agentic_os_harness.tools.format import ruby_bin
 
 SCRIPT = Path(__file__).resolve().parents[2] / "extract" / "selfcheck.rb"
@@ -10,12 +10,11 @@ SCRIPT = Path(__file__).resolve().parents[2] / "extract" / "selfcheck.rb"
 COULD_NOT_RUN = "selfcheck could not run on"
 
 
-def check_paths(paths: list[str]) -> list[str]:
+def check_paths(paths: list[str], script: Path = SCRIPT) -> list[str]:
     findings: list[str] = []
     for path in paths:
         # The model sends paths relative to the target repo, as every other tool takes them.
-        proc = subprocess.run([ruby_bin(), str(SCRIPT), path], capture_output=True, text=True,
-                              cwd=os.environ["ERP_ROOT"])
+        proc = subprocess.run([ruby_bin(), str(script), path], capture_output=True, text=True, cwd=layout.root())
         if proc.returncode == 0:
             continue
         violations = [line for line in proc.stdout.splitlines() if line and line != "OK"]

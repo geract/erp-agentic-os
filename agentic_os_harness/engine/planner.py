@@ -31,17 +31,19 @@ UNCONFIRMED_REASON = "the plan calls its cause unconfirmed: not built until it i
 CLOSING = re.compile(r"(?:cierre|closing|close|final\w*|verif\w*|check|corre\w*|ejecuta\w*|run|gates?|suite|run_\w+|"
                      r"rubocop|tsc|eslint|vitest|self_check)\b", re.I)
 # What understand reads beside the instruction: the top of each code base, so "toda la api" expands to real directories.
-LISTED_DIRS = (f"{layout.API_DIR}/app", f"{layout.API_DIR}/lib", f"{layout.API_DIR}/test", f"{layout.FRONTEND_DIR}/src")
+LISTED_DIRS = layout.dirs("listed")
+# What a profile says in its own words of the plan step ([plan]): the ERP names its graph tools and its two suites.
+SAID = layout.profile().tables.get("plan") or {}
 
 # The graph first, then the files: 18 recorded question episodes made 393 tool calls, 11 of them to the
 # graph, because this text said "search and read" and nothing else. The graph names the files a search
 # cannot (callers, associations, the columns a method reads), and search_repo names what the graph cannot
 # (strings, locale keys, dynamic dispatch). Both, then read_file on what either listed.
-MAP = ("Start from the code graph: graph_schema for each table the task names, graph_query and graph_impact for "
-       "each class, method, column or frontend symbol, graph_overview or graph_hubs when it spans the codebase, "
-       "graph_permissions when it concerns authorization; then search_repo for the names and strings the graph "
-       "does not hold, and read_file on every file either one listed: a dependent shown as path:a-b as that range "
-       "(start_line, end_line), the files the task names or will edit whole")
+MAP = SAID.get("map") or (
+    "Start from the code graph: graph_query and graph_impact for each class, method or symbol the task names, "
+    "graph_overview or graph_hubs when it spans the codebase; then search_repo for the names and strings the graph "
+    "does not hold, and read_file on every file either one listed: a dependent shown as path:a-b as that range "
+    "(start_line, end_line), the files the task names or will edit whole")
 
 # The goal is what the plan state shows every round. "Suite green, rubocop clean, self-check clean" stood
 # there for a change to frontend/.env, and verify ran the three Ruby gates and neither frontend one (trace b020f329).
@@ -50,9 +52,9 @@ MAP = ("Start from the code graph: graph_schema for each table the task names, g
 # What a plan says of tests. Experiment 31: "new tests, … so that every file … fails one when put back" was read as "always
 # a new test". Four bug plans added one beside a test already red for the bug (the judge: "which the fix did not need"; d15
 # spent four rounds fixing its own) and a refactor wrote two, read 30 files to learn how and cost $0.70 of the run's $3.02.
-PROVING_TESTS = ("every file whose behaviour changes fails a test when put back: a test already red for the change is that "
-                 "test and the plan adds none beside it; otherwise a new test, its path marked (new file): a frontend test "
-                 "feeds the API's JSON through the real parser, so one test proves both")
+PROVING_TESTS = SAID.get("proving_tests") or (
+    "every file whose behaviour changes fails a test when put back: a test already red for the change is that "
+    "test and the plan adds none beside it; otherwise a new test, its path marked (new file)")
 NO_NEW_TESTS = ("a file a step creates is marked (new file); no new test: behaviour does not change, so the suite as it "
                 "stands is the gate")
 PLAN_REPORT = ("finish_step's evidence here is the plan the user approves before anything is written, in the language "
@@ -72,9 +74,11 @@ FIX_EVIDENCE = ("finish_step's evidence: one line per plan item, `N. file:line -
 # The gates step runs every stale gate of the code bases the run wrote and the review of its diff; a red suite, a new
 # offence or type error, a missing render test or a blocking finding sends the run back to fix with the reason in the
 # transcript (replan). Verify as a model step is gone: the report is written by the harness (REPORT_RUN).
-GATES_RUN = ("Run by the harness after fix: every stale gate of the code base the run wrote (api/: the suite, run_rubocop "
-             "and self_check; frontend/: run_vitest, run_tsc and run_eslint) and the review of its diff; a red gate or a "
-             "blocking finding returns the run to fix with the reason")
+GATES_RUN = SAID.get("gates") or (
+    "Run by the harness after fix: every stale gate of the component the run wrote ("
+    + "; ".join(f"{c.path or c.name}/: {', '.join(check.name for check in layout.checks(c.name))}"
+                for c in layout.components() if layout.checks(c.name))
+    + ") and the review of its diff; a red gate or a blocking finding returns the run to fix with the reason")
 REPORT_RUN = "Written by the harness: the approved plan's items with what fix did to each, the gates' lines and the review"
 # The step whose finish ends the run until the user approves (cli --yes or --resume build on): the plan step.
 PLAN_STEP = {"bug": "diagnose", "add": "locate", "refactor": "locate", "delete": "confirm"}
@@ -338,35 +342,26 @@ APP_NOT_RUN = "the app was not run: only the test suites exercised this, with no
 
 
 def test_map() -> str:
-    """Where the tests of each code base live, read off the tree. Run ef572e63 spent nine calls of its plan finding out
-    that vitest and testing-library exist and how a test is written here."""
+    """Where the tests of each component live, read off the tree by its toolchain. Run ef572e63 spent nine calls of its
+    plan finding out that vitest and testing-library exist and how a test is written here."""
     root = files.root()
-    api_tests = root / layout.API_DIR / "test"
-    frontend = root / layout.FRONTEND_DIR / "src"
-    said = []
 
     def shortest(found) -> Path | None:
         # The cheapest one to follow, past the stubs: run a3 and a4 each read a long auth test to learn how a test looks.
         real = [p for p in found if p.stat().st_size > TEST_EXAMPLE_MIN]
         return min(real or found, key=lambda p: p.stat().st_size, default=None)
-    if api_tests.is_dir():
-        dirs = sorted(p.name for p in api_tests.iterdir() if p.is_dir())
-        example = shortest(list(api_tests.glob("models/*_test.rb"))) or shortest(list(api_tests.rglob("*_test.rb")))
-        said.append(f"{layout.API_DIR}/: Minitest under {layout.API_DIR}/test ({', '.join(dirs)})"
-                    + (f", as {example.relative_to(root)}" if example else ""))
-    if frontend.is_dir():
-        example = shortest(list(frontend.rglob("__tests__/*.test.tsx")))
-        if example:
-            said.append(f"{layout.FRONTEND_DIR}/: vitest with @testing-library/react, as {example.relative_to(root)}")
+    said = []
+    for component in layout.components():
+        described = getattr(layout.adapter(component), "test_map", None)
+        line = described(component, root, shortest) if described else ""
+        if line:
+            said.append(line)
     # Run a7 planned a request test through routes, an organization, a user and four factories for one serializer line: the
     # build spent 9 rounds and $0.30 finding how to build them; runs a5 and a6 called the method with a Struct in one round.
-    return ("Tests, so the plan does not search for how they are written: " + "; ".join(said) + ". A new test calls the "
-            "unit whose behaviour changed, directly: a serializer's or a model's method on a Struct or an unsaved record, "
-            "a parser on a JSON literal, a component rendered with the props the change feeds it. It feeds the value that "
-            "makes the changed line run (a record that has the location, a cost above zero), not only nil or an empty "
-            "record. Through a request, routes "
-            "and database records only when the change is in a route, a controller or a query. The step names the example "
-            "it follows; the build reads no further.") if said else ""
+    advice = SAID.get("test_advice") or (
+        "A new test calls the unit whose behaviour changed, directly, and feeds it the value that makes the changed "
+        "line run, not only an empty one. The step names the example it follows; the build reads no further.")
+    return ("Tests, so the plan does not search for how they are written: " + "; ".join(said) + ". " + advice) if said else ""
 
 
 def understand(llm, instruction: str) -> dict | None:
