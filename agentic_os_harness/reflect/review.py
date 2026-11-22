@@ -1,8 +1,5 @@
 """An independent read of the changes a run is about to deliver, in jerareview's four categories."""
 import json
-import os
-import re
-from pathlib import Path
 
 import httpx
 
@@ -18,78 +15,31 @@ WHOLE_FILE_LIMIT = 4_000
 BUNDLE_LIMIT = 60_000
 
 
-RELATIVE_IMPORT = re.compile(r"""from\s+['"](\.{1,2}/[\w./-]+)['"]""")
-ALIAS_IMPORT = re.compile(r"""from\s+['"]@/([\w./-]+)['"]""")  # tsconfig.json: "@/*" -> "./src/*"
-CONSTANT = re.compile(r"\b[A-Z]\w+")
-
-
-DEF = re.compile(r"^(\s*)def (?:self\.)?(\w+[?!=]?)")
-
-
-def called_methods(text: str, callers: str) -> str:
-    """Of a Ruby file too long to send whole, the methods the written files call and the ones those call in turn. Run
-    ad907ae9's serializer called warehouse_location.full_path; the model (6,102 characters) was dropped at
-    WHOLE_FILE_LIMIT, so no reviewer saw that full_path walks parent once per row."""
-    lines = text.splitlines()
-    blocks: dict[str, str] = {}
-    for i, line in enumerate(lines):
-        found = DEF.match(line)
-        if not found:
-            continue
-        indent, end = found.group(1), i
-        for j in range(i + 1, len(lines)):
-            if lines[j].rstrip() == indent + "end":
-                end = j
-                break
-            if lines[j].startswith(indent + "def "):
-                break  # an endless def: the next method starts before any `end` of this one
-        blocks[found.group(2)] = "\n".join(lines[i:end + 1])
-    wanted: list[str] = []
-    while True:
-        more = [name for name in blocks
-                if name not in wanted and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", callers)]
-        if not more:
-            return "\n\n".join(blocks[name] for name in blocks if name in wanted)
-        wanted += more
-        callers = "\n".join(blocks[name] for name in more)
-
-
 def _text(path: str) -> str | None:
     try:
-        return (Path(os.environ["ERP_ROOT"]) / path).read_text()
+        return (layout.root() / path).read_text()
     except (OSError, UnicodeDecodeError):
         return None  # deleted or binary: the diff said what it could
 
 
+def suffixed(path: str) -> bool:
+    """Code of the component that holds it: what its toolchain can read."""
+    found = layout.component_of(path)
+    return found is not None and path.endswith(found.suffixes)
+
+
 def neighbours(paths: list[str], read) -> list[str]:
-    """Among the files the run read, those the written ones lean on: what a view imports (relative or @/ paths), the
-    policy behind a controller's policy_scope/authorize, the serializer or model a Ruby file names. Run b7162acf's
-    review saw InventoryPage.tsx and not the InventorySidebar.tsx it renders, whose onSelect allows no way back."""
+    """Among the files the run read, those the written ones lean on, as each one's toolchain reads it off the file: what
+    a view imports (relative or @/ paths), the policy behind a controller's policy_scope/authorize, the serializer or
+    model a Ruby file names. Run b7162acf's review saw InventoryPage.tsx and not the InventorySidebar.tsx it renders,
+    whose onSelect allows no way back."""
     found: list[str] = []
     read = sorted(set(read) - set(paths))
     for path in paths:
         text = _text(path)
-        if text is None:
-            continue
-        if layout.in_frontend(path):
-            base = os.path.dirname(path)
-            targets = [os.path.normpath(os.path.join(base, rel)) for rel in RELATIVE_IMPORT.findall(text)]
-            targets += [f"{layout.FRONTEND_DIR}/src/{alias}" for alias in ALIAS_IMPORT.findall(text)]
-            for target in targets:
-                for candidate in (target, f"{target}.ts", f"{target}.tsx", f"{target}/index.ts", f"{target}/index.tsx"):
-                    if candidate in read and candidate not in found:
-                        found.append(candidate)
-        elif layout.in_api(path) and path.endswith(".rb"):
-            constants = set(CONSTANT.findall(text))
-            for other in read:
-                if not other.endswith(".rb") or other in found:
-                    continue
-                stem = other.rsplit("/", 1)[-1][:-3]
-                constant = "".join(part.capitalize() for part in stem.split("_"))
-                subject = constant.removesuffix("Policy").removesuffix("Serializer")
-                if constant in constants or (stem.endswith("_policy") and
-                                             (f"policy_scope({subject}" in text or f"authorize {subject}" in text)):
-                    found.append(other)
+        leans = layout.hook(path, "neighbours")
+        if text is not None and leans and suffixed(path):
+            leans(path, text, read, found)
     return found
 
 
@@ -116,7 +66,8 @@ def collect(paths: list[str], read=(), earlier=None, written=None) -> str:
         text = _text(path)
         if text is not None and len(text) <= WHOLE_FILE_LIMIT:
             parts.append(f"## context {path}\n{text}")
-        elif text is not None and path.endswith(".rb"):
+        elif text is not None and suffixed(path) and (called_methods := layout.hook(path, "called_methods")):
+            # Of a file too long to send whole, the methods the change calls: its toolchain knows where one ends.
             called = called_methods(text, "\n".join(filter(None, map(_text, leaning))))[:WHOLE_FILE_LIMIT]
             if called:
                 parts.append(f"## context {path} (the methods the change calls)\n{called}")

@@ -4,37 +4,20 @@ import subprocess
 from pathlib import Path
 
 from agentic_os_harness import layout
-from agentic_os_harness.reflect.selfcheck import check_paths
-from agentic_os_harness.tools.format import LINE_MAX, ToolResult, VIEW_WINDOW, WINDOW_CHARS, node_bin, ruby_bin
+from agentic_os_harness.tools.format import LINE_MAX, ToolResult, VIEW_WINDOW, WINDOW_CHARS, ruby_bin
 
-SEARCH_DIRS = tuple(f"{layout.API_DIR}/{d}" for d in ("app", "lib", "config", "db", "test")) + (f"{layout.FRONTEND_DIR}/src",)
+SEARCH_DIRS = layout.dirs("search")  # where an unscoped search_repo looks: each component's, as its profile lists them
 MAX_LISTED = 50  # matching lines a scoped search shows
 MAX_UNSCOPED = 15  # files a repo-wide search lists; more and it answers with the directories
 EXCERPT = 80  # characters shown on each side of a match when search_repo is given a path
 SKIPPED_DIRS = {"node_modules", ".git"}
-TS_PARSE = Path(__file__).resolve().parents[2] / "extract" / "ts_parse.cjs"
 OUTLINE_MIN_LINES = 200  # shorter than this a file costs less whole than an outline and a second round
 OUTLINE_MAX = 80  # declarations an outline lists; past this, only the top-level ones
 OUTLINE_LINE = re.compile(r"^\s{0,2}(?:export\s+|default\s+|async\s+|declare\s+)*"
                           r"(?:function|class|interface|type|enum|const|let|def|module|attribute|scope)\b")
 
-PARSE_CHECK = (
-    'r = Prism.parse($stdin.read); '
-    'if r.success? then exit 0 '
-    'else r.errors.each { |e| puts "#{e.location.start_line}: #{e.message}" }; exit 1 end'
-)
-
-
 def root() -> Path:
-    return Path(os.environ["ERP_ROOT"]).resolve()
-
-
-def api_root() -> Path:
-    return root() / layout.API_DIR
-
-
-def frontend_root() -> Path:
-    return root() / layout.FRONTEND_DIR
+    return layout.root()
 
 
 def repos() -> list[tuple[str, Path]]:
@@ -157,28 +140,22 @@ def _not_a_file(path: str, target: Path) -> ToolResult:
 
 
 def _write_checked(target: Path, path: str, content: str) -> ToolResult:
-    if target.suffix == ".rb":
-        check = subprocess.run([ruby_bin(), "-rprism", "-e", PARSE_CHECK],
-                               input=content, capture_output=True, text=True)
-        if check.returncode != 0:
-            return ToolResult(False, error="edit rejected: the Ruby does not parse",
-                              content=check.stdout.strip())
-    # Without the frontend's own typescript (node_modules) there is nothing to parse with: the write goes through unchecked.
-    if target.suffix in (".ts", ".tsx") and (frontend_root() / "node_modules" / "typescript").is_dir():
-        check = subprocess.run([node_bin(), str(TS_PARSE), str(frontend_root() / "node_modules" / "typescript"), path],
-                               input=content, capture_output=True, text=True)
-        if check.returncode != 0:
-            return ToolResult(False, error="edit rejected: the TypeScript does not parse",
-                              content=(check.stdout or check.stderr).strip())
+    """Write code its component's toolchain accepts: content that does not parse is refused before it lands (Prism for
+    Ruby, the project's own typescript for TS), and the file once written is read by the project's rules, where the
+    profile names any."""
+    # The toolchain that reads the file's suffix, wherever the file sits: a .rb outside api/ is Ruby all the same.
+    reader = next((c for c in layout.components() if c.suffixes and path.endswith(c.suffixes)), None)
+    parses = getattr(layout.adapter(reader), "parses", None) if reader else None
+    refused = parses(path, content) if parses else None
+    if refused is not None:
+        return refused
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content)
-    written = f"wrote {len(content)} bytes to {path}"
-    if target.suffix == ".rb":
-        findings = check_paths([str(target)])
-        if findings:
-            return ToolResult(False, error="file written, but it violates repository rules - fix it",
-                              content="\n".join(findings), size=len(content))
-    return ToolResult(True, written, size=len(content))
+    after_write = getattr(layout.adapter(reader), "after_write", None) if reader else None
+    said = after_write(path, target, len(content)) if after_write else None
+    if said is not None:
+        return said
+    return ToolResult(True, f"wrote {len(content)} bytes to {path}", size=len(content))
 
 
 def _dependents(node_ids: list[str]) -> list[str]:

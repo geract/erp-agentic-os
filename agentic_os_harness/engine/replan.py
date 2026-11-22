@@ -6,8 +6,17 @@ MAX_REPLANS = 2  # master plan: at most two replans per step
 
 
 def failing_item(plan, failure: str):
-    """The plan item whose target the failure names (rails prints paths relative to api/)."""
-    return next((i for i in plan.items if any(layout.api_relative(t) in failure for t in i.targets)), None)
+    """The plan item whose target the failure names (a runner prints paths from its component: rails from api/)."""
+    def printed(target: str) -> str:
+        found = layout.component_of(target)
+        return found.inside(target) if found else target
+    return next((i for i in plan.items if any(printed(t) in failure for t in i.targets)), None)
+
+
+def fix_tools() -> str:
+    """The checks a replanned fix can run on the files it touches, as the message names them."""
+    names = [check.name for check in layout.checks() if check.role != "rules"]
+    return planner.SAID.get("fix_tools") or (", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else "".join(names))
 
 
 def replan(plan, step, tracker, outcome: str, history=None) -> str | None:
@@ -35,7 +44,7 @@ def replan(plan, step, tracker, outcome: str, history=None) -> str | None:
         # Run dcc41ecc's message said "run run_eslint on the files you wrote first" of a tool fix did not have, and gave
         # no way out when nothing should be written.
         history.append({"role": "user", "content": (
-            f"The gates step found: {outcome}. Fix it in this step: run_tsc, run_eslint, run_tests and run_vitest take the "
+            f"The gates step found: {outcome}. Fix it in this step: {fix_tools()} take the "
             "paths of the files you touch and show the result; then finish_step with one line per plan item (the earlier "
             "lines stand, add what changed). When nothing should be written (the finding predates the run or is not this "
             "task's), finish_step with a notes line `gates: <why>` and the report carries it as unresolved.")})

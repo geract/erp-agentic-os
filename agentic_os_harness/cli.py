@@ -95,14 +95,9 @@ def _raise_interrupt(signum, frame):
 
 
 def load_env():
-    env_file = Path(__file__).resolve().parents[1] / ".env"
-    if not env_file.exists():
-        return
-    for line in env_file.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip())
+    from agentic_os_harness import layout
+    for key, value in layout.env_file().items():
+        os.environ.setdefault(key, value)
 
 
 def printer(kind: str, text: str):
@@ -110,14 +105,14 @@ def printer(kind: str, text: str):
 
 
 def preflight() -> tuple[list[str], list[str]]:
-    """What every run needs, checked before a token is spent: the claude binary, Phoenix (prompts.get is the first
-    call), Postgres (the suite) and api/.env (the suite's secrets) are problems that end the process; frontend tooling
-    missing is a warning, because a run that writes nothing under frontend/ owes no frontend gate. 21 of 373 recorded
-    episodes died on one of these after the plan was read; run b1a595b7 wrote two vitest tests nobody could run."""
+    """What every run needs, checked before a token is spent: the claude binary and Phoenix (prompts.get is the first
+    call), then what the profile lists under [[preflight]] (the ERP: Postgres for the suite, api/.env for its secrets)
+    are problems that end the process; tooling a component lacks is a warning from its adapter, because a run that
+    writes nothing there owes none of its gates. 21 of 373 recorded episodes died on one of these after the plan was
+    read; run b1a595b7 wrote two vitest tests nobody could run."""
     import httpx
     from agentic_os_harness import layout
     from agentic_os_harness.engine.backends import claude_bin
-    from agentic_os_harness.tools import node
     problems, warnings = [], []
     if not os.access(claude_bin(), os.X_OK):
         problems.append(f"claude not runnable: {claude_bin()} (set CLAUDE_BIN or put claude on PATH)")
@@ -126,17 +121,19 @@ def preflight() -> tuple[list[str], list[str]]:
         httpx.get(endpoint, timeout=1)
     except httpx.HTTPError as exc:
         problems.append(f"phoenix unreachable at {endpoint} ({type(exc).__name__}): start it with `phoenix serve`")
-    before = len(problems)
-    probe([psql_bin(), "-d", "erp_backend_test", "-X", "-At", "-c", "select 1"], problems)
-    if len(problems) > before:
-        problems[-1] = "postgres: " + problems[-1]
-    root = os.environ.get("ERP_ROOT", "")
-    env_file = os.path.join(root, layout.API_DIR, ".env")
-    if not os.path.isfile(env_file):
-        problems.append(f"{env_file} missing: the suite needs its secrets (JWT_SECRET_KEY)")
-    if not node.tsc_installed() and not node.vitest_installed():
-        warnings.append(f"{layout.FRONTEND_DIR}/node_modules/.bin has no tsc and no vitest: a run that writes under "
-                        f"{layout.FRONTEND_DIR}/ pauses at the gates (npm ci in {os.path.join(root, layout.FRONTEND_DIR)})")
+    root = os.environ.get("AGENT_ROOT") or os.environ.get("ERP_ROOT", "")
+    for needed in layout.profile().tables.get("preflight") or []:
+        if needed.get("cmd"):
+            before = len(problems)
+            # psql is found the way psql_bin finds it: the launching shell need not carry Postgres on its PATH.
+            probe([psql_bin() if needed["cmd"][0] == "psql" else needed["cmd"][0], *needed["cmd"][1:]], problems)
+            if len(problems) > before and needed.get("label"):
+                problems[-1] = f"{needed['label']}: " + problems[-1]
+        if needed.get("file") and not os.path.isfile(os.path.join(root, needed["file"])):
+            problems.append(f"{os.path.join(root, needed['file'])} missing: {needed.get('why', 'the project needs it')}")
+    for component in layout.components():
+        said = getattr(layout.adapter(component), "preflight", None)
+        warnings += said(component) if said else []
     return problems, warnings
 
 
@@ -275,8 +272,10 @@ def rollback_text(episode: dict) -> str:
 def verify_text(episode: dict) -> str:
     from agentic_os_harness import layout
     if episode.get("result") == "planned":
-        return (f"after the build, the gates of what it writes: {layout.API_DIR}/ suite, rubocop and "
-                f"self_check; {layout.FRONTEND_DIR}/ tsc and eslint, vitest where installed")
+        return (layout.profile().tables.get("plan") or {}).get("verify") or (
+            "after the build, the gates of what it writes: " + "; ".join(
+                f"{c.path or c.name}/ {', '.join(check.label for check in layout.checks(c.name))}"
+                for c in layout.components() if layout.checks(c.name)))
     gates = episode.get("gates") or {}
     return "; ".join(f"{name}: {said}" for name, said in gates.items()) if gates else "no gate ran"
 
