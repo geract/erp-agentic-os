@@ -79,3 +79,27 @@ class Reproduce:
                 "Before this change the suites were already red (" + ", ".join(red) + "): " + (tracker.last_failure or "")
                 + ". A red the task did not name is the project's: when the gates report it, finish_step with a notes line "
                 "`gates: <why>`.")})
+
+    def _run_suites(self, step, history, tracker) -> str:
+        """reproduce, run by the harness: both suites, no chat. Their output enters the transcript as tool results, so
+        diagnose reads the failures; the SUMMARY lines are the step's evidence. Neither suite starting ends the run."""
+        calls, results = [], []
+        for i, name in enumerate(SUITES):
+            result = registry.dispatch(name, {}, step.name)
+            self._track(name, {}, result, tracker)
+            self.on_event("tool", f"{name} ok={result.ok} {result.duration:.1f}s {result.error}".replace("  ", " "))
+            calls.append({"id": f"auto_{i}", "type": "function", "function": {"name": name, "arguments": "{}"}})
+            results.append({"role": "tool", "tool_call_id": f"auto_{i}", "name": name, "subject": "", "content": result.render()})
+        if not tracker.test_summaries:
+            return "test runner could not start: " + "; ".join(tracker.runner_errors.values())
+        history.append({"role": "assistant", "content": "", "tool_calls": calls})
+        history.extend(results)
+        lines = [f"{suite_of(s)}: SUMMARY runs={s['runs']} failures={s['failures']} errors={s['errors']}"
+                 for s in tracker.test_summaries]
+        lines += [f"{name}: {why}" for name, why in tracker.runner_errors.items()]
+        if tracker.last_failure:
+            lines.append(f"first failure: {tracker.last_failure}")
+        step.status, step.evidence = "done", "\n".join(lines)
+        tracker.note_step_done()
+        self.on_event("step", f"<- {step.name} done")
+        return "done"
