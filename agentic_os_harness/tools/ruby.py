@@ -1,5 +1,6 @@
 """The Rails toolchain of a component: its Minitest suite, rubocop, a console in the test environment, the project's own
 rules, and what the engine asks of Ruby code (does it parse, what does a test exercise, what does a change lean on)."""
+import json
 import os
 import re
 import signal
@@ -133,6 +134,46 @@ def self_check(paths: list[str] | None = None) -> ToolResult:
 def _rubocop_line(result) -> str | None:
     total = RUBOCOP_TOTAL.search(result.content)
     return total.group(0).strip() if total else None
+
+
+# What a class is by the base it inherits from; a profile's `bases` table adds its project's own (the ERP's
+# Api::V1::BaseController, ApplicationCommand).
+BASES = {"ApplicationRecord": "model", "ApplicationJob": "job", "ApplicationController": "controller",
+         "ApplicationMailer": "mailer", "ApplicationPolicy": "policy"}
+
+
+def dump(script: str, target: str, root: str) -> list[dict]:
+    """Records of one Ruby extractor over target, with files prefixed the way the model names them (api/...)."""
+    proc = subprocess.run([ruby_bin(), str(layout.HARNESS / "extract" / script), target], cwd=root, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{script} failed: {proc.stderr.strip()}")
+    records = [json.loads(line) for line in proc.stdout.splitlines() if line]
+    for r in records:
+        if "file" in r:
+            r["file"] = app().under(r["file"])
+    return records
+
+
+def extract(component: layout.Component, root: str, target: str) -> list[dict]:
+    """The code graph's records of a file or a directory of the Rails app: classes, methods, DSL calls, calls."""
+    return dump("prism_dump.rb", target, str(Path(root) / component.path))
+
+
+def extract_extras(component: layout.Component, root: str) -> dict:
+    """What a Rails app adds to the graph beside its code: the schema's tables and columns, the seeded permissions."""
+    rails, said = str(Path(root) / component.path), component.options
+    return {"tables": dump("schema_dump.rb", said["schema"], rails) if said.get("schema") else [],
+            "permissions": dump("seeds_dump.rb", said["permissions"], rails) if said.get("permissions") else []}
+
+
+def kind_of(record: dict) -> str:
+    base = record.get("superclass") or ""
+    bases = {**BASES, **(app().options.get("bases") or {})}
+    if base in bases:
+        return bases[base]
+    if "/services/" in record["file"]:
+        return "service"
+    return "class"
 
 
 def checks(component: layout.Component) -> list:

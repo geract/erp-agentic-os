@@ -13,12 +13,13 @@ REPORTS = build.VAR / "communities.json"
 # All 93 reports were 39,232 tokens and $0.350 of trace 619dbe42 for an eight-sentence answer; a question
 # touches a handful of communities, found by the same embedder recall uses.
 OVERVIEW_K = 24
-CODE_KINDS = ("class", "module", "model", "service", "command", "controller", "job", "mailer", "policy", "method", "scope",
-              "ts_symbol")
+# What is not code in the graph: what a schema, a seed file or an import brought in. Everything else is, whatever a
+# toolchain calls it (a Rails model, a TS symbol).
+NOT_CODE = ("table", "column", "permission", "external", "ts_file", "file", "enum", "delegate")
 
 
 def communities(graph: nx.DiGraph) -> list[list[str]]:
-    code = graph.subgraph(n for n, d in graph.nodes(data=True) if d.get("kind") in CODE_KINDS).to_undirected()
+    code = graph.subgraph(n for n, d in graph.nodes(data=True) if d.get("kind") not in NOT_CODE).to_undirected()
     levels = list(nx.community.louvain_partitions(code, seed=1))
     # The coarsest level that still splits the repo into more than a handful of groups.
     chosen = next((level for level in reversed(levels) if len(level) >= 6), levels[-1])
@@ -131,7 +132,7 @@ def graph_overview(question: str, llm=None) -> ToolResult:
 
 def graph_hubs(limit: int = 20) -> ToolResult:
     graph = local.graph()
-    code = graph.subgraph(n for n, d in graph.nodes(data=True) if d.get("kind") in CODE_KINDS)
+    code = graph.subgraph(n for n, d in graph.nodes(data=True) if d.get("kind") not in NOT_CODE)
     rank = nx.pagerank(code)
     between = nx.betweenness_centrality(code, k=min(200, code.number_of_nodes()), seed=1)
     top = sorted(code.nodes, key=lambda n: rank[n] + between[n], reverse=True)[:limit]

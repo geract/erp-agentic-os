@@ -6,9 +6,7 @@ from pathlib import Path
 import networkx as nx
 
 from agentic_os_harness import layout
-from agentic_os_harness.tools.format import node_bin, ruby_bin
 
-EXTRACT = Path(__file__).resolve().parents[2] / "extract"
 VAR = Path(__file__).resolve().parents[2] / "var"
 ASSOCIATIONS = ("has_many", "belongs_to", "has_one", "has_and_belongs_to_many")
 # before_validation :calculate_prices is a call the class makes on every save; without the edge the
@@ -20,31 +18,6 @@ CALLBACKS = ("before_validation", "after_validation", "before_save", "after_save
 # an older tree (96 files on 2026-11-04, the graph from Oct 28). Above this many, a full build is cheaper
 # than one Ruby start-up per file.
 FULL_BUILD_OVER = 20
-BASES = {"ApplicationRecord": "model", "ApplicationJob": "job", "ApplicationController": "controller",
-         "ApplicationMailer": "mailer", "ApplicationPolicy": "policy",
-         # The erp API: every controller inherits from Api::V1::BaseController, and app/commands from ApplicationCommand.
-         "Api::V1::BaseController": "controller", "ApplicationCommand": "command"}
-
-
-def dump(script: str, target: str, root: str) -> list[dict]:
-    """Records of one Ruby extractor over target, with files prefixed the way the model names them (api/...)."""
-    proc = subprocess.run([ruby_bin(), str(EXTRACT / script), target], cwd=root, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"{script} failed: {proc.stderr.strip()}")
-    records = [json.loads(line) for line in proc.stdout.splitlines() if line]
-    for r in records:
-        if "file" in r:
-            r["file"] = f"{layout.API_DIR}/{r['file']}"
-    return records
-
-
-def dump_ts(root: str, target: str) -> list[dict]:
-    """Records of the TypeScript extractor over target, relative to frontend/."""
-    proc = subprocess.run([node_bin(), str(EXTRACT / "ts_dump.mjs"), root, target, f"{layout.FRONTEND_DIR}/"],
-                           capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ts_dump.mjs failed: {proc.stderr.strip()[:300]}")
-    return [json.loads(line) for line in proc.stdout.splitlines() if line]
 
 
 def singular_class(name: str) -> str:
@@ -72,30 +45,35 @@ def table_name(class_name: str) -> str:
 
 
 def kind_of(record: dict) -> str:
+    """What a class is, as its toolchain's conventions name it (a Rails model, controller, service); else a class."""
     if record["kind"] == "module":
         return "module"
-    base = record.get("superclass") or ""
-    if base in BASES:
-        return BASES[base]
-    if "/services/" in record["file"]:
-        return "service"
-    return "class"
+    named = layout.hook(record["file"], "kind_of")
+    return named(record) if named else "class"
+
+
+def modular(name: str) -> bool:
+    """Whether a path or a node name belongs to a toolchain whose files are nodes of their own (TypeScript: imports are
+    file-to-file, a symbol is <file>#<Name>). A Ruby node is named by its constant and belongs to none."""
+    found = layout.component_of(name)
+    return found is not None and getattr(layout.adapter(found), "FILE_KIND", None) is not None
 
 
 def collect(root: str) -> dict:
-    """Everything the graph is assembled from, keyed so one file can be re-read alone."""
-    by_file: dict[str, list[dict]] = {}
-    api, frontend = str(Path(root) / layout.API_DIR), str(Path(root) / layout.FRONTEND_DIR)
-    for d in ("app", "lib"):
-        if (Path(api) / d).is_dir():
-            for r in dump("prism_dump.rb", d, api):
-                by_file.setdefault(r["file"], []).append(r)
-    # The frontend needs its own typescript (node_modules) to be read; without it the graph is the API alone.
-    if (Path(frontend) / "src").is_dir() and (Path(frontend) / "node_modules" / "typescript").is_dir():
-        for r in dump_ts(frontend, "src"):
-            by_file.setdefault(r["file"], []).append(r)
-    return {"files": by_file, "tables": dump("schema_dump.rb", "db/schema.rb", api),
-            "permissions": dump("seeds_dump.rb", "db/seeds.rb", api)}
+    """Everything the graph is assembled from, keyed so one file can be re-read alone: each component's code as its
+    toolchain's extractor reads it, and what the toolchain adds beside the code (Rails: the schema's tables, the seeded
+    permissions). A component whose toolchain has no extractor adds nothing: its files are found by search alone."""
+    source: dict = {"files": {}, "tables": [], "permissions": []}
+    for component in layout.components():
+        tool = layout.adapter(component)
+        if not hasattr(tool, "extract") or not getattr(tool, "extractable", lambda c, r: True)(component, root):
+            continue
+        for d in component.source:
+            if (Path(root) / component.path / d).is_dir():
+                for r in tool.extract(component, root, d):
+                    source["files"].setdefault(r["file"], []).append(r)
+        source.update(tool.extract_extras(component, root) if hasattr(tool, "extract_extras") else {})
+    return source
 
 
 def build(root: str) -> tuple[nx.DiGraph, dict]:
@@ -108,12 +86,16 @@ def build(root: str) -> tuple[nx.DiGraph, dict]:
 def graphed_files(root: str) -> list[str]:
     """Every file on disk the graph is built from, named the way the model names them."""
     base = Path(root)
-    out = [f"{layout.API_DIR}/db/schema.rb", f"{layout.API_DIR}/db/seeds.rb"]
-    for d in ("app", "lib"):
-        out += [str(p.relative_to(base)) for p in sorted((base / layout.API_DIR / d).rglob("*.rb"))]
-    if (base / layout.FRONTEND_DIR / "node_modules" / "typescript").is_dir():
-        out += [str(p.relative_to(base)) for p in sorted((base / layout.FRONTEND_DIR / "src").rglob("*"))
-                if p.suffix in (".ts", ".tsx")]
+    out = []
+    for component in layout.components():
+        tool = layout.adapter(component)
+        if not hasattr(tool, "extract"):
+            continue
+        out += [component.under(extra) for extra in extras(component)]
+        if getattr(tool, "extractable", lambda c, r: True)(component, root):
+            for d in component.source:
+                out += [str(p.relative_to(base)) for p in sorted((base / component.path / d).rglob("*"))
+                        if p.suffix in component.suffixes]
     return [p for p in out if (base / p).is_file()]
 
 
@@ -140,7 +122,7 @@ def stale(root: str) -> list[str]:
         return graphed_files(root)
     since = saved.stat().st_mtime
     on_disk = graphed_files(root)
-    known = {f for f in json.loads(manifest.read_text()) if f.endswith((".rb", ".ts", ".tsx"))}
+    known = {f for f in json.loads(manifest.read_text()) if f.endswith(layout.suffixes())}
     changed = [p for p in on_disk if (Path(root) / p).stat().st_mtime > since or p not in known]
     deleted = sorted(known - set(on_disk))
     return changed + deleted
@@ -168,18 +150,15 @@ def refresh(root: str, changed: list[str]) -> nx.DiGraph:
     from agentic_os_harness.graph import local
     cache = VAR / "records.json"
     source = json.loads(cache.read_text()) if cache.exists() else collect(root)
-    api, frontend = str(Path(root) / layout.API_DIR), str(Path(root) / layout.FRONTEND_DIR)
     for path in changed:
-        if path == f"{layout.API_DIR}/db/schema.rb":
-            source["tables"] = dump("schema_dump.rb", "db/schema.rb", api)
-        elif path == f"{layout.API_DIR}/db/seeds.rb":
-            source["permissions"] = dump("seeds_dump.rb", "db/seeds.rb", api)
+        component = layout.component_of(path)
+        tool = layout.adapter(component) if component else None
+        if component is not None and component.inside(path) in extras(component):
+            source.update(tool.extract_extras(component, root))  # the schema or the seeds: what they add, read again
         elif not (Path(root) / path).is_file():
             source["files"].pop(path, None)
-        elif layout.in_frontend(path):
-            source["files"][path] = dump_ts(frontend, layout.frontend_relative(path))
-        else:
-            source["files"][path] = dump("prism_dump.rb", layout.api_relative(path), api)
+        elif tool is not None and hasattr(tool, "extract"):
+            source["files"][path] = tool.extract(component, root, component.inside(path))
     (VAR / "records.json").write_text(json.dumps(source))
     graph, manifest = assemble(source)
     save(graph, manifest)
@@ -191,17 +170,20 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
     graph = nx.DiGraph()
     manifest: dict[str, list[str]] = {}
     records = [r for path in sorted(source["files"]) for r in source["files"][path]]
-    tables = source["tables"]
-    permissions = source["permissions"]
+    tables = source.get("tables") or []
+    permissions = source.get("permissions") or []
 
     def add(node_id, **attrs):
         graph.add_node(node_id, **attrs)
         manifest.setdefault(attrs.get("file", ""), []).append(node_id)
 
-    schema, seeds = f"{layout.API_DIR}/db/schema.rb", f"{layout.API_DIR}/db/seeds.rb"
+    # The files the tables and the permissions were read from: the Rails component's, where the profile has one.
+    rails = next((c for c in layout.components() if c.options.get("schema") or c.options.get("permissions")), None)
+    schema = rails.under(rails.options["schema"]) if rails and rails.options.get("schema") else ""
+    seeds = rails.under(rails.options["permissions"]) if rails and rails.options.get("permissions") else ""
     # Every file read is in the manifest, nodes or not: stale() otherwise re-dumps a seeds.rb without
     # permissions, or a Ruby file without classes, before every run.
-    for path in (schema, seeds, *source["files"]):
+    for path in filter(None, (schema, seeds, *source["files"])):
         manifest.setdefault(path, [])
     for r in tables:
         if r["kind"] == "table":
@@ -224,9 +206,9 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
             # (the cited defs were 29% of the lines question runs read whole, measured over 715 reads on 2026-11-08).
             add(r["name"], kind="method", file=r["file"], line=r["line"], **span(r))
             graph.add_edge(r["owner"], r["name"], kind="defines")
-        elif r["kind"] == "file" and layout.in_frontend(r["file"]):
+        elif r["kind"] == "file" and modular(r["file"]):
             # A TS module is a node of its own: imports are file-to-file, and its symbols hang off it.
-            add(r["file"], kind="ts_file", file=r["file"], line=1)
+            add(r["file"], kind=layout.hook(r["file"], "FILE_KIND"), file=r["file"], line=1)
         elif r["kind"] == "ts_symbol":
             add(r["name"], kind="ts_symbol", file=r["file"], line=r["line"], exported=r["exported"], **span(r))
             graph.add_edge(r["file"], r["name"], kind="defines")
@@ -236,7 +218,7 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
     by_name: dict[bool, dict[str, list[str]]] = {True: {}, False: {}}
     for node, data in graph.nodes(data=True):
         if data.get("kind") in ("method", "scope", "enum", "delegate", "ts_symbol"):
-            by_name[layout.in_frontend(data.get("file", ""))].setdefault(node.split("#")[-1].split(".")[-1], []).append(node)
+            by_name[modular(data.get("file", ""))].setdefault(node.split("#")[-1].split(".")[-1], []).append(node)
     for r in records:
         if r["kind"] == "class" and r.get("superclass"):
             graph.add_edge(r["name"], r["superclass"], kind="inherits")
@@ -283,7 +265,7 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
             graph.add_edge(r["from"], r["to"], kind="imports")
         elif r["kind"] == "call":
             owner = r["from"].split("#")[0].split(".")[0]
-            frontend = layout.in_frontend(r["from"])
+            frontend = modular(r["from"])
             names = by_name[frontend]
             candidates = []
             if r.get("receiver") or r.get("bare"):
@@ -362,7 +344,7 @@ def load() -> nx.DiGraph:
 if __name__ == "__main__":
     from agentic_os_harness import cli
     cli.load_env()
-    graph, manifest = build(os.environ["ERP_ROOT"])
+    graph, manifest = build(layout.raw_root())
     save(graph, manifest)
     kinds = {}
     for _, data in graph.nodes(data=True):
@@ -372,5 +354,5 @@ if __name__ == "__main__":
         edges[data["kind"]] = edges.get(data["kind"], 0) + 1
     print("nodes:", kinds)
     print("edges:", edges)
-    print("files in manifest:", len([f for f in manifest if f.endswith((".rb", ".ts", ".tsx"))]))
+    print("files in manifest:", len([f for f in manifest if f.endswith(layout.suffixes())]))
     print("unresolved associations:", graph.graph["unresolved"])

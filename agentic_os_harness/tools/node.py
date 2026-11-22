@@ -1,5 +1,6 @@
 """The Node toolchain of a component (vitest, tsc and eslint, run from its directory on paths the model names from the
 root) and what the engine asks of TypeScript code: does it parse, what does a test exercise, what does a change lean on."""
+import json
 import os
 import re
 import subprocess
@@ -29,6 +30,9 @@ TS = (".ts", ".tsx")
 TS_PARSE = layout.HARNESS / "extract" / "ts_parse.cjs"
 TS_EMIT = layout.HARNESS / "extract" / "ts_emit.cjs"
 PATHS = {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}}}}
+
+
+FILE_KIND = "ts_file"  # a module is a graph node of its own: imports are file-to-file, and its symbols hang off it
 
 
 def app() -> layout.Component:
@@ -153,6 +157,25 @@ def run_eslint(paths: list[str] | None = None) -> ToolResult:
     if not _installed("eslint"):
         return _missing("eslint")
     return run_command([*_env(), "npx", "eslint", *inside], cwd=str(app_root()), timeout=300)
+
+
+def dump_ts(root: str, target: str) -> list[dict]:
+    """Records of the TypeScript extractor over target, relative to the component's directory (frontend/)."""
+    proc = subprocess.run([node_bin(), str(layout.HARNESS / "extract" / "ts_dump.mjs"), root, target, f"{app().path}/"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ts_dump.mjs failed: {proc.stderr.strip()[:300]}")
+    return [json.loads(line) for line in proc.stdout.splitlines() if line]
+
+
+def extract(component: layout.Component, root: str, target: str) -> list[dict]:
+    """The code graph's records of a file or a directory of the project: modules, symbols, imports, calls."""
+    return dump_ts(str(Path(root) / component.path), target)
+
+
+def extractable(component: layout.Component, root: str) -> bool:
+    # The component needs its own typescript (node_modules) to be read; without it the graph is the other components'.
+    return (Path(root) / component.path / "node_modules" / "typescript").is_dir()
 
 
 def tsc_parse(lines) -> set[tuple[str, str]]:

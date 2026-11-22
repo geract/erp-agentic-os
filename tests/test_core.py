@@ -5590,7 +5590,8 @@ def test_graph_nodes_carry_their_end_line():
     root = fake_root()
     (root / "api").mkdir()
     (root / "api/a.rb").write_text("class A\n  def x\n    1\n  end\nend\n")
-    dumped = build.dump("prism_dump.rb", "a.rb", str(root / "api"))
+    from agentic_os_harness.tools import ruby
+    dumped = ruby.dump("prism_dump.rb", "a.rb", str(root / "api"))
     method = next(r for r in dumped if r["kind"] == "method")
     assert (method["line"], method["end_line"]) == (2, 4)
     source = {"files": {"api/app/models/a.rb": [
@@ -5616,11 +5617,11 @@ def test_graph_nodes_carry_their_end_line():
 
 
 def test_the_ts_extractor_carries_the_end_line_too():
-    from agentic_os_harness.graph import build
+    from agentic_os_harness.tools import node
     frontend = os.path.join("/Users/gerardocastro/projects/erp", "frontend")
     if not os.path.isdir(os.path.join(frontend, "node_modules", "typescript")):
         return
-    dumped = build.dump_ts(frontend, "src/store/localeStore.ts")
+    dumped = node.dump_ts(frontend, "src/store/localeStore.ts")
     symbols = [r for r in dumped if r["kind"] == "ts_symbol"]
     assert symbols and all(r["end_line"] >= r["line"] for r in symbols), symbols
 

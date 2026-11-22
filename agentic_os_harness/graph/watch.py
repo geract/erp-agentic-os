@@ -9,7 +9,9 @@ from watchdog.observers import Observer
 from agentic_os_harness import layout
 from agentic_os_harness.graph import build
 
-WATCHED = (f"{layout.API_DIR}/app", f"{layout.API_DIR}/lib", f"{layout.API_DIR}/db", f"{layout.FRONTEND_DIR}/src")
+# The directories the graph is built from: every component's code, and where its toolchain reads beside it (api/db).
+WATCHED = tuple(dict.fromkeys(layout.dirs("source") + tuple(
+    c.under(os.path.dirname(extra)) for c in layout.components() for extra in build.extras(c))))
 QUIET = 0.5  # an editor save is one event burst; a single-file dump takes 0.33 s
 
 
@@ -23,7 +25,7 @@ class Handler(FileSystemEventHandler):
 
     def on_any_event(self, event):
         for src in (getattr(event, "src_path", None), getattr(event, "dest_path", None)):
-            if src and str(src).endswith((".rb", ".ts", ".tsx")):
+            if src and str(src).endswith(layout.suffixes()):
                 self.note(os.path.relpath(src, self.root))
 
     def note(self, path: str):
@@ -55,8 +57,8 @@ def watch(root: str, on_refresh=None):
 if __name__ == "__main__":
     from agentic_os_harness import cli
     cli.load_env()
-    observer = watch(os.environ["ERP_ROOT"])
-    print("watching", WATCHED, "under", os.environ["ERP_ROOT"], flush=True)
+    observer = watch(layout.raw_root())
+    print("watching", WATCHED, "under", layout.raw_root(), flush=True)
     try:
         while True:
             time.sleep(1)

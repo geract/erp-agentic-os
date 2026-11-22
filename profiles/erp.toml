@@ -23,6 +23,9 @@ rules = "extract/selfcheck.rb"
 # The permission catalogue graph_permissions reads.
 permissions = "db/seeds.rb"
 schema = "db/schema.rb"
+# What a class is by its base, beside Rails's own: every controller inherits from Api::V1::BaseController, and
+# app/commands from ApplicationCommand.
+bases = { "Api::V1::BaseController" = "controller", "ApplicationCommand" = "command" }
 
 [[component]]
 name = "frontend"
