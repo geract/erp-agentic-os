@@ -37,7 +37,16 @@ dev = [
 line-length = 130
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "B"]
+select = ["E", "F", "W", "B", "C901"]
+
+[tool.ruff.lint.mccabe]
+# A ratchet, not a target: the highest any function of the package had when the rule came in (Engine._run, 2026-11-22).
+# Lowered as the functions above it are split; never raised.
+max-complexity = 49
 
 [tool.ruff.lint.per-file-ignores]
 "seed_prompts.py" = ["E402"]  # load_env() runs between the imports on purpose (seed_prompts.py:13)
+# The ratchet is the package's: a test, a grader and a script are read top to bottom once.
+"tests/*" = ["C901"]
+"evals/*" = ["C901"]
+"scripts/*" = ["C901"]
