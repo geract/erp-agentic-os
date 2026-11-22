@@ -50,131 +50,200 @@ def gate_line(name: str, result) -> str:
     return result.error or first or "ok"
 
 
+# What a result changes, by the tool that gave it: the Tracking method that reads it (it answers False when the result
+# changed nothing: a failed read, a write that wrote nothing). A new core tool is a line here and its method.
+TRACKED = {
+    "read_file": "_track_read",
+    "write_file": "_track_write", "edit_file": "_track_write", "delete_file": "_track_write", "remove_method": "_track_write",
+    "search_repo": "_track_search",
+    "graph_query": "_track_graph", "graph_impact": "_track_graph", "graph_schema": "_track_graph", "graph_hubs": "_track_graph",
+    "git_status": "_track_git_status", "git_diff": "_track_git_diff", "git_commit": "_track_git_commit",
+    "gh_pr_create": "_track_pr",
+}
+# And by the role of the check a tool is, whatever its name: a suite, a linter or typecheck judged by what is new; any
+# other role is the project's own rules.
+CHECKED = {"test": "_track_suite", **{role: "_track_findings" for role in FINDING_ROLES}}
+
+
 class Tracking:
     # What a tool result changes: the tracker the gates read, and the graph and commit index that mirror the tree.
     def _track(self, name, args, result, tracker):
+        """What one tool result changes in the tracker: by the tool's name (TRACKED), else by the role of the check it is."""
         tracker.note_call(name, args, result.ok)
         check = layout.check(name)
         if check is not None:
             tracker.gates[name] = gate_line(name, result)
-        if name == "read_file" and result.ok:
-            # A range (one method, as the graph showed it) settles coverage, cites and, since run dcc41ecc read jsonApi.ts
-            # in 7 windows for one edit, an edit too (edit_file's exact-once match is the guard against a blind one).
-            # A range that covers the file (run b5f461aa asked for 1-600 of a 1,437-line view) is a whole read.
-            shown = RANGE_TRAILER.search(result.content)
-            partial = args.get("outline") or (args.get("end_line") and not (
-                shown and shown.group(1) == "1" and shown.group(2) == shown.group(3)))
-            (tracker.note_range if partial else tracker.note_read)(args.get("path", ""))
-            owed_imports = layout.hook(args.get("path", ""), "owed_imports")
-            if owed_imports:
-                # What a file hands to a module the graph has no edge for is owed with it (the adapter says which).
-                imports = result.content
-                if int(args.get("start_line") or 1) > 1 or args.get("end_line") or args.get("outline"):
-                    # Read from line 105 (traces 27223ec6, 479251ae), the window never shows the import on line 24.
-                    target = files.resolve(args.get("path", ""))
-                    if target is not None and target.is_file():
-                        imports += "\n" + "\n".join(target.read_text(errors="replace").splitlines()[:IMPORT_LINES])
-                tracker.surfaced.update(owed_imports(args.get("path", ""), imports))
-        elif name in ("write_file", "edit_file", "delete_file", "remove_method") and result.size:
-            tracker.note_write(args.get("path", ""), created=name == "write_file")
-            self._refresh_graph(args.get("path", ""))
-        elif name == "search_repo" and result.ok and args.get("path"):
+        tracked = TRACKED.get(name)
+        if tracked is not None and getattr(self, tracked)(name, args, result, tracker):
+            return
+        if check is not None:
+            getattr(self, CHECKED.get(check.role, "_track_rules"))(name, args, result, tracker, check)
+
+    @staticmethod
+    def _track_read(name, args, result, tracker) -> bool:
+        if not result.ok:
+            return False
+        # A range (one method, as the graph showed it) settles coverage, cites and, since run dcc41ecc read jsonApi.ts
+        # in 7 windows for one edit, an edit too (edit_file's exact-once match is the guard against a blind one).
+        # A range that covers the file (run b5f461aa asked for 1-600 of a 1,437-line view) is a whole read.
+        shown = RANGE_TRAILER.search(result.content)
+        partial = args.get("outline") or (args.get("end_line") and not (
+            shown and shown.group(1) == "1" and shown.group(2) == shown.group(3)))
+        (tracker.note_range if partial else tracker.note_read)(args.get("path", ""))
+        owed_imports = layout.hook(args.get("path", ""), "owed_imports")
+        if owed_imports:
+            # What a file hands to a module the graph has no edge for is owed with it (the adapter says which).
+            imports = result.content
+            if int(args.get("start_line") or 1) > 1 or args.get("end_line") or args.get("outline"):
+                # Read from line 105 (traces 27223ec6, 479251ae), the window never shows the import on line 24.
+                target = files.resolve(args.get("path", ""))
+                if target is not None and target.is_file():
+                    imports += "\n" + "\n".join(target.read_text(errors="replace").splitlines()[:IMPORT_LINES])
+            tracker.surfaced.update(owed_imports(args.get("path", ""), imports))
+        return True
+
+    def _track_write(self, name, args, result, tracker) -> bool:
+        if not result.size:
+            return False
+        tracker.note_write(args.get("path", ""), created=name == "write_file")
+        self._refresh_graph(args.get("path", ""))
+        return True
+
+    @staticmethod
+    def _track_search(name, args, result, tracker) -> bool:
+        if not result.ok:
+            return False
+        if args.get("path"):
             # The model named where to look, so what the search lists is citable and not owed.
             tracker.seen_paths.update(hit.group(1) for hit in HIT_PATH.finditer(result.content))
-        elif name == "search_repo" and result.ok:
+        else:
             # A line with a space is the directory map ("api/app/models: 10 files"), not a file.
             listed = [line for line in result.content.splitlines() if " " not in line and layout.owed(line)]
             (tracker.surfaced if tracker.owes_listings else tracker.seen_paths).update(listed)
-        elif name in ("graph_query", "graph_impact", "graph_schema", "graph_hubs") and result.ok:
-            # Every node shown carries file=path:line or a trailing path:line; confirm can cite it like any shown path.
-            cites = PATH_LINE.findall(result.content)
-            tracker.seen_paths.update(cites)
-            if name == "graph_impact":
-                tracker.impact = [] if result.content.startswith("0 dependents") else [result.content]
-                tracker.impacts[args.get("name") or ""] = tracker.impact  # per node: gates.target_impact picks the target's
-                # The dependents of a node the question itself names, when it asks for all of them, are the answer's
-                # list: experiment 47's question_price_views listed PosOrderLine under price_cents and never read or
-                # cited pos_order_line.rb. Owed like search_repo's files; the hub cap stays for every other node.
-                if named_by(args.get("name") or "", tracker.instruction) and ALL_OF_IT.search(tracker.instruction):
-                    tracker.surfaced.update(path for path in (c.rsplit(":", 1)[0] for c in cites) if layout.owed(path))
-            if name in ("graph_query", "graph_schema"):
-                # The node's own file and its dependents (the `<-` lines: who calls, owns, imports or reads it)
-                # are surfaced the way search_repo's files are: read or dismissed before locate finishes. Not
-                # what the node depends on (`->`: ApplicationRecord, TenantScoped, every has_many target):
-                # trace 84f5481c was refused for 12 such files and read them for nothing. Transitive impact
-                # is citable, not owed. Nor are a module's includers: TenantScoped has 69 (trace 3600045d, 67 files
-                # owed for a question about the concern itself); they are the answer's list, read on demand. Nor
-                # the dependents of any hub: graph_query Current listed every reader of Current.organization and
-                # locate read 14 of them for a question about TenantScoped (trace 361d0044, 177k tokens).
-                lines = result.content.splitlines()
-                dependents = [line for line in lines if line.startswith("  <-")]
-                hub = len(dependents) > HUB_DEPENDENTS
-                whole_list = ALL_OF_IT.search(tracker.instruction)  # "todas" wants every dependent, associations too
+        return True
 
-                def citable_only(line: str) -> bool:
-                    return hub or "(includes)" in line or (not whole_list and ASSOCIATION_EDGE.match(line) is not None)
-                owed = [line for line in lines
-                        if not line.startswith("  ->") and not (line.startswith("  <-") and citable_only(line))]
-                tracker.surfaced.update(path for path in (c.rsplit(":", 1)[0] for c in PATH_LINE.findall("\n".join(owed)))
-                                        if layout.owed(path))
-                # What is owed of a dependent is the method that depends, shown as path:a-b: the coverage refusal reads
-                # that range. The node's own file and a question that says all/todas keep the whole file.
-                if not ALL_OF_IT.search(tracker.instruction):
-                    for m in PATH_RANGE.finditer("\n".join(line for line in owed if line.startswith("  <-"))):
-                        if m.group(1) in tracker.surfaced:
-                            tracker.surfaced_ranges[m.group(1)] = (int(m.group(2)), int(m.group(3)))
-            tracker.graph_calls += 1
-        elif check is not None and check.role == "test":
-            tracker.seen_paths.update(PATH_LINE.findall(result.content))
-            lines = result.content.splitlines()
-            hits = [i for i, text in enumerate(lines) if text in ("Failure:", "Error:") or text.startswith(("FAIL ", " FAIL "))]
-            if hits:
-                tracker.last_failure = " ".join(lines[hits[0]:hits[0] + 3])[:300]
-            # The test files a red suite names, as the model names them: the runner prints them from its own directory.
-            component = layout.component(check.component)
-            failing = [component.under(p) for p in dict.fromkeys(check.failed.findall(result.content))] if check.failed else []
-            tracker.failing_tests += [path for path in failing if path not in tracker.failing_tests]
-            match = TEST_SUMMARY.search(result.content)
-            if match:
-                runs, failures, errors = (int(group) for group in match.groups())
-                tracker.note_tests({"runs": runs, "failures": failures, "errors": errors,
-                                    "suite": check.label,
-                                    "paths": list(args.get("paths") or []),
-                                    # This run's red files, apart from the episode's: the gates ask of them alone
-                                    # whether the tree was already red (gates._judge_red).
-                                    "failing": failing})
-            elif not result.timed_out and not result.error.startswith("not under"):
-                # No summary and no timeout: the runner never started, and its first line says why. A path
-                # the tool refused is the model's mistake, not the machine's.
-                first = next((line.strip() for line in result.content.splitlines() if line.strip()), "")
-                tracker.runner_errors[name] = f"{name} {result.error}: {first[:200]}".rstrip(": ")
-        elif check is not None and check.role in FINDING_ROLES:
-            # Offences the files carried before the run are not the run's: only a new one in a written file fails.
-            ok = tracker.ok[name] = tracker.baselines.judge(name, result, tracker.written)
-            if ok and not result.ok:
-                # The report's line says the gate's verdict, not the tool's exit code: run 80f36044's model re-ran
-                # rubocop by hand twice over "ruby exited 1" that the gate had already accepted, and run dcc41ecc's
-                # report read "run_tsc: type errors in the given files" of errors the gate had accepted.
-                tracker.gates[name] = f"{gate_line(name, result)}; 0 new in the files this run wrote"
-        elif check is not None:
-            tracker.ok[name] = result.ok  # the project's own rules: red or green, nothing a file carried before
-        elif name == "git_status" and result.ok:
-            tracker.status_seen = True
-            tracker.status_paths.update(SHORT_PATH.findall(result.content))
-            tracker.seen_paths.update(tracker.status_paths)
-        elif name == "git_diff" and result.ok:
-            tracker.diffed.add(args.get("path", ""))
-        elif name == "git_commit" and result.size:
-            tracker.commits += 1
-            tracker.commit_shas.append(result.content.split(None, 1)[0])
-            tracker.committed.update(args.get("paths") or [])
-            # The hash on the first line and the files of the stat are what the evidence can cite.
-            tracker.seen_paths.update(result.content.split(None, 1)[:1] + STAT_PATH.findall(result.content))
-            self._refresh_commits()
-        elif name == "gh_pr_create" and result.ok:
-            # One pull request per repository branched; its URL is what publish's evidence cites.
-            tracker.prs[args.get("repo") or ""] = result.content.strip()
-            tracker.seen_paths.add(result.content.strip())
+    def _track_graph(self, name, args, result, tracker) -> bool:
+        if not result.ok:
+            return False
+        # Every node shown carries file=path:line or a trailing path:line; confirm can cite it like any shown path.
+        cites = PATH_LINE.findall(result.content)
+        tracker.seen_paths.update(cites)
+        if name == "graph_impact":
+            tracker.impact = [] if result.content.startswith("0 dependents") else [result.content]
+            tracker.impacts[args.get("name") or ""] = tracker.impact  # per node: gates.target_impact picks the target's
+            # The dependents of a node the question itself names, when it asks for all of them, are the answer's
+            # list: experiment 47's question_price_views listed PosOrderLine under price_cents and never read or
+            # cited pos_order_line.rb. Owed like search_repo's files; the hub cap stays for every other node.
+            if named_by(args.get("name") or "", tracker.instruction) and ALL_OF_IT.search(tracker.instruction):
+                tracker.surfaced.update(path for path in (c.rsplit(":", 1)[0] for c in cites) if layout.owed(path))
+        if name in ("graph_query", "graph_schema"):
+            self._owe_dependents(result, tracker)
+        tracker.graph_calls += 1
+        return True
+
+    @staticmethod
+    def _owe_dependents(result, tracker):
+        # The node's own file and its dependents (the `<-` lines: who calls, owns, imports or reads it)
+        # are surfaced the way search_repo's files are: read or dismissed before locate finishes. Not
+        # what the node depends on (`->`: ApplicationRecord, TenantScoped, every has_many target):
+        # trace 84f5481c was refused for 12 such files and read them for nothing. Transitive impact
+        # is citable, not owed. Nor are a module's includers: TenantScoped has 69 (trace 3600045d, 67 files
+        # owed for a question about the concern itself); they are the answer's list, read on demand. Nor
+        # the dependents of any hub: graph_query Current listed every reader of Current.organization and
+        # locate read 14 of them for a question about TenantScoped (trace 361d0044, 177k tokens).
+        lines = result.content.splitlines()
+        dependents = [line for line in lines if line.startswith("  <-")]
+        hub = len(dependents) > HUB_DEPENDENTS
+        whole_list = ALL_OF_IT.search(tracker.instruction)  # "todas" wants every dependent, associations too
+
+        def citable_only(line: str) -> bool:
+            return hub or "(includes)" in line or (not whole_list and ASSOCIATION_EDGE.match(line) is not None)
+        owed = [line for line in lines
+                if not line.startswith("  ->") and not (line.startswith("  <-") and citable_only(line))]
+        tracker.surfaced.update(path for path in (c.rsplit(":", 1)[0] for c in PATH_LINE.findall("\n".join(owed)))
+                                if layout.owed(path))
+        # What is owed of a dependent is the method that depends, shown as path:a-b: the coverage refusal reads
+        # that range. The node's own file and a question that says all/todas keep the whole file.
+        if not ALL_OF_IT.search(tracker.instruction):
+            for m in PATH_RANGE.finditer("\n".join(line for line in owed if line.startswith("  <-"))):
+                if m.group(1) in tracker.surfaced:
+                    tracker.surfaced_ranges[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+
+    @staticmethod
+    def _track_suite(name, args, result, tracker, check):
+        tracker.seen_paths.update(PATH_LINE.findall(result.content))
+        lines = result.content.splitlines()
+        hits = [i for i, text in enumerate(lines) if text in ("Failure:", "Error:") or text.startswith(("FAIL ", " FAIL "))]
+        if hits:
+            tracker.last_failure = " ".join(lines[hits[0]:hits[0] + 3])[:300]
+        # The test files a red suite names, as the model names them: the runner prints them from its own directory.
+        component = layout.component(check.component)
+        failing = [component.under(p) for p in dict.fromkeys(check.failed.findall(result.content))] if check.failed else []
+        tracker.failing_tests += [path for path in failing if path not in tracker.failing_tests]
+        match = TEST_SUMMARY.search(result.content)
+        if match:
+            runs, failures, errors = (int(group) for group in match.groups())
+            tracker.note_tests({"runs": runs, "failures": failures, "errors": errors,
+                                "suite": check.label,
+                                "paths": list(args.get("paths") or []),
+                                # This run's red files, apart from the episode's: the gates ask of them alone
+                                # whether the tree was already red (gates._judge_red).
+                                "failing": failing})
+        elif not result.timed_out and not result.error.startswith("not under"):
+            # No summary and no timeout: the runner never started, and its first line says why. A path
+            # the tool refused is the model's mistake, not the machine's.
+            first = next((line.strip() for line in result.content.splitlines() if line.strip()), "")
+            tracker.runner_errors[name] = f"{name} {result.error}: {first[:200]}".rstrip(": ")
+
+    @staticmethod
+    def _track_findings(name, args, result, tracker, check):
+        # Offences the files carried before the run are not the run's: only a new one in a written file fails.
+        ok = tracker.ok[name] = tracker.baselines.judge(name, result, tracker.written)
+        if ok and not result.ok:
+            # The report's line says the gate's verdict, not the tool's exit code: run 80f36044's model re-ran
+            # rubocop by hand twice over "ruby exited 1" that the gate had already accepted, and run dcc41ecc's
+            # report read "run_tsc: type errors in the given files" of errors the gate had accepted.
+            tracker.gates[name] = f"{gate_line(name, result)}; 0 new in the files this run wrote"
+
+    @staticmethod
+    def _track_rules(name, args, result, tracker, check):
+        tracker.ok[name] = result.ok  # the project's own rules: red or green, nothing a file carried before
+
+    @staticmethod
+    def _track_git_status(name, args, result, tracker) -> bool:
+        if not result.ok:
+            return False
+        tracker.status_seen = True
+        tracker.status_paths.update(SHORT_PATH.findall(result.content))
+        tracker.seen_paths.update(tracker.status_paths)
+        return True
+
+    @staticmethod
+    def _track_git_diff(name, args, result, tracker) -> bool:
+        if not result.ok:
+            return False
+        tracker.diffed.add(args.get("path", ""))
+        return True
+
+    def _track_git_commit(self, name, args, result, tracker) -> bool:
+        if not result.size:
+            return False
+        tracker.commits += 1
+        tracker.commit_shas.append(result.content.split(None, 1)[0])
+        tracker.committed.update(args.get("paths") or [])
+        # The hash on the first line and the files of the stat are what the evidence can cite.
+        tracker.seen_paths.update(result.content.split(None, 1)[:1] + STAT_PATH.findall(result.content))
+        self._refresh_commits()
+        return True
+
+    @staticmethod
+    def _track_pr(name, args, result, tracker) -> bool:
+        if not result.ok:
+            return False
+        # One pull request per repository branched; its URL is what publish's evidence cites.
+        tracker.prs[args.get("repo") or ""] = result.content.strip()
+        tracker.seen_paths.add(result.content.strip())
+        return True
 
     def _refresh_stale_graph(self) -> str:
         # The graph sat at Oct 28 while 96 of its files changed (2026-11-04): a run that queries it must
