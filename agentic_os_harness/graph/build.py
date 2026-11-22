@@ -107,8 +107,8 @@ def extras(component: layout.Component) -> list[str]:
 def is_graphed(path: str) -> bool:
     """Whether the graph is built from this file: a write anywhere else leaves it as it was."""
     component = layout.component_of(path)
-    if component is None:
-        return False
+    if component is None or not hasattr(layout.adapter(component), "extract"):
+        return False  # no component's file, or one whose toolchain has no extractor: nothing of it is in the graph
     inner = component.inside(path)
     return inner in extras(component) or (path.endswith(component.suffixes)
                                           and any(inner.startswith(d + "/") for d in component.source))

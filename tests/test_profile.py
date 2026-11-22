@@ -110,3 +110,92 @@ def test_a_command_check_is_read_by_its_summary_its_findings_or_its_exit_code(tm
     tools = command.specs(app)
     assert sorted(tools) == ["run_lint", "run_suite", "run_types"]
     assert tools["run_suite"]["steps"] == {"reproduce", "fix", "gates"} and tools["run_lint"]["steps"] == {"fix", "gates"}
+
+
+# The same project with commands that read the files they are given: the suite is green, the type check is green, and
+# the linter reports one finding per line that says BAD, whatever else the file holds.
+LIVE = '''
+[project]
+name = "other"
+state = "{state}"
+
+[[component]]
+name = "app"
+path = "."
+adapter = "command"
+source = ["src"]
+suffixes = [".py"]
+tests = ["tests/*"]
+
+[[component.check]]
+name = "run_suite"
+role = "test"
+cmd = ["sh", "-c", "echo '4 passed in 0.1s'"]
+passed = '(\\d+) passed'
+
+[[component.check]]
+name = "run_lint"
+role = "lint"
+unit = "error"
+cmd = ["sh", "-c", """for f in "$@"; do grep -n BAD "$f" | sed "s|^\\\\([0-9]*\\\\):.*# \\\\(.*\\\\)$|$f:\\\\1:1: X1 \\\\2|"; done; exit 1""", "lint", "{{paths}}"]
+finding = '^(?P<path>[^:\\s]+):(?P<pos>\\d+:\\d+): (?P<rule>\\S+) (?P<message>.*)$'
+
+[[component.check]]
+name = "run_types"
+role = "typecheck"
+cmd = ["sh", "-c", "exit 0"]
+'''
+
+# What the other process does: a file that carried one finding is rewritten twice, and the gates run after each write.
+GATED = '''
+import json
+from agentic_os_harness import layout, prompts
+from agentic_os_harness.engine.budget import BudgetTracker
+from agentic_os_harness.engine.loop import Engine
+from agentic_os_harness.tools import registry
+
+source = layout.root() / "src" / "a.py"
+source.write_text("x = 1  # BAD one\\n")
+engine = Engine.__new__(Engine)
+engine.on_event = lambda kind, text: None
+tracker = BudgetTracker()
+
+
+def gates():
+    runs = engine._stale_gates(tracker)
+    for name, args in runs:
+        engine._track(name, args, registry.dispatch(name, args, "gates"), tracker)
+    return [name for name, _ in runs], engine._gate_verdict(tracker, "bug")
+
+
+engine._keep_before("src/a.py", tracker)
+source.write_text("x = 2  # BAD one\\n")
+tracker.note_write("src/a.py")
+first = gates()
+source.write_text("x = 2  # BAD one\\ny = 3  # BAD two\\n")
+tracker.note_write("src/a.py")
+second = gates()
+print(json.dumps({"tools": sorted(registry.SPECS), "first": first, "second": second, "lint": tracker.gates["run_lint"],
+                  "prefix": prompts.PREFIX, "state": str(layout.state()), "search": list(layout.dirs("search"))}))
+'''
+
+
+def test_the_engine_gates_a_project_its_profile_alone_describes(tmp_path):
+    """The whole path for a project with no adapter of its own, in a process of its own (a profile is chosen once per
+    process): its tools reach the registry, a write makes its checks stale, and the linter is judged by what is new."""
+    import subprocess
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (tmp_path / "other.toml").write_text(LIVE.format(state=tmp_path / "state"))
+    env = {**os.environ, "AGENT_PROFILE": str(tmp_path / "other.toml"), "AGENT_ROOT": str(root), "OTEL_SDK_DISABLED": "true"}
+    done = subprocess.run([sys.executable, "-c", GATED], env=env, capture_output=True, text=True,
+                          cwd=Path(__file__).resolve().parents[1])
+    assert done.returncode == 0, done.stderr[-3000:]
+    said = json.loads(done.stdout.splitlines()[-1])
+    assert {"run_suite", "run_lint", "run_types"} <= set(said["tools"])
+    assert not {"run_tests", "run_vitest", "run_rubocop", "graph_schema", "self_check"} & set(said["tools"]), "the ERP's stay home"
+    assert (said["prefix"], said["state"], said["search"]) == ("other-", str(tmp_path / "state"), ["src"])
+    # The finding the file carried before the run is not the run's: red tool, green gate.
+    assert said["first"] == [["run_suite", "run_lint", "run_types"], True], said
+    assert said["second"] == [["run_suite", "run_lint", "run_types"],
+                              "gates failed: lint: 1 new error in the files this run wrote: src/a.py:2:1 BAD two (X1)"], said
