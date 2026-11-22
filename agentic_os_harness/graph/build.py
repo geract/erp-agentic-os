@@ -165,16 +165,43 @@ def refresh(root: str, changed: list[str]) -> nx.DiGraph:
 
 
 def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
+    """The graph and its manifest (the nodes each file gave) from what collect() read: the schema's nodes, then every
+    definition of the code, then the edges between them, record by record in the order the files were read."""
     graph = nx.DiGraph()
     manifest: dict[str, list[str]] = {}
     records = [r for path in sorted(source["files"]) for r in source["files"][path]]
-    tables = source.get("tables") or []
-    permissions = source.get("permissions") or []
 
     def add(node_id, **attrs):
         graph.add_node(node_id, **attrs)
         manifest.setdefault(attrs.get("file", ""), []).append(node_id)
 
+    _add_schema(graph, manifest, add, source)
+    for r in records:
+        _add_definition(graph, add, r)
+    by_name = _names(graph)
+    unresolved = []
+    for r in records:
+        if r["kind"] == "class" and r.get("superclass"):
+            graph.add_edge(r["name"], r["superclass"], kind="inherits")
+            if r["superclass"] == "ApplicationRecord" and f"table:{table_name(r['name'])}" in graph:
+                graph.add_edge(r["name"], f"table:{table_name(r['name'])}", kind="backed_by")
+        elif r["kind"] == "dsl":
+            _add_dsl(graph, add, r, unresolved)
+        elif r["kind"] == "import":
+            graph.add_edge(r["from"], r["to"], kind="imports")
+        elif r["kind"] == "call":
+            _add_call(graph, r, by_name)
+    # Superclasses and mixins outside the repo (ActiveRecord::Base, RubyLLM::...) arrive only as edge ends.
+    for _node, data in graph.nodes(data=True):
+        data.setdefault("kind", "external")
+    graph.graph["unresolved"] = unresolved
+    return graph, manifest
+
+
+def _add_schema(graph: nx.DiGraph, manifest: dict, add, source: dict):
+    """The tables, their columns and foreign keys, and the seeded permissions; and every file read into the manifest."""
+    tables = source.get("tables") or []
+    permissions = source.get("permissions") or []
     # The files the tables and the permissions were read from: the Rails component's, where the profile has one.
     rails = next((c for c in layout.components() if c.options.get("schema") or c.options.get("permissions")), None)
     schema = rails.under(rails.options["schema"]) if rails and rails.options.get("schema") else ""
@@ -196,100 +223,107 @@ def assemble(source: dict) -> tuple[nx.DiGraph, dict]:
         add(f"permission:{r['subject_class']}:{r['action']}:{r['scope']}", kind="permission", file=seeds,
             subject_class=r.get("subject_class"), action=r.get("action"), scope=r.get("scope"), name=r.get("name"))
 
-    for r in records:
-        if r["kind"] in ("class", "module"):
-            add(r["name"], kind=kind_of(r), file=r["file"], line=r["line"])
-        elif r["kind"] == "method":
-            # The last line too: a dependent the graph lists is then read as its own range, not as its whole file
-            # (the cited defs were 29% of the lines question runs read whole, measured over 715 reads on 2026-11-08).
-            add(r["name"], kind="method", file=r["file"], line=r["line"], **span(r))
-            graph.add_edge(r["owner"], r["name"], kind="defines")
-        elif r["kind"] == "file" and modular(r["file"]):
-            # A TS module is a node of its own: imports are file-to-file, and its symbols hang off it.
-            add(r["file"], kind=layout.hook(r["file"], "FILE_KIND"), file=r["file"], line=1)
-        elif r["kind"] == "ts_symbol":
-            add(r["name"], kind="ts_symbol", file=r["file"], line=r["line"], exported=r["exported"], **span(r))
-            graph.add_edge(r["file"], r["name"], kind="defines")
-    unresolved = []
+
+def _add_definition(graph: nx.DiGraph, add, r: dict):
+    """The node a record defines: a class or module, a method under its owner, a TypeScript file and its symbols."""
+    if r["kind"] in ("class", "module"):
+        add(r["name"], kind=kind_of(r), file=r["file"], line=r["line"])
+    elif r["kind"] == "method":
+        # The last line too: a dependent the graph lists is then read as its own range, not as its whole file
+        # (the cited defs were 29% of the lines question runs read whole, measured over 715 reads on 2026-11-08).
+        add(r["name"], kind="method", file=r["file"], line=r["line"], **span(r))
+        graph.add_edge(r["owner"], r["name"], kind="defines")
+    elif r["kind"] == "file" and modular(r["file"]):
+        # A TS module is a node of its own: imports are file-to-file, and its symbols hang off it.
+        add(r["file"], kind=layout.hook(r["file"], "FILE_KIND"), file=r["file"], line=1)
+    elif r["kind"] == "ts_symbol":
+        add(r["name"], kind="ts_symbol", file=r["file"], line=r["line"], exported=r["exported"], **span(r))
+        graph.add_edge(r["file"], r["name"], kind="defines")
+
+
+def _names(graph: nx.DiGraph) -> dict[bool, dict[str, list[str]]]:
+    """The nodes a bare name may mean, per language (True: the toolchains whose files are nodes of their own)."""
     # One name index per language: with a single one, every Ruby `.map` on a dynamic receiver resolved
     # to frontend/src/components/ui/utils/mapCloneElement.ts#map (67 edges on 2026-11-04).
     by_name: dict[bool, dict[str, list[str]]] = {True: {}, False: {}}
     for node, data in graph.nodes(data=True):
         if data.get("kind") in ("method", "scope", "enum", "delegate", "ts_symbol"):
             by_name[modular(data.get("file", ""))].setdefault(node.split("#")[-1].split(".")[-1], []).append(node)
-    for r in records:
-        if r["kind"] == "class" and r.get("superclass"):
-            graph.add_edge(r["name"], r["superclass"], kind="inherits")
-            if r["superclass"] == "ApplicationRecord" and f"table:{table_name(r['name'])}" in graph:
-                graph.add_edge(r["name"], f"table:{table_name(r['name'])}", kind="backed_by")
-        elif r["kind"] == "dsl":
-            owner, call, args, options = r["owner"], r["call"], r["args"], r["options"]
-            first = args[0] if args and isinstance(args[0], str) else None
-            if call in ("include", "extend") and first:
-                graph.add_edge(owner, first, kind="includes")
-            elif call in ASSOCIATIONS and first:
-                target = options.get("class_name") or singular_class(first)
-                if target in graph:
-                    graph.add_edge(owner, target, kind=call)
-                    if options.get("dependent") in ("destroy", "delete_all", "destroy_async"):
-                        graph.add_edge(owner, target, kind="cascades_to")
-                else:
-                    unresolved.append([owner, call, first])  # a list: the saved graph must equal the fresh one
-            elif call == "scope" and first:
-                add(f"{owner}#{first}", kind="scope", file=r["file"], line=r["line"])
-                graph.add_edge(owner, f"{owner}#{first}", kind="scopes")
-            elif call == "enum" and (first or options):
-                name = first or next(iter(options))
-                add(f"{owner}#{name}", kind="enum", file=r["file"], line=r["line"])
-                graph.add_edge(owner, f"{owner}#{name}", kind="enum")
-            elif call == "delegate":
-                for name in [a for a in args if isinstance(a, str)]:
-                    add(f"{owner}#{name}", kind="delegate", file=r["file"], line=r["line"], to=options.get("to"))
-                    graph.add_edge(owner, f"{owner}#{name}", kind="delegates")
-            elif call in ("validates", "validate"):
-                for name in [a for a in args if isinstance(a, str)]:
-                    column = f"column:{table_name(owner)}.{name}"
-                    if column in graph:
-                        graph.add_edge(owner, column, kind="validates")
-                    elif call == "validate" and f"{owner}#{name}" in graph:
-                        graph.add_edge(owner, f"{owner}#{name}", kind="calls")  # validate :a_method
-            elif call in CALLBACKS:
-                # The method named, plus the ones its if:/unless: options name.
-                for name in [a for a in args if isinstance(a, str)] + [options[k] for k in ("if", "unless")
-                                                                       if isinstance(options.get(k), str)]:
-                    if f"{owner}#{name}" in graph:
-                        graph.add_edge(owner, f"{owner}#{name}", kind="calls")
-        elif r["kind"] == "import":
-            graph.add_edge(r["from"], r["to"], kind="imports")
-        elif r["kind"] == "call":
-            owner = r["from"].split("#")[0].split(".")[0]
-            frontend = modular(r["from"])
-            names = by_name[frontend]
-            candidates = []
-            if r.get("receiver") or r.get("bare"):
-                base = r.get("receiver") or owner
-                candidates = [c for c in (f"{base}#{r['name']}", f"{base}.{r['name']}") if c in graph]
-            # @quota.charge! or a TS member call: the receiver's class is not static, so a name defined once in
-            # the repo resolves it; for TS the receiver itself (ApiService.fetchDataWithAxios) is that name.
-            if not candidates and (frontend or not (r.get("receiver") or r.get("bare"))):
-                for key in (r["name"], r.get("receiver")):
-                    if key and len(names.get(key, [])) == 1:
-                        candidates = names[key]
-                        break
-            if candidates and candidates[0] != r["from"]:
-                graph.add_edge(r["from"], candidates[0], kind="calls")
-            elif not candidates and r.get("bare") and not frontend:
-                # A bare `price_cents`, `price` (money-rails reader of price_cents) or `price=` inside a model
-                # method is the column: which methods read or write a column was not in the graph before.
-                column = column_of(graph, owner, r["name"])
-                # A method that both reads and writes a column is a writer: the stronger dependence stays.
-                if column and not (graph.has_edge(r["from"], column) and graph.edges[r["from"], column]["kind"] == "writes"):
-                    graph.add_edge(r["from"], column, kind="writes" if r["name"].endswith("=") else "reads")
-    # Superclasses and mixins outside the repo (ActiveRecord::Base, RubyLLM::...) arrive only as edge ends.
-    for node, data in graph.nodes(data=True):
-        data.setdefault("kind", "external")
-    graph.graph["unresolved"] = unresolved
-    return graph, manifest
+    return by_name
+
+
+def _add_dsl(graph: nx.DiGraph, add, r: dict, unresolved: list):
+    """What a class-level call says of its class: a mixin, an association, a scope, an enum, a delegate, a validation,
+    a callback."""
+    owner, call, args, options = r["owner"], r["call"], r["args"], r["options"]
+    first = args[0] if args and isinstance(args[0], str) else None
+    if call in ("include", "extend") and first:
+        graph.add_edge(owner, first, kind="includes")
+    elif call in ASSOCIATIONS and first:
+        target = options.get("class_name") or singular_class(first)
+        if target in graph:
+            graph.add_edge(owner, target, kind=call)
+            if options.get("dependent") in ("destroy", "delete_all", "destroy_async"):
+                graph.add_edge(owner, target, kind="cascades_to")
+        else:
+            unresolved.append([owner, call, first])  # a list: the saved graph must equal the fresh one
+    elif call == "scope" and first:
+        add(f"{owner}#{first}", kind="scope", file=r["file"], line=r["line"])
+        graph.add_edge(owner, f"{owner}#{first}", kind="scopes")
+    elif call == "enum" and (first or options):
+        name = first or next(iter(options))
+        add(f"{owner}#{name}", kind="enum", file=r["file"], line=r["line"])
+        graph.add_edge(owner, f"{owner}#{name}", kind="enum")
+    elif call == "delegate":
+        for name in [a for a in args if isinstance(a, str)]:
+            add(f"{owner}#{name}", kind="delegate", file=r["file"], line=r["line"], to=options.get("to"))
+            graph.add_edge(owner, f"{owner}#{name}", kind="delegates")
+    else:
+        _add_hooks(graph, owner, call, args, options)
+
+
+def _add_hooks(graph: nx.DiGraph, owner: str, call: str, args: list, options: dict):
+    """The edges of a validation (to the column, or to the method it names) and of a callback (to the methods it runs)."""
+    if call in ("validates", "validate"):
+        for name in [a for a in args if isinstance(a, str)]:
+            column = f"column:{table_name(owner)}.{name}"
+            if column in graph:
+                graph.add_edge(owner, column, kind="validates")
+            elif call == "validate" and f"{owner}#{name}" in graph:
+                graph.add_edge(owner, f"{owner}#{name}", kind="calls")  # validate :a_method
+    elif call in CALLBACKS:
+        # The method named, plus the ones its if:/unless: options name.
+        for name in [a for a in args if isinstance(a, str)] + [options[k] for k in ("if", "unless")
+                                                               if isinstance(options.get(k), str)]:
+            if f"{owner}#{name}" in graph:
+                graph.add_edge(owner, f"{owner}#{name}", kind="calls")
+
+
+def _add_call(graph: nx.DiGraph, r: dict, by_name: dict):
+    """The edge of one call: to the method it resolves to, else to the column a bare attribute of a model reads or writes."""
+    owner = r["from"].split("#")[0].split(".")[0]
+    frontend = modular(r["from"])
+    names = by_name[frontend]
+    candidates = []
+    if r.get("receiver") or r.get("bare"):
+        base = r.get("receiver") or owner
+        candidates = [c for c in (f"{base}#{r['name']}", f"{base}.{r['name']}") if c in graph]
+    # @quota.charge! or a TS member call: the receiver's class is not static, so a name defined once in
+    # the repo resolves it; for TS the receiver itself (ApiService.fetchDataWithAxios) is that name.
+    if not candidates and (frontend or not (r.get("receiver") or r.get("bare"))):
+        for key in (r["name"], r.get("receiver")):
+            if key and len(names.get(key, [])) == 1:
+                candidates = names[key]
+                break
+    if candidates and candidates[0] != r["from"]:
+        graph.add_edge(r["from"], candidates[0], kind="calls")
+    elif not candidates and r.get("bare") and not frontend:
+        # A bare `price_cents`, `price` (money-rails reader of price_cents) or `price=` inside a model
+        # method is the column: which methods read or write a column was not in the graph before.
+        column = column_of(graph, owner, r["name"])
+        # A method that both reads and writes a column is a writer: the stronger dependence stays.
+        if column and not (graph.has_edge(r["from"], column) and graph.edges[r["from"], column]["kind"] == "writes"):
+            graph.add_edge(r["from"], column, kind="writes" if r["name"].endswith("=") else "reads")
 
 
 def span(record: dict) -> dict:

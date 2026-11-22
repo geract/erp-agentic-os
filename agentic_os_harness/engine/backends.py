@@ -223,6 +223,17 @@ class ClaudeCLI:
         sink(end)
 
     def _turn(self, messages, tools):
+        self.last_sent = self._unsent(messages, tools)
+        self.sent_chars += len(self.last_sent)
+        try:
+            self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": self.last_sent}}) + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            raise LLMError(f"claude exited {self.proc.poll()}: {''.join(self.stderr)[-300:]}") from exc
+        return self._reply()
+
+    def _unsent(self, messages, tools) -> str:
+        """What the live session has not been sent yet, as one user turn; the session is started when there is none."""
         systems = [m for m in messages if m["role"] == "system"]
         history = [m for m in messages if m["role"] != "system"]
         if self.proc is None:
@@ -252,13 +263,10 @@ class ClaudeCLI:
                 parts.append(assistant_line(m))  # a live session has its own turns; a rebased one has not
         self.replay = False
         self.sent = len(history)
-        self.last_sent = "\n\n".join(parts)
-        self.sent_chars += len(self.last_sent)
-        try:
-            self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": self.last_sent}}) + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            raise LLMError(f"claude exited {self.proc.poll()}: {''.join(self.stderr)[-300:]}") from exc
+        return "\n\n".join(parts)
+
+    def _reply(self):
+        """The turn's result, read off the session's events: ended early when it stalls, runs away or invents a result."""
         deadline = time.monotonic() + self.TURN_TIMEOUT
         # Trace 9efb861f: a turn died at 300 s and the error said nothing else, so whether the CLI
         # was rate limited, retrying or still generating stayed undetermined. The last event tells.
