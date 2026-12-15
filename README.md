@@ -1,6 +1,6 @@
 # agentic-os-harness
 
-An autonomous coding agent that develops a multi-tenant ERP from the outside. It fixes bugs, adds behaviour, deletes dead code, refactors, answers questions about the codebase and commits reviewed changes. It works across two sibling repositories: a **Ruby on Rails 8.1 API** (Minitest) and a **React 19 + Vite + TypeScript frontend** (vitest).
+An autonomous coding agent that develops a multi-tenant ERP from the outside. It fixes bugs, adds behaviour, deletes dead code, refactors, answers questions about the codebase and commits reviewed changes. The ERP is one git repository with two components: a **Ruby on Rails 8.1 API** (Minitest) in `api/` and a **React 19 + Vite + TypeScript frontend** (vitest) in `frontend/`.
 
 It is a harness, not a chat wrapper, and it has two engines. The default, `steps`, classifies each instruction into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step the model works on ends only when it calls `finish_step` and the harness accepts the evidence. A build is then judged mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. The other engine, `skill`, runs the jerabot skill on the instruction: it is the reference the step engine is tuned against, and runs only when asked for ([Engines](#engines)). With either engine, every run is traced to [Arize Phoenix](https://phoenix.arize.com/) and recorded as an episode.
 
@@ -192,7 +192,7 @@ agentic_os_harness/
     ruby.py            the Rails adapter: run_tests (Minitest), run_rubocop, self_check, run_runner, graph extractor, parse gate
     node.py            the Node adapter: run_vitest, run_tsc (errors in written files only), run_eslint, graph extractor, parse gate
     command.py         the adapter a profile describes by itself: checks as commands, read by regex or exit code
-    git.py             git_status / git_diff / git_commit across the two repositories
+    git.py             git_status / git_diff / git_commit / gh_pr_create, per repository under the root (the ERP is one)
   graph/
     build.py           builds the networkx code graph from the extractors; incremental refresh; impact()
     local.py           graph_query, graph_impact, graph_schema, graph_permissions, context_at
@@ -367,8 +367,8 @@ uv run python -m agentic_os_harness.research.index
 | kind | source |
 |---|---|
 | `comment` | contiguous comment blocks in `api/app`, `api/lib` (Ruby) and `frontend/src` (TS), each with the code line it explains |
-| `project_doc` | `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursor/rules/*.mdc` and `docs/**/*.md` of both repos, plus selected frontend docs |
-| `commit` | `git log` of both repositories |
+| `project_doc` | `AGENTS.md`, `CLAUDE.md`, `README.md`, `.cursor/rules/*.mdc` and `docs/**/*.md` of the ERP, plus selected frontend docs |
+| `commit` | `git log` of the ERP |
 | `book` | PDFs in `corpus/` |
 | `guide` | every `.md`/`.rdoc` under `corpus/`, one chunk per heading |
 | `rails_source` | why-comments in the Rails gems' `lib/` at the bundled version (`bundle list --paths`) |
@@ -421,7 +421,7 @@ The exit code is `0` when the result is `success`, `planned` or `paused`, and `1
 
 `AGENT_ENGINE=skill` runs the jerabot skill itself, as the reference to tune the step engine against. It makes the call the bench made for its jerabot arm (`claude -p "/jerabot <instruction>" --model $AGENT_MODEL --effort $AGENT_EFFORT --output-format stream-json --verbose --dangerously-skip-permissions`) from a clean login shell in `ERP_ROOT`. A plan, meaning a turn that wrote nothing and ends with a `Rollback:` line, waits for the user's word. `ok` sends `OK` to the same session (`--resume <session>`), and other words go to it as they are. The answer prints exactly as the skill wrote it.
 
-The episode records the files git sees changed by each turn, plus the tokens, cost and time of every turn. None of the step engine's machinery applies here: families, gates, review, graph seeding, lessons and the postmortem. The step engine matched the skill on 7 of the 30 cases of the 2026-12-02 bench.
+The episode records the files git sees changed by each turn, plus the tokens, cost and time of every turn. None of the step engine's machinery applies here: families, gates, review, graph seeding, lessons and the postmortem. How the two are compared is in [Tuning against jerabot](#tuning-against-jerabot).
 
 ### Approval
 
@@ -458,7 +458,7 @@ uv run agentic-os-harness
 ```text
 agentic-os-harness REPL - /diff /reset /quit
 agentic-os-harness> Question: where is the CFDI stamped?
-agentic-os-harness> /diff      # git status of both repos
+agentic-os-harness> /diff      # git status of the ERP
 agentic-os-harness> /reset     # new Engine and a new Phoenix session
 agentic-os-harness> /quit
 ```
@@ -478,7 +478,7 @@ Steps 1 to 3 are `Engine._open` (`engine/loop.py`), 4 to 7 are `Engine._advance`
 1. **Start-up, in parallel** (`_classify`). Fetch the `system` prompt, warm the Claude CLI session, recall lessons, bring the graph up to date, classify the instruction and, for a fresh task, read what it asks (`understand`: its verb, its negations, its scope and each separate ask). All of it overlaps the classifier, which waits about 3 s on a process of its own.
 2. **Plan** (`_plan`; on `--resume`, `engine/resume.py`). Build the family's step list. If the classifier reply cannot be parsed, the family defaults to `bug`. On `--resume`, finished steps are restored. For a family that writes, a background thread measures the frontend's tsc errors (the baseline the `gates` step compares against) while the model works.
 3. **Guidance** (`_guide`, `engine/seeding.py`). The family prompt, plus up to three recalled lessons. For `question` runs, files named in a lesson are read up front and injected before the first reply.
-4. **Harness-run steps (`_run_auto`, by the `AUTO` table; `engine/reproduce.py`, `gatestep.py`, `commit.py`, `report.py`).** `reproduce`, `gates`, `report`, `review`, `commit` and `branch` are not chats. `reproduce` (bug, refactor) runs `run_tests` and `run_vitest`, puts their output in the transcript as tool results and their `SUMMARY` lines (plus the first failure) in the step's evidence. Neither runner starting ends the run with `test runner could not start`. When a bug's instruction names no failure, both suites run behind the plan instead of in front of it, and one that comes back red before the plan closes reopens it.
+4. **Harness-run steps (`_run_auto`, by the `AUTO` table except `reproduce`, which it runs itself; `engine/reproduce.py`, `gatestep.py`, `commit.py`, `report.py`).** `reproduce`, `gates`, `report`, `review`, `commit` and `branch` are not chats. `reproduce` (bug, refactor) runs `run_tests` and `run_vitest`, puts their output in the transcript as tool results and their `SUMMARY` lines (plus the first failure) in the step's evidence. Neither runner starting ends the run with `test runner could not start`. When a bug's instruction names no failure, both suites run behind the plan instead of in front of it, and one that comes back red before the plan closes reopens it.
 5. **Step loop (`_run_step`, `engine/rounds.py`).** Each round:
    - checks the budget (rounds, wall-clock, idle rounds);
    - sends the system prompt, the guidance (sent once per run), a *plan state* block (all steps with status, current goal, evidence from the last finished step, and the reading of the instruction while the plan is written; sent when it changes), a hypothesis line from the second replan on, a `Round N of M` counter and the compacted history;
@@ -547,7 +547,7 @@ Each tool lists the steps it is registered for (`tools/registry.py` and the adap
 | `graph_hubs(limit?)` | locate, diagnose, impact (not offered today) | Top nodes by PageRank + betweenness, with `file:line` |
 | `search_corpus(question, kinds?, k?)` | locate, diagnose, fix | One pgvector hop, no LLM: the nearest why-comments, docs, commits, guides, gem READMEs, Rails source comments or lessons, with scores |
 | `research(question)` | locate, diagnose, fix (not offered today) | The research agent (below); English or Spanish |
-| `git_status()` | review | `status --short` + `diff --stat` of both repos, paths prefixed |
+| `git_status()` | review | `status --short` + `diff --stat` of the ERP, paths from its root |
 | `git_diff(path)` | review | Diff against HEAD; a new file is shown whole |
 | `git_commit(message, paths)` | commit | `git add` + `git commit` on exactly the named files in **one** repository; never pushes |
 | `gh_pr_create(title, body, repo?)` | publish | `git push -u origin <branch>` of the branch the harness created, then `gh pr create` against the branch it came from; the URL is the result. Refuses on the base branch, without `origin`, or when the base is not on it |
@@ -815,6 +815,33 @@ Results go to a Phoenix **experiment** named `<split>:<backend>:<model>:<effort>
 **Judge** (`evals/judge.py`): scores the diff on `root_cause` (40), `minimality` (25), `conventions` (20) and `tests` (15), each from 1 to 5. The flags `assertion_changed` and `stub_created` cap the score at 1; `behaviour_changed` caps it at 2. `facts()` labels each reference fact of a question. `evals/judge_cases/` holds 8 diffs and 6 answers labelled by hand; `python -m evals.judge` prints where the judge agrees with them.
 
 The process prints a per-task `n/k pass` summary, with `FLAKY` or `FAIL` where they apply, and exits non-zero unless every row passed.
+
+### Tuning against jerabot
+
+The goal is that the step engine gets the same result as the jerabot skill, or a better one, by itself. The bench that measures it is not in this repository: it is `~/projects/erp-bench-tuning` (`bench.sh`, `score.py` and the 30 ERP cases of `cases.tsv`). Each case runs on its own copy of the ERP, every arm gets the same two words (the case, then `OK`), and a blind judge compares the answers and the diffs.
+
+| Arm | What runs |
+|---|---|
+| `jerabot` | the skill, called directly: the reference |
+| `jerabot2` | the skill again: how far it drifts from itself |
+| `harness` | this harness with its default engine, `steps` |
+
+```sh
+cd ~/projects/erp-bench-tuning
+PASS=<dir> zsh bench.sh 8 14 15 18 29           # the three arms, into <dir>/case<N>/
+ITER=6 ARMS=harness zsh bench.sh 8 14 15 18 29  # only the harness, against the saved reference, into iter6/
+ITER=6 python3 score.py                         # tokens, time, cost and verdicts of that iteration
+```
+
+Without `PASS` or `ITER`, `bench.sh` deletes `case<N>/`, the saved reference, and runs it again.
+
+| Measured | Same result as the skill |
+|---|---|
+| Step engine, first pass | 7 of 30 |
+| Step engine after five tuning iterations, pilot cases 8, 14, 15, 18 and 29 only | 3 of 5 |
+| The skill against itself | 9 of 20 |
+
+The tuned step engine has not been measured on the 30 cases. The skill's arms run on `claude-opus-5-5`, pinned in `bench.sh`; the harness takes `AGENT_MODEL` from `.env`.
 
 ### Annotating hand-launched runs
 
