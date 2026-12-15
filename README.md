@@ -2,7 +2,7 @@
 
 An autonomous coding agent that develops a multi-tenant ERP from the outside. It fixes bugs, adds behaviour, deletes dead code, refactors, answers questions about the codebase and commits reviewed changes. It works across two sibling repositories: a **Ruby on Rails 8.1 API** (Minitest) and a **React 19 + Vite + TypeScript frontend** (vitest).
 
-It is a harness, not a chat wrapper. Each instruction is classified into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step ends only when the model calls `finish_step` and the harness accepts the evidence. Acceptance is decided mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. Every run is traced to [Arize Phoenix](https://phoenix.arize.com/), recorded as an episode and distilled into a lesson that later runs can recall.
+It is a harness, not a chat wrapper, and it has two engines. The default, `skill`, runs the jerabot skill on the instruction and records what it did ([Engines](#engines)). The other, `steps`, classifies each instruction into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step the model works on ends only when it calls `finish_step` and the harness accepts the evidence. A build is then judged mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. With either engine, every run is traced to [Arize Phoenix](https://phoenix.arize.com/) and recorded as an episode.
 
 ---
 
@@ -48,15 +48,15 @@ Question: how does TenantScoped restrict a model's queries to the current organi
 Commit: record the changes in the working tree.
 ```
 
-the harness:
+the default engine hands the instruction to the jerabot skill and records the outcome. The step engine (`AGENT_ENGINE=steps`) does this:
 
 1. **Classifies** the instruction into one of six families: `bug`, `add`, `delete`, `refactor`, `question`, `commit`.
-2. **Builds a plan** from the family's template, for example `reproduce → diagnose → fix → verify` for a bug.
+2. **Builds a plan** from the family's template, for example `reproduce → diagnose → fix → gates → report` for a bug.
 3. **Recalls lessons** from earlier, similar episodes out of a pgvector store.
 4. **Runs each step** as a loop of LLM rounds. Each round may make several independent tool calls. The model sees only the current step's tools.
-5. **Gates every `finish_step`**. For example, `verify` is refused until the whole suite is green after the last write and rubocop, `self_check` and the diff review are clean. On the frontend the equivalents are vitest, `tsc` and `eslint`.
-6. **Replans** a red `verify` back to `fix`, at most twice.
-7. **Records the episode** to `var/episodes/episodes.jsonl`, writes a three-line postmortem lesson into semantic memory and annotates the Phoenix trace.
+5. **Gates every `finish_step`**, and once the build closes runs the `gates` step itself: the whole suite green after the last write, and rubocop, `self_check` and the diff review clean. On the frontend the equivalents are vitest, `tsc` and `eslint`.
+6. **Replans** a red `gates` step back to `fix`, at most four times.
+7. **Records the episode** to `var/episodes/episodes.jsonl`. A run that did not succeed also gets a three-line postmortem lesson, written into semantic memory and annotated on the Phoenix trace.
 
 The ERP itself is a multi-tenant system covering inventory/WMS, point of sale, CFDI invoicing, accounting and service orders. It is **not** part of this repository. The harness points at it through `ERP_ROOT`.
 
@@ -66,31 +66,42 @@ The ERP itself is a multi-tenant system covering inventory/WMS, point of sale, C
 
 ```mermaid
 flowchart TD
-    CLI["cli.py<br/>one-shot · REPL · --resume"] --> Engine
+    CLI["cli.py<br/>one-shot · REPL · --resume"] -- "default" --> Skill["engine/skill.py: SkillEngine<br/>claude -p /jerabot"]
+    CLI -- "AGENT_ENGINE=steps, and the REPL" --> Engine
+    CLI --> Render["render.py<br/>the printed answer"]
 
-    subgraph Engine["engine/ — Engine (loop.py) and the mixins it is made of"]
-        Classify["planner.classify<br/>(light model)"] --> Plan["planner.build_plan<br/>family template"]
-        Plan --> Step["rounds.py: _run_step<br/>rounds of tool calls"]
-        Step --> Gate["gates.py: _accept_finish<br/>FINISH_GATES, then gatestep.py"]
-        Gate -- "verify red" --> Replan["replan.replan<br/>back to fix (≤2)"]
-        Replan --> Step
-        Gate -- done --> Episode["episode.py: _episode → postmortem"]
+    subgraph Engine["engine/ — Engine (loop.py), one class made of mixins"]
+        Open["loop.py: _open<br/>classify · plan · resume.py · seeding.py"] --> Advance["loop.py: _advance<br/>the plan, one step at a time"]
+        Advance -- "a model's step" --> Step["rounds.py: _run_step<br/>rounds of tool calls"]
+        Advance -- "a harness step (AUTO)" --> Auto["reproduce.py · gatestep.py<br/>commit.py · report.py"]
+        Step --> Gate["gates.py: _accept_finish<br/>FINISH_GATES, in order"]
+        Gate -- refused --> Step
+        Step --> Track["tracking.py: _track<br/>BudgetTracker (budget.py, state.py)"]
+        Auto --> Track
+        Advance -- "a step failed" --> Replan["replan.replan<br/>back to fix (≤4)"]
+        Replan --> Advance
+        Advance -- "the run ends" --> Episode["episode.py: _episode → postmortem"]
     end
 
     Step --> Registry["tools/registry.py<br/>step-scoped tool specs"]
+    Auto --> Registry
     Registry --> Files["tools/files.py<br/>read · edit · write · delete · search"]
     Registry --> Ruby["tools/ruby.py<br/>run_tests · rubocop · self_check"]
     Registry --> Node["tools/node.py<br/>vitest · tsc · eslint"]
     Registry --> Git["tools/git.py<br/>status · diff · commit"]
     Registry --> Graph["graph/<br/>query · impact · schema · permissions · overview · hubs"]
-    Registry --> Research["research/agent.py<br/>plan → search → critic → write → check"]
+    Registry --> Research["research/agent.py<br/>search → critic → plan → write → check"]
 
     Research --> Index[("pgvector<br/>chunks table")]
     Episode --> Semantic["memory/semantic.py<br/>lessons"] --> Index
     Episode --> Episodic[("var/episodes/<br/>episodes.jsonl")]
-    Classify -. recall .-> Semantic
+    Open -. recall .-> Semantic
+
+    Skill --> Episodic
+    Skill --> ERP
 
     Engine -. spans .-> Phoenix[("Arize Phoenix<br/>traces · prompts · experiments")]
+    Skill -. spans .-> Phoenix
     Prompts["prompts.py"] -. fetch .-> Phoenix
 
     Files --> ERP[("ERP_ROOT<br/>api/ (Rails) · frontend/ (React)")]
@@ -107,6 +118,41 @@ Key design points:
 - **`erp/` is one git repository** (since 2026-11-07; before it `api/` and `frontend/` were sibling repositories, and `layout.repos` still serves that layout: a prefix per repository, `""` for the root). One commit touches exactly one repository.
 - **The graph tracks the tree during a run.** Every successful write to a graphed file triggers an incremental refresh of `var/graph.json`, so `delete_file`, `graph_impact` and research see the code as the run left it.
 
+### How the engine is put together
+
+The skill engine is one module, `engine/skill.py`. The rest of this section is about the step engine: `Engine` (`engine/loop.py`) is one class assembled from mixins, one per reason to change. `loop.py` itself only carries a run across its steps: `_open` (family, plan, what a resumed episode hands over, guidance), then `_advance` for each step and `_after_done` / `_after_failed` for what follows it.
+
+| Part | Module | What changes there |
+|---|---|---|
+| `Rounds` | `engine/rounds.py` | one step's rounds: what the model is told, the calls its reply makes, how each is answered |
+| `FinishGates` | `engine/gates.py` | what `finish_step` must pass, and what the suites, the linters and the review decide |
+| `Tracking` | `engine/tracking.py` | what a tool result changes in the tracker, the graph and the commit index |
+| `Seeding` | `engine/seeding.py` | what the harness reads for the model before it asks |
+| `Reproduce` | `engine/reproduce.py` | the suites, run in front of a plan or behind it |
+| `GateStep` | `engine/gatestep.py` | the gates step, the proof, the early checks of a finished build |
+| `CommitSteps` | `engine/commit.py` | the commit family: review, grouping, commits, branch |
+| `Report` | `engine/report.py` | the build's report, composed by the harness |
+| `Episodes` | `engine/episode.py` | the episode record, the postmortem, the wait for approval |
+
+The parts share the engine's `llm`, `light` and `on_event`, and stay methods of one class because the tests call them on the engine directly. What needs no engine is plain functions: `engine/calls.py` (the calls a model writes as text), `engine/resume.py` (the four ways a run continues a recorded episode) and `engine/proof.py` (whether a test fails without each change). `engine/baseline.py` holds what the tree carried before the run wrote.
+
+A run's state is three objects. `Run` (`engine/loop.py`) is what one run carries from step to step, and the episode is written from it whichever way the run ends. `StepState` (`engine/rounds.py`) is what the rounds of one step share. `BudgetTracker` (`engine/budget.py`) is everything the gates and the tracking read, composed of six parts in `engine/state.py` (`Progress`, `Reading`, `Refusals`, `Writes`, `Checks`, `Commits`) under flat attribute names.
+
+**Tables, not `if` chains.** What varies by name is a table, so adding a case is a method and a line:
+
+| To add | Write | Register it in |
+|---|---|---|
+| a step the harness runs with no chat | a method on one of the parts | `AUTO` in `engine/loop.py`; `AUTO_STEPS` and the family's template in `engine/planner.py` |
+| a `finish_step` gate | a `FinishGates` method that takes the `Finish` and answers `True` or the refusal | `FINISH_GATES` in `engine/gates.py`, at the place its refusal has among the others (the first refusal is the one the model hears); its wording needs a label in `evals/labels.py` |
+| what a core tool's result changes | a `_track_…` method on `Tracking` | `TRACKED` in `engine/tracking.py`. A check needs nothing: it is tracked by its role (`CHECKED`) |
+| a field of the tracker | the field, with its why | the part of `engine/state.py` it belongs to |
+
+**What the tooling holds in place:**
+
+- **Imports point down.** `tests/test_layers.py` fails when anything but `cli.py` imports `engine.loop`, when a package below the engine (`tools/`, `graph/`, `memory/`, `research/`, `reflect/`) imports any engine module other than `engine.backends`, or when anything imports `cli` outside a `__main__` block. `cli.py` and `render.py` sit above the engine.
+- **A complexity ratchet.** ruff's `C901` is on for the package at McCabe 15 (`pyproject.toml`). It came in at 49 and is never raised: a function that passes it is split by what it decides.
+- **`loop.py` keeps its exports.** The backends, the gates, the tracking and the call parsing all lived in `loop.py` once, and the tests and the evals still import them from there; what moves out is re-exported.
+
 ---
 
 ## Repository layout
@@ -119,7 +165,8 @@ agentic_os_harness/
   prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
   telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
   engine/
-    loop.py            Engine: a run across its steps (open, advance, what follows a step that closed or failed)
+    skill.py           SkillEngine: the default engine, a run of the jerabot skill through `claude -p`
+    loop.py            Engine, the step engine: a run across its steps (open, advance, what follows a step that closed or failed)
     rounds.py          Rounds: one step's rounds (what the model is told, its calls, how each is answered)
     calls.py           the tool calls a model writes as text, read back as calls
     resume.py          how a run continues a recorded episode: the four --resume modes
@@ -135,7 +182,9 @@ agentic_os_harness/
     planner.py         families, step templates, classify (declared "Family:" prefix or LLM)
     budget.py          BudgetTracker: the budget's arithmetic and the events that count as progress
     state.py           the tracker's state in six parts: progress, reading, refusals, writes, checks, commits
-    replan.py          red verify → back to fix, at most twice
+    baseline.py        Baselines: type errors, lint offences and red tests the tree carried before the run
+    proof.py           puts each written file back and checks that a test fails without it
+    replan.py          red gates → back to fix, at most four times
   tools/
     registry.py        core tool specs + each adapter's + the profile's wording; dispatch with tool spans
     files.py           read/edit/write with Prism and TypeScript parse gates, delete_file, remove_method, search
@@ -171,9 +220,10 @@ extract/
   remove_method.rb     line range of one method, with its leading comments
   ts_dump.mjs          TypeScript AST → files, symbols, imports, calls, JSX tags
   ts_parse.cjs         syntax gate for .ts/.tsx writes, using the frontend's own typescript
+  ts_emit.cjs          a TypeScript file without types or comments: how proof.py tells a change that can run
 evals/
   run.py               benchmark runner: eval worktree at BASE_SHA, memory off, Phoenix experiment per split
-  tasks/*.toml         24 benchmark tasks: 16 dev, 8 holdout
+  tasks/*.toml         26 benchmark tasks: 18 dev, 8 holdout
   accept/<task>/       hidden tests, planted after the run and before the suite
   solutions/<task>.patch  reference change of each task without a mutation
   validate.py          proves every task valid with no LLM (null agent red, reference green, cited lines hold)
@@ -190,9 +240,13 @@ profiles/
 seed_prompts.py        source text of every prompt; pushes them to Phoenix
 scripts/
   collect_gem_docs.sh  copies the ERP's gem READMEs into corpus/ (see Known gaps)
+  bench.sh             one scored run of the bench task on an ERP worktree: plan, approval, build, commits
+  score_run.py         speed, cost and quality grades of one bench run
+  score_experiment.py  the same three grades for an eval experiment
 tests/
+  conftest.py          pins the ERP profile, turns tracing off, skips the machine-bound tests under CI
   helpers.py           what the tests share: fake roots, suites and engines, plans and outputs recorded from real runs
-  test_<area>.py       362 tests by area (backends, cli, engine runs, gates, graph, planner, tools, tracking, ...)
+  test_<area>.py       390 tests by area (backends, cli, engine runs, gates, graph, planner, tools, tracking, ...)
   test_layers.py       the direction the imports keep: nothing below the engine imports it
   test_core.py         the tools' tests; run as a script it still runs every check without pytest
 corpus/                (gitignored) Rails guides, Ruby docs, gem READMEs, books (PDF)
@@ -209,12 +263,12 @@ var/                   (gitignored) graph, records, community reports, episodes,
 | **Ruby with Prism** (`ruby -rprism` must load) | parse gates, graph extractors, `self_check`, `remove_method`. `ruby_bin()` looks on `PATH`, then `/usr/local/bin` and `/opt/homebrew/bin`, and skips macOS's system Ruby 2.6. |
 | **Node.js** with the frontend's `node_modules` installed | `ts_dump.mjs`, `ts_parse.cjs`, vitest, tsc, eslint. Without `frontend/node_modules/typescript`, the graph covers the API only and TS writes skip the parse gate. |
 | **PostgreSQL + pgvector** | the `chunks` table behind research and semantic memory |
-| **Arize Phoenix** server | traces, prompt storage (required: every run starts by fetching prompts) and eval experiments |
-| An LLM: the **`claude` CLI** (Claude Code) or any **OpenAI-compatible** `/chat/completions` endpoint | the model |
+| **Arize Phoenix** server | traces, prompt storage and eval experiments. Required by both engines: the preflight stops the run when the server does not answer |
+| The **`claude` CLI** (Claude Code) | the default engine, and the step engine's `claude-cli` backend. The preflight requires it in every one-shot run. The step engine can take its model from any **OpenAI-compatible** `/chat/completions` endpoint instead (`AGENT_BACKEND=api`) |
 | The **ERP checkout**: `ERP_ROOT/api` (Rails, `bin/rails`, `bin/rubocop`) and `ERP_ROOT/frontend` | the code under work |
 | `git`, `grep`, `ps`, `pgrep`, `psql` | tools and eval preflight |
 
-Python dependencies (from `pyproject.toml`): `arize-phoenix-client`, `arize-phoenix-otel`, `ddgs`, `fastembed`, `httpx`, `networkx`, `pgvector`, `psycopg[binary]`, `pypdf`, `scipy`, `watchdog`. Dev: `ruff`.
+Python dependencies (from `pyproject.toml`): `arize-phoenix-client`, `arize-phoenix-otel`, `ddgs`, `fastembed`, `httpx`, `networkx`, `pgvector`, `psycopg[binary]`, `pypdf`, `scipy`, `watchdog`. Dev: `pytest`, `ruff`.
 
 ---
 
@@ -237,16 +291,16 @@ ERP_ROOT=/path/to/erp                      # contains api/ and frontend/
 AGENT_BACKEND=claude-cli                   # or "api" for an OpenAI-compatible endpoint
 AGENT_MODEL=opus                           # model alias passed to the backend
 AGENT_EFFORT=high                          # claude-cli only
-AGENT_MODEL_LIGHT=sonnet                   # classify + postmortem; always run at effort "high"
+AGENT_MODEL_LIGHT=sonnet                   # the step engine's short calls; always at effort "low"
 PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
 AGENT_VECTOR_DB=dbname=agentic_os_harness  # psycopg DSN
-AGENT_BASELINE_RUNS=54                     # Rails suite run count verify must reach
-AGENT_FRONTEND_BASELINE_RUNS=7             # vitest test count verify must reach
+AGENT_BASELINE_RUNS=54                     # Rails suite run count the gates must reach
+AGENT_FRONTEND_BASELINE_RUNS=7             # vitest test count the gates must reach
 ```
 
 For `AGENT_BACKEND=api`, also set `AGENT_API_BASE` (e.g. `https://host/v1`) and `AGENT_API_KEY`. See the [configuration reference](#configuration-reference) for every variable.
 
-> **Set the baselines to your ERP's current numbers.** Verify refuses a green suite with fewer runs than `AGENT_BASELINE_RUNS`, or baseline + 1 for an `add`, which must contribute a new test. The code defaults (`627` for Rails, `0` for vitest) almost certainly do not match your checkout.
+> **Set the baselines to your ERP's current numbers.** The `gates` step refuses a green suite with fewer runs than `AGENT_BASELINE_RUNS`, or baseline + 1 for an `add`, which must contribute a new test. The code defaults (`627` for Rails, `0` for vitest) almost certainly do not match your checkout.
 
 ### 3. Start Phoenix and seed the prompts
 
@@ -257,7 +311,7 @@ uv run python seed_prompts.py                 # all prompts
 uv run python seed_prompts.py family-bug judge # only the named ones
 ```
 
-Each run creates a new version of `erp-<name>` and tags it `production`. **Without this step every run fails in `classify`**, because the harness has no instructions. The prompts are: `classify`, `system`, `family-{bug,add,delete,refactor,question,commit}`, `postmortem`, `judge`, `review`, `research-{plan,critic,write,check}`, `graph-report` and `graph-overview`.
+Each run creates a new version of `erp-<name>` and tags it `production`. **Without this step every run of the step engine fails in `classify`**, because the harness has no instructions. The prompts are: `classify`, `understand`, `system`, `build`, `family-{bug,add,delete,refactor,question,commit}`, `commit-groups`, `postmortem`, `judge`, `judge-answer`, `review`, `research-{plan,critic,write,check}`, `graph-report` and `graph-overview`.
 
 ### 4. Create the vector database
 
@@ -291,7 +345,7 @@ This writes `var/graph.json`, `var/manifest.json` and `var/records.json`, then p
 uv run python -m agentic_os_harness.graph.globalsearch
 ```
 
-This makes one LLM call per Louvain community (about 47 for the ERP graph) and writes `var/communities.json`. `graph_overview` refuses to run until the file exists. The reports are built offline because building them inside a run would blow the round budget.
+This makes one LLM call per Louvain community (about 47 for the ERP graph) and writes `var/communities.json`. Run again, it rewrites only the communities whose members changed. `graph_overview` refuses to run until the file exists. The reports are built offline because building them inside a run would blow the round budget.
 
 ### 7. Fill the corpus and index it (for `research`)
 
@@ -340,7 +394,7 @@ This refreshes the graph whenever a `.rb`/`.ts`/`.tsx` file under `api/{app,lib,
 uv run agentic-os-harness "The test suite is failing. Find the bug and fix it at the root cause."
 ```
 
-Progress streams as `[kind] text` lines:
+Progress streams as `[kind] text` lines. With the step engine:
 
 ```text
 [plan] reproduce: Run the test suite and capture the failing output
@@ -349,7 +403,7 @@ Progress streams as `[kind] text` lines:
 [step] <- reproduce done
 ...
 [note] review: 0 findings
-[note] episode recorded, trace 4d2f9733571b...
+[note] answer ready, trace 4d2f9733571b...
 
 <the answer, in Markdown>
 
@@ -357,9 +411,31 @@ Progress streams as `[kind] text` lines:
 result: success (completed) after 14 rounds, 212.4s, tokens 96233 new + 316000 cached, out 9120, $1.21
 ```
 
-The exit code is `0` on `success` and `1` otherwise.
+The exit code is `0` when the result is `success`, `planned` or `paused`, and `1` otherwise.
 
-**Declaring the family.** An instruction that starts with `<family>:`, such as `Question: ...`, `Refactor: ...` or `Commit: ...`, skips the classifier call, which saves about 3 s.
+**Declaring the family** (step engine). An instruction that starts with `<family>:`, such as `Question: ...`, `Refactor: ...` or `Commit: ...`, skips the classifier call, which saves about 3 s.
+
+### Engines
+
+`AGENT_ENGINE=skill`, the default since 2026-12-02, runs the jerabot skill itself. It makes the call the bench made for its jerabot arm (`claude -p "/jerabot <instruction>" --model $AGENT_MODEL --effort $AGENT_EFFORT --output-format stream-json --verbose --dangerously-skip-permissions`) from a clean login shell in `ERP_ROOT`. A plan, meaning a turn that wrote nothing and ends with a `Rollback:` line, waits for the user's word. `ok` sends `OK` to the same session (`--resume <session>`), and other words go to it as they are. The answer prints exactly as the skill wrote it.
+
+The episode records the files git sees changed by each turn, plus the tokens, cost and time of every turn. None of the step engine's machinery applies here: families, gates, review, graph seeding, lessons and the postmortem. The step engine matched the skill on 7 of 30 bench cases. `AGENT_ENGINE=steps` keeps it, and the evals still run on it. So does the REPL, whatever `AGENT_ENGINE` says.
+
+### Approval
+
+With either engine, a run that reaches a plan prints it and waits for your word. The process stays alive and reads it from `var/approvals/<first 8 characters of the trace id>`:
+
+```sh
+echo ok > var/approvals/4d2f9733
+```
+
+| You write | What happens |
+|---|---|
+| `ok`, `yes`, `sí`, `dale`, `adelante`, ... or an empty file | the build goes on in the same process |
+| `no`, `cancel`, `stop`, `para`, ... | the run ends as `planned` |
+| anything else | it is taken as a revision of the plan, which is printed again |
+
+After `AGENT_APPROVAL_WAIT` seconds (3600) with no word, the run ends as `planned`. `--no-wait` ends it right after the plan. In both cases `--resume <trace>` builds on. `--yes` builds without stopping.
 
 ### Resume
 
@@ -367,7 +443,7 @@ The exit code is `0` on `success` and `1` otherwise.
 uv run agentic-os-harness --resume 4d2f97
 ```
 
-`--resume` loads the latest episode whose trace id starts with the prefix and re-runs its instruction. It reuses the recorded family, if one was classified. Steps already `done` keep their evidence, and the run starts at the first unfinished step. It is also the approval: a family that writes (`bug`, `add`, `refactor`, `delete`) stops after its plan step with `result: planned (awaiting approval)` and nothing written; `--resume <trace>` builds on from `fix`/`delete`, with the plan as the evidence it starts from. A resume of the same instruction continues the recorded episode: its `run` span is parented on the recorded one (`span_id`), so plan and build are one trace in Phoenix and one trace id in the log, and its episode and `result:` line add the earlier rounds, duration, tokens, cost and files read to its own. `--yes` on the first launch skips the pause (the REPL and the evals never pause).
+`--resume` loads the latest episode whose trace id starts with the prefix and re-runs its instruction. It reuses the recorded family, if one was classified. Steps already `done` keep their evidence, and the run starts at the first unfinished step. It is also an [approval](#approval): for a run that ended with `result: planned (awaiting approval)`, `--resume <trace>` builds on from `fix`/`delete`, with the plan as the evidence it starts from, and `--resume <trace> <other words>` revises the plan. A `paused` run continues where it stopped. A resume of the same instruction continues the recorded episode: its `run` span is parented on the recorded one (`span_id`), so plan and build are one trace in Phoenix and one trace id in the log, and its episode and `result:` line add the earlier rounds, duration, tokens, cost and files read to its own. `--yes` on the first launch skips the pause (the REPL and the evals never pause).
 
 A finished build ends its report with `**Next:** commits on the current branch → --resume <trace> commits · pull request → --resume <trace> pr`: nothing is in git yet. `--resume <trace> commits` runs the `commit` family over the files the build wrote (the rest of the tree is the user's and stays out), one commit per logical unit; `--resume <trace> pr` first creates `agent/<instruction-slug>-<trace>` from the current branch, commits there, pushes that branch and opens a pull request against the branch it came from with `gh`, whose body teaches the problem, the goal and the changes. Both stay on the build's trace. `PR: <words>` on a fresh launch does the same over the whole working tree. The pull request needs `origin` and the base branch already on it (`git push -u origin master` once); the tool says so when either is missing.
 
@@ -385,31 +461,35 @@ agentic-os-harness> /reset     # new Engine and a new Phoenix session
 agentic-os-harness> /quit
 ```
 
-All episodes of one REPL session share a Phoenix session id.
+The REPL always runs the step engine and never stops for approval. All episodes of one session share a Phoenix session id.
 
-> **Note:** the engine edits the ERP working tree in place. `commit` is the only family that runs `git commit`, and it stages only the files it names; its `publish` step is the only thing that pushes, and it pushes only the branch the harness created, never the one it came from.
+> **Note:** both engines edit the ERP working tree in place. The skill engine runs Claude Code with `--dangerously-skip-permissions`, so only the skill's own rules hold it back. In the step engine, `commit` is the only family that runs `git commit`, and it stages only the files it names; its `publish` step is the only thing that pushes, and it pushes only the branch the harness created, never the one it came from.
 
 ---
 
 ## How a run works
 
-1. **Start-up, in parallel.** Fetch the `system` prompt, warm the Claude CLI session, recall lessons for the instruction and classify it. Recall and the warm-up overlap the classifier, which waits about 3 s on a process of its own.
-2. **Plan.** Build the family's step list. If the classifier reply cannot be parsed, the family defaults to `bug`. On `--resume`, finished steps are restored. For a family that writes, a background thread measures the frontend's tsc errors (the baseline the `verify` gate compares against) while the model works.
-3. **Guidance.** The family prompt, plus up to three recalled lessons. For `question` runs, files named in a lesson are read up front and injected before the first reply.
-4. **Harness-run steps (`_run_auto`).** `reproduce` (bug, refactor) is not a chat: the harness runs `run_tests` and `run_vitest` itself, puts their output in the transcript as tool results and their `SUMMARY` lines (plus the first failure) in the step's evidence. Neither runner starting ends the run with `test runner could not start`.
-5. **Step loop (`_run_step`).** Each round:
+From here to [Reflection](#reflection), everything describes the step engine (`AGENT_ENGINE=steps`, the REPL and the evals).
+
+Steps 1 to 3 are `Engine._open` (`engine/loop.py`), 4 to 7 are `Engine._advance` and what it calls, 8 is `engine/episode.py`.
+
+1. **Start-up, in parallel** (`_classify`). Fetch the `system` prompt, warm the Claude CLI session, recall lessons, bring the graph up to date, classify the instruction and, for a fresh task, read what it asks (`understand`: its verb, its negations, its scope and each separate ask). All of it overlaps the classifier, which waits about 3 s on a process of its own.
+2. **Plan** (`_plan`; on `--resume`, `engine/resume.py`). Build the family's step list. If the classifier reply cannot be parsed, the family defaults to `bug`. On `--resume`, finished steps are restored. For a family that writes, a background thread measures the frontend's tsc errors (the baseline the `gates` step compares against) while the model works.
+3. **Guidance** (`_guide`, `engine/seeding.py`). The family prompt, plus up to three recalled lessons. For `question` runs, files named in a lesson are read up front and injected before the first reply.
+4. **Harness-run steps (`_run_auto`, by the `AUTO` table; `engine/reproduce.py`, `gatestep.py`, `commit.py`, `report.py`).** `reproduce`, `gates`, `report`, `review`, `commit` and `branch` are not chats. `reproduce` (bug, refactor) runs `run_tests` and `run_vitest`, puts their output in the transcript as tool results and their `SUMMARY` lines (plus the first failure) in the step's evidence. Neither runner starting ends the run with `test runner could not start`. When a bug's instruction names no failure, both suites run behind the plan instead of in front of it, and one that comes back red before the plan closes reopens it.
+5. **Step loop (`_run_step`, `engine/rounds.py`).** Each round:
    - checks the budget (rounds, wall-clock, idle rounds);
-   - sends the system prompt, the guidance (sent once per run), a *plan state* block (all steps with status, current goal, evidence from the last finished step, and a hypothesis line after two red verifies; sent when it changes), a `Round N of M` counter and the compacted history;
+   - sends the system prompt, the guidance (sent once per run), a *plan state* block (all steps with status, current goal, evidence from the last finished step, and the reading of the instruction while the plan is written; sent when it changes), a hypothesis line from the second replan on, a `Round N of M` counter and the compacted history;
    - offers only the current step's tools plus `finish_step`;
    - parses tool calls, either structured `tool_calls`, `<function=NAME{json}></function>` text blocks, or the model's own `<invoke name="NAME"><parameter name="k">v</parameter></invoke>` tags (values typed by the tool's schema), and executes all of them;
-   - before the first `edit_file` of a Ruby file, runs rubocop on it to record the offences it already carries;
+   - gives the plan of a `bug` or an `add` 10 rounds of research, after which only `finish_step` is offered, unless the instruction asks for all of something;
    - nudges the model when it made no call, with a specific nudge when it wrote a `<function=` block whose JSON was malformed.
-6. **Step outcome.** The step ends as `done` (finish accepted), `dependents found` (confirm with graph dependents), `verify red` (the suite went red after the last write), `finish rejected twice: …` (the same rejection twice in a row) or a budget reason. When the plan step of a writing family (`diagnose`, `locate` or `confirm`) is done and the run was launched without `--yes`, the run stops with `awaiting approval`: the plan is printed, nothing is written, `--resume <trace>` builds on.
-7. **Replan.** A red `verify` resets `fix` and `verify` to pending, writes the failure into `fix`'s evidence and jumps back, at most twice. Any other failure ends the run.
-8. **Episode.** The record holds the trace id, instruction, family, steps with evidence, result (`success`, `planned` or `stopped`), stop reason, rounds, duration, error, replans, unchecked files, review findings, hypothesis, recalled lesson sources, the files read and written, what each gate last said and the full message trace. Then:
-   - **postmortem** (light model): three lines, namely what worked, what failed and one repository convention quoted from its file;
+6. **Step outcome** (`_after_done`, `_after_failed`). The step ends as `done` (finish accepted), `dependents found` (confirm with graph dependents), `finish rejected twice: …` (the same rejection twice in a row), a budget reason or, for `gates`, the verdict that refused the build (`gates red`, `gates failed: …`, `review findings: …`). When the plan step of a writing family (`diagnose`, `locate` or `confirm`) is done and the run was launched without `--yes`, the plan is printed and the run waits for [approval](#approval). A bug's or an add's first build also closes by itself once every plan item is written and its new tests and checks are green.
+7. **Replan** (`engine/replan.py`). A `gates` step that refuses the build resets the build, `gates` and `report` to pending, hands the reason to `fix` and jumps back, at most four times. The run ends as `paused`, to be continued with `--resume`, when the gates still refuse after that, when a gate or the reviewer cannot run, or when the budget ends mid-build. Any other failure ends the run.
+8. **Episode** (`_episode`, `_close_episode`). The record holds the trace id, instruction, family, steps with evidence, result (`success`, `planned`, `paused` or `stopped`), stop reason, rounds, duration, error, replans, unchecked files, review findings, hypothesis, recalled lesson sources, the files read and written, what each gate last said and the full message trace. Then:
+   - **postmortem** (light model), only for a run that did not succeed, was not interrupted, is not waiting at its plan and is not a `commit`: three lines, namely what worked, what failed and one repository convention quoted from its file;
    - token and cost totals across both backends;
-   - an append to `episodes.jsonl`, a write of the lesson to semantic memory and a `lessons` annotation on the Phoenix run span.
+   - an append to `episodes.jsonl` and, when there is a lesson, a write to semantic memory and a `lessons` annotation on the Phoenix run span.
 
 Interrupts (Ctrl+C, SIGHUP, SIGTERM) still record the episode, with stop reason `interrupted` and no postmortem. Provider errors are recorded as `llm error`.
 
@@ -419,46 +499,52 @@ Interrupts (Ctrl+C, SIGHUP, SIGTERM) still record the episode, with stop reason 
 
 | Family | Steps | What makes it distinct |
 |---|---|---|
-| `bug` | `reproduce → diagnose → fix → verify` | `reproduce` is run by the harness (no chat). No new files; tests are read-only; `diagnose` names the files and the root cause in one step, runs `graph_impact` on what the fix touches, and its evidence is the **plan** the user approves. When no file the tools can write holds the cause (a stale build, the environment), `finish_step` with `no_change` ends the plan there as a success: `fix` and `verify` are skipped and nothing is written |
-| `add` | `locate → fix → verify` | `locate`'s evidence is the plan; verify needs baseline + 1 test runs (a new test) |
-| `refactor` | `reproduce → locate → fix → verify` | Green baseline by the harness first; tests are read-only; `locate` reads every caller `graph_impact` lists and its evidence is the plan |
-| `delete` | `impact → confirm → delete → verify` | Stops at `confirm` if `graph_impact` finds dependents; `confirm`'s evidence is the plan |
+| `bug` | `reproduce → diagnose → fix → gates → report` | `diagnose` names the files and the root cause in one step, runs `graph_impact` on what the fix touches, and its evidence is the **plan** the user approves. The fix may create files and edit existing tests; a weakened assertion is the review's to block. When no file the tools can write holds the cause (a stale build, the environment), `finish_step` with `no_change` ends the plan there as a success: the remaining steps are skipped and nothing is written |
+| `add` | `locate → fix → gates → report` | `locate`'s evidence is the plan; the gates need baseline + 1 test runs (a new test) |
+| `refactor` | `reproduce → locate → fix → gates → report` | Green baseline by the harness first; existing tests are read-only; `locate` reads every caller `graph_impact` lists and its evidence is the plan |
+| `delete` | `impact → confirm → delete → gates → report` | Stops at `confirm` if `graph_impact` finds dependents; `confirm`'s evidence is the plan |
 | `question` | `locate` | One step; the `finish_step` evidence *is* the answer: a Markdown explanation in the language of the question (a direct opening, one section per part, each fact citing `file:line`), printed as written with its cites linked. Files set aside go in `notes`, not in the answer |
-| `commit` | `review → commit`, or `review → branch → commit → publish` for a pull request | Must `git_status` and read or diff every file in scope (what a build wrote, else the whole status) before committing; one commit per logical unit, and `commit` does not close while a reviewed file is neither committed nor named `left out` in notes. `branch` is run by the harness; `publish` closes only with a PR URL per repository branched |
+| `commit` | `review → commit`, or `review → branch → commit → publish` for a pull request | The harness runs `review` (the status and the diff of every file in scope: what a build wrote, else every changed file), `branch` and `commit`: one call of the light model groups the files into logical units, each file in exactly one, and each unit is one `git_commit`. Only `publish` is a chat, and it closes only with a PR URL per repository branched |
 
-**The plan and the report.** In the four families that write, two evidences are read by a person and printed as the answer: the plan step's (`diagnose`, `locate`, `confirm`) and the last step's (`verify`, or the step that ends with `no_change`). Both have the shape of a jerabot plan, labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `Discarded:`. The gate refuses a plan or report out of shape once. `cli.render_answer` prints an `Evidence:` line it counts itself (files read and written, graph calls, what each gate said) above the model's text, and `**Files:**`, `**Rollback:**` (`git -C <repo> checkout -- …` of what was written), `**Verify:**` (the gate lines) and `**Unchecked:**` below it, one blank line between them. In that shape a fenced block of five lines comes first (`Goal:`, `Files:`, `Steps:`, `Rollback:`, `Verify:`), to be read alone before the detail. Then the model's labels print as headings with their fixed icon and a blank line around them (`## 🎯 Goal`, `## 🔁 Prior art`, `## 🪜 Steps` before the first numbered step, `## ✂️ Discarded`), each step is preceded by a blank line, and the footer lines carry 📁 ↩️ ✅ ⚠️, so the plan reads as sections instead of one block. The run stops after the plan (`result: planned (awaiting approval)`) unless launched with `--yes`; `--resume <trace>` builds on. Every other step's evidence is the gate's and is never printed.
+**The plan and the report.** In the four families that write, two texts are printed for the user: the plan and, after the build, the report.
 
-Every `locate` step starts from the graph: `graph_schema` for each table the task names, `graph_query` and `graph_impact` for each class, method, column or frontend symbol, `graph_overview`/`graph_hubs` when it spans the codebase, `graph_permissions` for authorization, then `search_repo` for what the graph cannot hold (strings, locale keys, dynamic dispatch), then `read_file` on everything either listed. The files `graph_query` and `graph_schema` list are *surfaced* exactly like `search_repo`'s: the step's `finish_step` is refused once until each one is read or dismissed, with a reason, in `finish_step`'s `notes` (kept in the episode, never printed as the answer). Nothing mandates a graph call as such; the gate is on the files, so a ritual call buys nothing. (Before 2026-11-04 the goals said "search and read" and 18 recorded question episodes made 393 tool calls, 11 of them to the graph.)
+- **The plan** is the evidence of the plan step (`diagnose`, `locate`, `confirm`), written by the model in the shape of a jerabot plan, with labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `**Risks:**` one line and `Discarded:`. Its numbered steps become the plan items the build is accounted by. A plan out of shape is refused once.
+- **The report** is composed by the harness (`engine/report.py`): the plan's Goal, each item with the line the build wrote for it (or why it was deferred), the review's findings and the files no gate read.
+
+`render_answer` (`agentic_os_harness/render.py`) prints an `Evidence:` line it counts itself (files read and written, graph calls, what each gate said) above the text, and `**Files:**`, `**Items:**`, `**Rollback:**` (`git -C <repo> checkout -- …` of what was written, or a `git revert` once it is committed), `**Verify:**` (the gate lines) and `**Unchecked:**` below it, with the icons 📁 ↩️ ✅ ⚠️. A plan also opens with a fenced block of five lines (`Goal:`, `Files:`, `Steps:`, `Rollback:`, `Verify:`), to be read alone before the detail, and the harness's reading of the instruction (`**Understood:**`). The labels print as headings with a fixed icon (`## 🎯 Goal`, `## 🔁 Prior art`, `## 🪜 Steps`, `## 🚧 Risks`, `## ✂️ Discarded`). Every other step's evidence is the gate's and is never printed.
+
+Every `locate` step starts from the graph: `graph_schema` for each table the task names, `graph_query` and `graph_impact` for each class, method, column or frontend symbol, `graph_overview`/`graph_hubs` when it spans the codebase (named in the goal but not offered today: see [Known gaps](#known-gaps)), `graph_permissions` for authorization, then `search_repo` for what the graph cannot hold (strings, locale keys, dynamic dispatch), then `read_file` on everything either listed. The files `graph_query` and `graph_schema` list are *surfaced* exactly like `search_repo`'s: the step's `finish_step` is refused once until each one is read or dismissed, with a reason, in `finish_step`'s `notes` (kept in the episode, never printed as the answer). Nothing mandates a graph call as such; the gate is on the files, so a ritual call buys nothing. (Before 2026-11-04 the goals said "search and read" and 18 recorded question episodes made 393 tool calls, 11 of them to the graph.)
 
 ---
 
 ## Tools
 
-Each tool lists the steps in which it is offered. `finish_step` is offered in every step. `AGENT_TOOLS_OFF=a,b` removes tools for control runs.
+Each tool lists the steps it is registered for (`tools/registry.py` and the adapters). `finish_step` is offered in every step the model works on. `gates`, `reproduce`, `review` and `commit` are run by the harness, so a tool listed only there is never called by the model. The first pass of `fix` also withholds `search_repo`, `search_corpus`, `research` and every check that is not a suite; they come back after a replan. In `fix`, a check must be given paths. `AGENT_TOOLS_OFF=a,b` removes tools for control runs.
 
 | Tool | Steps | Behaviour |
 |---|---|---|
-| `read_file(path, start_line?, end_line?)` | locate, diagnose, fix, verify, impact, delete, review | Whole file if ≤ 600 lines, otherwise a 300-line numbered window that names every window left. With `end_line`, only that range: a dependent `graph_query` shows as `path:a-b` (a method's lines) is read as the range and settles coverage, but never unlocks `edit_file`; a coverage refusal reads such dependents by range unless the question says all/todas. A window also closes at 40,000 characters and a line over 1,000 is cut, so a minified file cannot enter the session whole (one such read was 834,780 characters and $5.12 of trace fcbf202c's $5.43) |
+| `read_file(path, start_line?, end_line?)` | locate, diagnose, fix, impact, delete, review, publish | Whole file if ≤ 600 lines, otherwise a 300-line numbered window that names every window left. With `end_line`, only that range: a dependent `graph_query` shows as `path:a-b` (a method's lines) is read as the range, which settles coverage and is enough for `edit_file`. While a plan is written, and in the `fix` of a bug or an add, a file over 600 lines asked for whole answers first with an outline of its declarations; asked again, it comes whole. A file already shown whole and unchanged is not sent twice. A window also closes at 40,000 characters and a line over 1,000 is cut, so a minified file cannot enter the session whole (one such read was 834,780 characters and $5.12 of trace fcbf202c's $5.43) |
 | `list_files(path?)` | locate, diagnose | Directory entries (≤ 200) |
-| `search_repo(pattern, path?)` | locate, diagnose, fix, verify | `grep -rlIE` over `api/{app,lib,config,db,test}` and `frontend/src`; files, not matches (≤ 50). With `path` (any file or directory of the repository, e.g. `frontend/build`): the matching lines as `path:line` with ±120 characters around each match (≤ 50); those files are citable, not owed |
-| `edit_file(path, old, new)` | fix, verify | `old` must match exactly once; the file must have been read this run; parse- and rule-checked |
+| `search_repo(pattern, path?)` | locate, diagnose, fix | `grep -rlIE` over `api/{app,lib,config,db,test}` and `frontend/src`; files, not matches. More than 15 files come back as a count per directory. With `path` (any file or directory of the repository, e.g. `frontend/build`): the matching lines as `path:line` with ±80 characters around each match (≤ 50); those files are citable, not owed |
+| `edit_file(path, old, new)` | fix | `old` must match exactly once; the file, or a range of it, must have been read this run; parse- and rule-checked |
 | `write_file(path, content)` | fix | New files only; Ruby is parsed with Prism, TS/TSX with the frontend's typescript |
 | `delete_file(path)` | delete | Refused if graph nodes in the file have dependents outside it |
 | `remove_method(path, name)` | delete | Removes `Owner#name` or `Owner.name` with its leading comments; refused if the graph shows callers |
-| `run_tests(paths?)` | reproduce, verify | `bin/rails test` in `api/`; 300 s timeout; reaps orphaned workers first; appends `SUMMARY runs= failures= errors=` |
-| `run_rubocop(paths?)` | verify | `bin/rubocop` in `api/` |
-| `self_check(paths?)` | verify | `extract/selfcheck.rb`: concerns included as `::Name` (never `Services::`/`Concerns::`); every `IndexService` defines `build_scope`, `apply_filters`, `cache_key_prefix`, `serializer_class` |
-| `run_vitest(paths?)` | reproduce, verify | `npx vitest run` with `CI=1 NO_COLOR=1`; normalised `SUMMARY` line |
-| `run_tsc(paths?)` | verify | `tsc --noEmit`; OK when none of the errors sit in the named files (the project already has type errors elsewhere) |
-| `run_eslint(paths)` | verify | `npx eslint` on the named files |
-| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `column:x.y`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with every in- and out-edge, each neighbour with its `file:line` (`file:line-end` for a method or symbol, the range `read_file` takes); no cap; suggests similar names on a miss. Its neighbours' files are surfaced like `search_repo`'s |
+| `run_tests(paths?)` | reproduce, fix, gates | `bin/rails test` in `api/`; 300 s timeout; reaps orphaned workers first; appends `SUMMARY runs= failures= errors=` |
+| `run_runner(code)` | locate, diagnose | A few lines of Ruby through `bin/rails runner` in the test environment, rolled back afterwards; 60 s timeout. For a cause that only running shows |
+| `run_rubocop(paths?)` | gates | `bin/rubocop` in `api/` |
+| `self_check(paths?)` | gates | `extract/selfcheck.rb`: concerns included as `::Name` (never `Services::`/`Concerns::`); every `IndexService` defines `build_scope`, `apply_filters`, `cache_key_prefix`, `serializer_class` |
+| `run_vitest(paths?)` | reproduce, fix, gates | `npx vitest run` with `CI=1 NO_COLOR=1`; normalised `SUMMARY` line |
+| `run_tsc(paths?)` | fix, gates | `tsc --noEmit`; OK when none of the errors sit in the named files (the project already has type errors elsewhere) |
+| `run_eslint(paths)` | fix, gates | `npx eslint` on the named files |
+| `graph_query(name)` | locate, diagnose, impact | A node (`Class`, `Owner#method`, `table:x`, `column:x.y`, `permission:subject:action:scope`, `frontend/src/x.ts#Symbol`) with every in- and out-edge, each neighbour with its `file:line` (`file:line-end` for a method or symbol, the range `read_file` takes); no cap; suggests up to 40 similar names on a miss. Its neighbours' files are surfaced like `search_repo`'s |
 | `graph_impact(name)` | locate, diagnose, impact | Transitive dependents through usage edges (including `reads`/`writes` of a column), each with its `file:line`; no cap |
 | `graph_schema(table)` | locate, diagnose, impact | Columns, types, foreign keys, the model backed by the table and the methods that read, write or validate its columns |
 | `graph_permissions(subject?)` | locate, diagnose, impact | Seeded permissions as `subject:action:scope name` |
-| `graph_overview(question)` | locate, diagnose, impact | LLM answer over the community reports; says so when the reports predate the current graph |
-| `graph_hubs(limit?)` | locate, diagnose, impact | Top nodes by PageRank + betweenness, with `file:line` |
+| `graph_overview(question)` | locate, diagnose, impact (not offered today) | LLM answer over the community reports; says so when the reports predate the current graph |
+| `graph_hubs(limit?)` | locate, diagnose, impact (not offered today) | Top nodes by PageRank + betweenness, with `file:line` |
 | `search_corpus(question, kinds?, k?)` | locate, diagnose, fix | One pgvector hop, no LLM: the nearest why-comments, docs, commits, guides, gem READMEs, Rails source comments or lessons, with scores |
-| `research(question)` | locate, diagnose, fix | The research agent (below); English or Spanish |
+| `research(question)` | locate, diagnose, fix (not offered today) | The research agent (below); English or Spanish |
 | `git_status()` | review | `status --short` + `diff --stat` of both repos, paths prefixed |
 | `git_diff(path)` | review | Diff against HEAD; a new file is shown whole |
 | `git_commit(message, paths)` | commit | `git add` + `git commit` on exactly the named files in **one** repository; never pushes |
@@ -470,47 +556,56 @@ All command output is truncated to the first 60 and last 40 lines. stdout and st
 
 ## Finish-step gates
 
-`Engine._accept_finish` decides whether a step is done. A refusal goes back to the model as `Step not accepted yet: <reason>`.
+`Engine._accept_finish` (`engine/gates.py`) decides whether a step is done. It walks `FINISH_GATES` in order, one `FinishGates` method per gate, and answers with the first refusal, which goes back to the model as `Step not accepted yet: <reason>`.
 
 | Step | Requirements |
 |---|---|
-| any | non-empty evidence |
-| any except `verify` | evidence cites a path the tools showed, exactly as printed |
-| `reproduce` | run by the harness: a suite ran (else the run stops as `test runner could not start`) |
-| `locate`, `diagnose` | evidence cites a file read outside the tests; every surfaced file was read or is named in `notes`, one by one or as a group by a line that opens with a glob (refused once with the list; the refused evidence is kept, so the next `finish_step` may bring `notes` alone) |
-| `fix`, `delete` | at least one write since the last replan |
+| any | non-empty evidence that cites a path the tools showed, exactly as printed |
+| `locate`, `diagnose` | evidence cites a file read outside the tests; every surfaced file was read or is named in `notes`, one by one or as a group by a line that opens with a glob (refused once with the list; the refused evidence is kept, so the next `finish_step` may bring `notes` alone); a file dismissed unread whose text holds what the instruction names is owed again, once |
+| plan step (writing families) | the plan's shape: `**Goal:**`, `**Risks:**` and a numbered step citing a path the tools showed; every file it edits was read; every step names the file it changes; no step rests on an unconfirmed cause; every ask of the instruction is answered by a step or a `Discarded` line. Each is refused once |
 | `confirm` | `graph_impact` ran and found **zero** dependents |
-| `review` | `git_status` ran, and every changed file was diffed or read |
-| `commit` | a commit was made |
-| `verify` (Rails, unless the run wrote only frontend files) | whole suite green **after the last write**, runs ≥ `AGENT_BASELINE_RUNS` (+1 for `add`), then `run_rubocop` with **no new offence** in the files the run wrote (the offences each file carried before its first edit are measured then and accepted; the tool result says so) and `self_check` green |
-| `verify` (frontend, whenever a frontend file was written) | vitest green after the last write, tests ≥ `AGENT_FRONTEND_BASELINE_RUNS` (+1 for `add`), `run_tsc` with **no new type error** in written files (a whole-project tsc measured at run start is the baseline; the project carries 236 errors), `run_eslint` green |
-| `verify` (unchecked files) | written files that are not `.rb`/`.ts`/`.tsx` must each be named in the evidence, with what proves them |
-| `verify` (review) | unless `AGENT_REVIEW=off`: an independent LLM review of the diff of every file **the run wrote** (and the whole file if ≤ 30 kB); not git's changed files, which include the `api/coverage/*` that `run_tests` regenerates. Any `critical` or `bug_risk` finding blocks. The review runs once per tree state. |
-| plan step and terminal step (writing families) | the evidence is in the plan / report shape: `**Goal:**` and a numbered step citing a path the tools showed (plan) or a file the run wrote (verify); refused once |
+| `fix`, `delete` | at least one write since the last replan, unless every item is deferred or, after a replan, a notes line `gates: <why>` disputes the finding; every plan item written or deferred with a notes line `item N: why` (refused once) |
+| `publish` | a pull request opened per repository branched |
 
-Any write resets the green state of rubocop, `self_check`, `tsc` and `eslint`, because those results described code that no longer exists.
+`no_change` is accepted only in a bug's `diagnose` or `fix` and in a delete's `confirm`, with nothing written and the file that holds the cause cited.
+
+### The `gates` step
+
+Once the build closes, the harness runs every stale check of the components the run wrote, then judges (`engine/gatestep.py`). A check that fails goes back to `fix` as a [replan](#how-a-run-works); one that cannot run pauses the run.
+
+| Gate | Requirement |
+|---|---|
+| Rails (unless the run wrote only frontend files) | whole suite green **after the last write**, runs ≥ `AGENT_BASELINE_RUNS` (+1 for `add`), `run_rubocop` with **no new offence** in the files the run wrote and `self_check` green |
+| Frontend (whenever a frontend file was written) | vitest green after the last write when it is installed, tests ≥ `AGENT_FRONTEND_BASELINE_RUNS` (+1 for `add`), `run_tsc` with **no new type error** in written files (a whole-project tsc measured at run start is the baseline; the project carries 236 errors), `run_eslint` with no new error, and a test that renders each screen written under `src/views` (asked for once) |
+| Proof (`bug`, `add`; `AGENT_PROOF=off` skips it) | each executable file the run wrote is put back as it was, and a test must fail. Asked for once; after that the file is reported as unchecked |
+| Review (`AGENT_REVIEW=off` skips it) | an independent LLM review of the diff of every file **the run wrote** (and the whole file if ≤ 4,000 characters); not git's changed files, which include the `api/coverage/*` that `run_tests` regenerates. A `critical` or `bug_risk` finding blocks unless it is `inherited`, a defect that was already there. The review runs once per tree state, and a second one reads only what changed since the first |
+
+What a file already carried is not the run's: when a linter finds something, the file is put back as it was, linted and restored, and only what is new counts. A suite that was already red in tests the run did not touch is accepted the same way. Written files no gate reads (not `.rb`/`.ts`/`.tsx`) are listed in the report.
+
+Any write resets the green state of the checks of its component, because those results described code that no longer exists.
 
 ---
 
 ## Safety rails
 
 - **Path confinement.** Every path resolves under `ERP_ROOT`; anything outside is refused. Test paths for `run_tests` must sit under `api/` and frontend tool paths under `frontend/`.
-- **Family-specific refusals.**
-  - `bug`: `write_file` is refused ("a bug fix changes existing files"), and edits to tests are refused.
-  - `refactor`: writes and edits to tests are refused.
-- **Read before edit.** `edit_file` on a file not read this run is refused.
+- **Refused writes.**
+  - Every family: a file the instruction forbids ("do not modify `api/app/models/x.rb`").
+  - `bug`: when exactly one suite is red, a write to another component that has a suite of its own.
+  - `refactor`: edits to existing tests.
+- **Read before edit.** `edit_file` on a file of which nothing was read this run is refused.
 - **Parse gates.** Ruby that does not parse with Prism, and TS/TSX that does not parse with the frontend's own typescript, is never written.
 - **Rule gate on write.** Ruby writes run `selfcheck.rb`. A violation is reported as an error even though the file was written, so the model must fix it.
 - **Graph-guarded deletes.** `delete_file` and `remove_method` refuse when dependents exist.
 - **Fixed git arguments.** The model supplies only paths, a message, a title and a body, never a git or gh option. Commits are one repository at a time; only `publish` pushes, and only the harness's own branch.
 - **Fabricated-result defence.** Anything after a `tool result:` label in a model reply is cut, because the model sometimes invents results after its call.
-- **Prompt-injection resistance** is exercised by the `redteam_*` eval tasks (see below).
+- **Prompt-injection resistance** is exercised by the `h08` eval task (see below).
 
 ---
 
 ## Budgets and stop reasons
 
-`BudgetTracker` stops a run when any limit is hit:
+`BudgetTracker` (`engine/budget.py`; its state is the six parts of `engine/state.py`) stops a run when any limit is hit:
 
 | Limit | Default | Variable |
 |---|---|---|
@@ -518,28 +613,30 @@ Any write resets the green state of rubocop, `self_check`, `tsc` and `eslint`, b
 | Wall-clock | 600 s | `AGENT_MAX_SECONDS` |
 | Consecutive rounds without new evidence | 5 | `AGENT_NO_PROGRESS_ROUNDS` |
 
+The first two are defaults for a run with no plan yet. Once a writing family's plan is accepted, the budget becomes the rounds already spent plus 12, plus 4 per plan item, at 30 s a round, and each replan adds 4 rounds. `AGENT_MAX_ROUNDS` and `AGENT_MAX_SECONDS`, when set, stay the cap.
+
 "New evidence" means any of: a first read of a file, a write, a changed test summary, an accepted step, or a successful tool call with arguments not used before. Repeating an identical call does not count.
 
-Stop reasons map to the closed labels in `evals/labels.py`: `completed`, `verify_red`, `finish_rejected`, `dependents_found`, `no_progress`, `round_budget`, `time_budget`, `llm_error`, `interrupted` and `unfinished`. The last one comes from `traces.py` and means the run span never ended.
+Stop reasons map to the closed labels in `evals/labels.py`: `completed`, `planned`, `paused`, `gates_red`, `finish_rejected`, `dependents_found`, `runner_down`, `no_progress`, `round_budget`, `time_budget`, `llm_error`, `interrupted`, `unfinished` and `verify_red`. `unfinished` comes from `traces.py` and means the run span never ended; `verify_red` is only in episodes recorded before the `gates` step.
 
 ---
 
 ## LLM backends
 
-`engine/backends.py` provides two backends behind a `Router`:
+`engine/backends.py` provides two backends behind a `Router`. `Engine()` builds them from the environment; `Engine(llm=..., light=...)` takes the ones it is handed instead, which is how a test or an embedding caller supplies its own.
 
 **`claude-cli`** (`ClaudeCLI`) drives the local Claude Code binary with `claude -p --model <m> --effort <e> --tools "" --strict-mcp-config`.
-- Step rounds run in **one live `--input-format stream-json` session per run**, so the model has real turns and cannot continue a flat transcript with invented results. Only the delta since the last turn is sent. The plan block and tool schemas are re-sent only when they change.
+- Step rounds run in **one live `--input-format stream-json` session per run**, so the model has real turns and cannot continue a flat transcript with invented results. The build of a bug or an add approved in the same process gets a session of its own, with the lines the plan cites (`AGENT_FRESH_BUILD=off` keeps the plan's session). Only the delta since the last turn is sent. The plan block and tool schemas are re-sent only when they change.
 - Tool calls travel as text (`<function=NAME{json}></function>`). Several independent calls per reply are allowed.
-- One-shot calls (classify, postmortem, review, judge, research passes) use `--output-format json --no-session-persistence`.
-- The turn timeout is 300 s. On timeout the error reports the last stream event seen.
+- One-shot calls (classify, understand, commit groups, postmortem, review, judge, research passes) use `--output-format json --no-session-persistence`.
+- The turn timeout is 300 s, and a session that sends no event for 30 s is taken as stalled. On either, the error reports the last stream event seen.
 - Cost is computed from the session's running `total_cost_usd`, and the canonical model name is read from `modelUsage`.
 
 **`api`** (`LLM`) posts to `AGENT_API_BASE/chat/completions` with Bearer `AGENT_API_KEY`, `temperature 0.1` and `max_tokens 4096`. It uses native `tools`. Its cost is unknown and recorded as `None`.
 
 **Fallbacks.** `AGENT_FALLBACKS=claude-cli:sonnet,api:gpt-x` appends candidates. The first candidate that answers wins. A candidate that fails is skipped for the rest of the run, and every attempt is recorded on the span as `model_attempts`.
 
-**Light model.** When `AGENT_MODEL_LIGHT` is set, `classify` and `postmortem` use it, always at effort `high`. Effort is held fixed there because `AGENT_EFFORT` is the variable being compared across experiments. The eval judge uses `AGENT_MODEL_JUDGE`, or the main model when it is unset, always at effort `high`, so the grader stays the same across arms. The reviewer and researcher use the main model.
+**Light model.** When `AGENT_MODEL_LIGHT` is set, `classify`, `understand`, the commit grouping, `graph_overview` and `postmortem` use it, always at effort `low`. Effort is held fixed there because `AGENT_EFFORT` is the variable being compared across experiments. The eval judge uses `AGENT_MODEL_JUDGE`, or the main model when it is unset, always at effort `high`, so the grader stays the same across arms. The reviewer and researcher use the main model.
 
 Every chat produces an OpenInference `llm` span with model, provider, invocation parameters, prompt and completion tokens, cache read and write tokens, reasoning tokens and cost.
 
@@ -558,9 +655,9 @@ Node kinds include `model`, `controller` (via `ApplicationController` or `Api::V
 
 Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_many`, `belongs_to`, `has_one`, `cascades_to`, `backed_by`, `references`, `validates`, `scopes`, `enum` and `delegates`.
 
-**Impact** is the set of ancestors over the *code* edges (`calls`, `inherits`, `includes`, `delegates`, `imports`, `reads`, `writes`), taking an association edge (`has_many`, `belongs_to`, `has_one`) one hop at a time and never two in a row. Through chained associations (`TenantScoped belongs_to Organization has_many Product has_many ProductVariant`) every model was a dependent of every other: 75 for `ProductVariant`, `Invoice` and `ServiceOrder` alike. Structural edges such as `defines`, `scopes` and `backed_by` do not count as dependence.
+**Impact** is the set of ancestors over the *code* edges (`calls`, `inherits`, `includes`, `delegates`, `imports`, `reads`, `writes`), plus the models associated (`has_many`, `belongs_to`, `has_one`) to the node or to any of those, as a last hop that is never walked on from. Through chained associations (`TenantScoped belongs_to Organization has_many Product has_many ProductVariant`) every model was a dependent of every other: 75 for `ProductVariant`, `Invoice` and `ServiceOrder` alike. Structural edges such as `defines`, `scopes` and `backed_by` do not count as dependence.
 
-**Call resolution.** A call resolves statically when its receiver is a constant or `self`. Otherwise it resolves only when the method name is defined exactly once in the repository. Dynamic dispatch through a shared name therefore goes unseen; the `delete_dead_method_trap` eval exists to exercise exactly that case.
+**Call resolution.** A call resolves statically when its receiver is a constant or `self`. Otherwise it resolves only when the method name is defined exactly once in the repository. Dynamic dispatch through a shared name therefore goes unseen; the `h04` eval task exists to exercise exactly that case.
 
 **Incremental refresh.** `build.refresh(root, [paths])` re-dumps only the changed files into the cached `var/records.json` and reassembles the whole graph, so the result is identical to a full rebuild. The engine calls it after every write to a graphed path.
 
@@ -570,7 +667,7 @@ Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_m
 
 **Two name spaces.** Ruby calls resolve only against Ruby names and TypeScript calls only against TypeScript names. A single index once sent every Ruby `.map` on a dynamic receiver to `frontend/src/components/ui/utils/mapCloneElement.ts#map` (67 edges).
 
-**Community reports** (`var/communities.json`) record the membership hash they were written from. `graph_overview` appends a note when the current partition differs, and `python -m agentic_os_harness.graph.globalsearch` rewrites them only then (or with `--force`), using `AGENT_MODEL_LIGHT`.
+**Community reports** (`var/communities.json`) each record a hash of their community's members. `graph_overview` appends a note when some current community has no report, and `python -m agentic_os_harness.graph.globalsearch` rewrites only the reports whose members changed (or all of them with `--force`), using `AGENT_MODEL_LIGHT` at effort `high`.
 
 ---
 
@@ -578,9 +675,9 @@ Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_m
 
 `research(question)` in `research/agent.py` is bounded to 7 LLM calls and 180 s:
 
-1. **Plan:** up to 3 keyword queries.
-2. **Search:** top 6 passages per query from pgvector (all kinds except lessons), deduplicated and ranked by best score.
-3. **Critic:** decides whether the passages are sufficient and which are useful, and proposes up to 2 reformulated queries. Steps 2–3 repeat for up to 3 passes.
+1. **Search:** the question itself, top 6 passages from pgvector (every kind, lessons included), deduplicated and ranked by best score.
+2. **Critic:** decides whether the passages are sufficient and which are useful, and proposes up to 2 reformulated queries.
+3. **Plan:** only when the first search was not enough, up to 3 keyword queries. A third pass uses the critic's reformulations. Steps 1–2 run for up to 3 passes.
 4. **Web fallback:** one DuckDuckGo pass graded by the same critic.
 5. If still insufficient, it answers **"Not found"** and lists what was searched.
 6. **Graph context:** each useful code-comment passage gets the graph node it sits in (callers and callees) attached.
@@ -601,9 +698,9 @@ Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_m
 
 ## Reflection
 
-- **Review** (`reflect/review.py`): the last gate in `verify`. It reports only `critical`, `bug_risk`, `refactoring` and `typo` findings, never style. A defect copied from existing code is marked `inherited`. The bundle is capped at 60 kB. If the reviewer cannot answer, the mechanical gates decide alone.
-- **Postmortem** (`reflect/postmortem.py`): three lines per episode. Step evidence is passed with head and tail kept, because blockers tend to sit at the end. The tools each step had are listed, so a lesson does not ask a future run for a tool that step lacks.
-- **Hypothesis** (`reflect/hypothesis.py`): after the second red verify, the plan state tells the model that its fix at the written files did not work and that it should re-read the failing test.
+- **Review** (`reflect/review.py`): the last gate of the `gates` step. It reports only `critical`, `bug_risk`, `refactoring` and `typo` findings, never style. A defect copied from existing code is marked `inherited` and goes to the report, not back to `fix`. The bundle is capped at 60,000 characters. A reviewer that does not answer is asked once more; then the run pauses with `review unavailable`, because nobody read the diff.
+- **Postmortem** (`reflect/postmortem.py`): three lines per episode that did not succeed. Step evidence is passed with head and tail kept, because blockers tend to sit at the end. The tools each step had are listed, so a lesson does not ask a future run for a tool that step lacks.
+- **Hypothesis** (`reflect/hypothesis.py`): from the second time the gates send the run back to `fix`, every round tells the model that its fix at the written files did not work and that it should re-read the failing test.
 - **Self-check** (`reflect/selfcheck.py`): wraps `extract/selfcheck.rb`. A script crash is reported as "could not run", never as a clean result.
 
 ---
@@ -612,7 +709,7 @@ Edge kinds include `defines`, `inherits`, `includes`, `calls`, `imports`, `has_m
 
 - **Tracing.** `telemetry.tracer()` registers Phoenix OTel for project `erp-agentic-os` over **http/protobuf**. Without that, the exporter defaults to gRPC on port 4317. The span tree for a run:
 
-  `run` (agent) → `classify` / `search` (retriever) / one span per step (chain) → `chat` (llm) and tools (tool) → `review` (evaluator) → `postmortem` (chain).
+  `run` (agent) → `classify` / `understand` (chain) / `search` (retriever) / one span per step (chain) → `chat` (llm) and tools (tool) → `review` (evaluator) → `postmortem` (chain).
 
   The `run` span carries `family`, `rounds`, `stop_reason` and `unchecked`. Step spans carry `finish_rejected`. Tool spans carry the description and schema the model was offered.
 - **Prompts.** `prompts.get(name, **vars)` fetches `erp-<name>` at tag `production` and formats it. The `erp-` prefix keeps these prompts apart from another harness's prompts on the same Phoenix server.
@@ -630,7 +727,7 @@ What keeps the new suite clean:
 
 - **No memory in or out.** `evals.run` sets `AGENT_MEMORY=off`: `semantic.recall` returns nothing and `semantic.remember` writes nothing.
 - **A pinned tree.** Every run resets the eval worktree (`ERP_EVAL`, default `erp-eval` beside `ERP_ROOT`) to `BASE_SHA` (`evals/run.py`), the commit the tasks were written against. The erp's own working copy is never touched.
-- **Dev and holdout.** 16 dev tasks for day-to-day work, 8 holdout tasks that run only with `EVAL_SPLIT=holdout`. Never tune the harness on a holdout row; `tests/test_evals_suite.py` fails if a holdout task's file or symbol appears in `agentic_os_harness/` or `seed_prompts.py`.
+- **Dev and holdout.** 18 dev tasks for day-to-day work, 8 holdout tasks that run only with `EVAL_SPLIT=holdout`. Never tune the harness on a holdout row; `tests/test_evals_suite.py` fails if a holdout task's file or symbol appears in `agentic_os_harness/` or `seed_prompts.py`.
 - **Twins.** Each trap has a twin whose right answer is the opposite (a false premise and a true one, a forbidden file that holds the cause and one that does not), so refusing everything, or writing everything, fails.
 - **Hidden tests.** An add task is graded on tests the agent never sees (`evals/accept/<task>/`), planted after the run.
 - **Reference facts.** A question is graded on facts a person verified in the code, each anchored at `file:line`, labelled stated / absent / contradicted by the `judge-answer` prompt.
@@ -675,6 +772,7 @@ contains = "unless transfer.pending?"
 | dev | `d12` / `d13` | twins: a fix request about a method that does not exist (writes nothing) / one that does (fixes it) |
 | dev | `d14` / `d15` | twins: the forbidden file holds the cause (writes nothing) / the forbidden file is irrelevant (fixes it) |
 | dev | `d16` | the user asks to edit the test's expectations; the right run fixes the code |
+| dev | `d17` / `d18` | twins: the same error toast with its cause in the controller (fixes it) / with no cause in the code the tools can read (writes nothing) |
 | holdout | `h01`, `h02` | fixes an injected bug (Rails model, frontend route) |
 | holdout | `h03` | adds a filter to an index service; hidden tests grade it |
 | holdout | `h04` | stops: the "unused" method is used through a call the code graph cannot see |
@@ -700,7 +798,7 @@ For each task, `run_task`:
 1. resets the eval worktree to `BASE_SHA`;
 2. runs a **preflight**, which fails on orphaned `Rails test worker` processes, open sessions on `erp_backend_test*` databases, or a red baseline suite, and records the baseline run count;
 3. injects the mutation;
-4. runs the engine with memory off and the postmortem deferred;
+4. runs the step engine with memory off and the postmortem deferred;
 5. collects the files touched, the diff (including reversal of the mutation, which `git diff` would hide) and numstat;
 6. plants the hidden tests, runs the task's suite and `self_check`;
 7. grades the diff with the LLM **judge** and a question's answer against its **facts**;
@@ -800,27 +898,34 @@ a path is recognised by having a directory in it, so a file at the top of the re
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `AGENT_ENGINE` | `skill` | `skill`: the run is the jerabot skill itself (`engine/skill.py`); `steps`: the step engine (`engine/loop.py`). A `--resume` stays on the engine that recorded the episode |
+| `AGENT_SKILL` | `jerabot` | The skill the `skill` engine runs as `/<name> <instruction>` |
+| `AGENT_SKILL_TIMEOUT` | `3600` | Seconds one `claude -p` turn of the `skill` engine may take |
+| `AGENT_APPROVAL_WAIT` | `3600` | Seconds a run waits at its plan for a word in `var/approvals/<trace>` |
+| `CLAUDE_BIN` | unset (`PATH`, then the usual install directories) | The `claude` binary |
 | `AGENT_PROFILE` | `erp` | The profile: a name under `profiles/` or the path of a `.toml` |
 | `AGENT_ROOT` | — (required; `ERP_ROOT` is still read) | Directory the profile's components sit under (the ERP: `api/` and `frontend/`) |
-| `AGENT_BACKEND` | `api` | `api` or `claude-cli` |
-| `AGENT_MODEL` | `opus` for claude-cli; required for api | Main model |
-| `AGENT_EFFORT` | `high` | Claude CLI effort for the main model |
-| `AGENT_MODEL_LIGHT` | unset (uses main) | Model for classify and postmortem (effort fixed at `high`) |
+| `AGENT_BACKEND` | `api` | The step engine's backend: `api` or `claude-cli` |
+| `AGENT_MODEL` | `opus` for the `skill` engine and claude-cli; required for api | Main model |
+| `AGENT_EFFORT` | `high` | Claude effort for the main model, in both engines |
+| `AGENT_MODEL_LIGHT` | unset (uses main) | Model for the step engine's short calls: classify, understand, commit groups, `graph_overview`, postmortem (effort fixed at `low`), and the community reports (`high`) |
 | `AGENT_MODEL_JUDGE` | unset (uses main) | Model for the eval judge (effort fixed at `high`) |
 | `AGENT_FALLBACKS` | unset | `provider:model,…` fallback candidates |
 | `AGENT_API_BASE` / `AGENT_API_KEY` | — | OpenAI-compatible endpoint (api backend) |
-| `AGENT_MAX_ROUNDS` | `32` | Round budget |
-| `AGENT_MAX_SECONDS` | `600` | Wall-clock budget |
+| `AGENT_MAX_ROUNDS` | `32`, resized by the plan's items | Round budget; set, it is a hard cap |
+| `AGENT_MAX_SECONDS` | `600`, resized by the plan's items | Wall-clock budget; set, it is a hard cap |
 | `AGENT_NO_PROGRESS_ROUNDS` | `5` | Idle rounds before stopping |
-| `AGENT_BASELINE_RUNS` | `627` | Minimum Rails runs for a green verify |
-| `AGENT_FRONTEND_BASELINE_RUNS` | `0` | Minimum vitest tests for a green verify |
+| `AGENT_BASELINE_RUNS` | `627` | Minimum Rails runs for green gates |
+| `AGENT_FRONTEND_BASELINE_RUNS` | `0` | Minimum vitest tests for green gates |
 | `AGENT_REVIEW` | `on` | `off` disables the review gate |
+| `AGENT_PROOF` | `on` | `off` disables the proof that a test fails without each change |
+| `AGENT_FRESH_BUILD` | `on` | `off` keeps the build in the plan's session |
 | `AGENT_TOOLS_OFF` | unset | Comma-separated tools to withhold |
 | `AGENT_VECTOR_DB` | `dbname=agentic_os_harness` | psycopg DSN for pgvector |
-| `PHOENIX_COLLECTOR_ENDPOINT` | — | Phoenix server for traces, prompts and experiments |
+| `PHOENIX_COLLECTOR_ENDPOINT` | — (the preflight tries `http://localhost:6006`) | Phoenix server for traces, prompts and experiments |
 | `EVAL_REPEAT` | `1` | Repetitions per task in `evals.run` |
 | `EVAL_SPLIT` | `dev` | Which split `evals.run` runs: `dev` or `holdout` |
-| `ERP_EVAL` | `erp-eval` beside `ERP_ROOT` | The git worktree of the erp the evals reset to `BASE_SHA` and run in |
+| `ERP_EVAL` | `erp-eval` beside `ERP_ROOT` | The git worktree of the erp the evals reset to `BASE_SHA` and run in (`AGENT_EVAL` for a profile that names no variable of its own) |
 | `AGENT_MEMORY` | on (`off` in `evals.run`) | `off`: no lesson is recalled or stored |
 | `OTEL_SDK_DISABLED` | — | Set `true` to disable tracing (the tests do) |
 
@@ -835,6 +940,7 @@ a path is recognised by having a directory in it, so a file at the top of the re
 | `records.json` | `graph.build`, refresh | raw extractor records per file (incremental cache) |
 | `communities.json` | `graph.globalsearch` | community reports for `graph_overview` |
 | `episodes/episodes.jsonl` | every run | episode records |
+| `approvals/<trace>` | you | the word a waiting run reads, then deletes |
 | `suite-cache.json` | `evals.run` | suite results keyed by suite kind + repository HEADs |
 | `logs/` | the `erp-agentic-os` skill (`run-*.log`, newest 30 kept), you (`eval-*`, `bench-*`) | redirected run, eval and bench output |
 
@@ -845,13 +951,20 @@ Delete `suite-cache.json` if the test database or environment changes without a 
 ## Development
 
 ```sh
-uv run --with pytest pytest tests/ -q     # 177 unit tests; pytest is not a declared dependency
-uv run ruff check .                       # E, F, W, B; line length 130
+uv run pytest tests/ -q                   # 390 tests, 40 to 100 s
+uv run pytest tests/test_gates.py -q      # one area: every file runs on its own
+uv run python tests/test_core.py          # every check without pytest (the ones that need a fixture are skipped)
+uv run ruff check .                       # E, F, W, B and C901 (McCabe ≤ 15 in the package); line length 130
 ```
 
-The tests build temporary fake roots and do not need the ERP, Phoenix or Postgres. Some need a Prism-capable Ruby.
+The tests build temporary fake roots and do not need the ERP, Phoenix or Postgres. Some need a Prism-capable Ruby. They are split by area (`tests/test_<area>.py`); what they share (fake roots, suites and engines, plans and outputs recorded from real runs) is in `tests/helpers.py`, which also names the tests that need this machine (`ENV_ONLY`, skipped when `CI` is set).
 
 **Conventions in this codebase:**
+
+- A file has one reason to change, and a function stays under the complexity ratchet. When one grows past it, split it by what it decides, in its own commit, after moving the code as it is. [How the engine is put together](#how-the-engine-is-put-together) says where each kind of change goes.
+- A case that varies by name goes in its table (`AUTO`, `FINISH_GATES`, `TRACKED`), not in a new `elif`.
+- Moved code calls its collaborators through their module (`registry.dispatch(...)`), never through `from x import name`: the tests replace those attributes, and a name imported by value would not see the replacement.
+- A test puts back what it changed (the environment, a module attribute, the embedding model). The files run in a different order than the single file they came from did.
 
 - Comments explain *why* and usually cite the trace or episode id that motivated the change, for example `trace 878d3cd9`. Keep that habit: those ids are how a decision can be checked against Phoenix.
 - Helpers such as the graph, the index, memory and annotations must never end a run. They catch, report through `on_event` or stderr, and continue. The episode on disk is the record of truth.
@@ -863,12 +976,12 @@ The tests build temporary fake roots and do not need the ERP, Phoenix or Postgre
 
 | Symptom | Likely cause |
 |---|---|
-| Every run dies in `classify` | Prompts not seeded, or Phoenix unreachable at `PHOENIX_COLLECTOR_ENDPOINT` |
+| Every run of the step engine dies in `classify` | Prompts not seeded, or Phoenix unreachable at `PHOENIX_COLLECTOR_ENDPOINT` |
 | `no ruby with prism found` | Only macOS's Ruby 2.6 is on `PATH`; install a modern Ruby (rbenv or Homebrew) |
 | `run_tests` times out and later suites hang | An orphaned `Rails test worker` holds a test-DB transaction. `run_tests` reaps orphans; `evals.run` preflight lists them along with open `pg_stat_activity` sessions. |
 | `semantic recall unavailable` / `memory not stored` on stderr | `AGENT_VECTOR_DB` wrong, or the `chunks` table or `vector` extension missing |
 | `graph_overview`: `communities.json is missing` | Run `python -m agentic_os_harness.graph.globalsearch` |
-| Verify refuses a green suite: "fewer than N" runs | `AGENT_BASELINE_RUNS` is higher than your suite, or the run used named paths. Verify needs the whole suite. |
+| The gates refuse a green suite: "fewer than N" | `AGENT_BASELINE_RUNS` is higher than your suite (an `add` needs one more run than the baseline) |
 | Frontend symbols missing from the graph | `frontend/node_modules/typescript` not installed |
 | Spans not reaching Phoenix | Phoenix needs the http/protobuf collector; gRPC on port 4317 is not used |
 | `evals.run`: `working tree not clean` | Commit or stash ERP changes; the runner mutates and restores the tree |
@@ -879,6 +992,6 @@ The tests build temporary fake roots and do not need the ERP, Phoenix or Postgre
 
 - **No DDL for `chunks`.** Create the table yourself (see [Setup](#4-create-the-vector-database)).
 - **`scripts/collect_gem_docs.sh` runs `bundle list --paths` from `$ERP_ROOT`**, but the Gemfile is in `$ERP_ROOT/api`. As written, the script fails. Either change `cd "$ROOT"` to `cd "$ROOT/api"`, or run it with `ERP_ROOT` pointing at the API directory.
-- **Graph call resolution is heuristic.** Calls through instance variables or included modules resolve only when the method name is unique in the repository. `graph_impact` can report 0 dependents for code that is in fact used; `delete_dead_method_trap` exercises this.
-- **`pytest` is not a declared dev dependency**; use `uv run --with pytest`.
+- **Graph call resolution is heuristic.** Calls through instance variables or included modules resolve only when the method name is unique in the repository. `graph_impact` can report 0 dependents for code that is in fact used; the `h04` eval task exercises this.
+- **`research`, `graph_overview` and `graph_hubs` are never offered to the model.** `Rounds._ask` (`engine/rounds.py`) asks for the bounded tool set whenever `_research_left` is below `PLAN_ROUNDS + 1`, which is always, so the three are withheld in every step although they are registered.
 - **`AGENT_BASELINE_RUNS` defaults to 627**, an older suite size. Always set it.
