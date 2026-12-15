@@ -27,7 +27,7 @@ CODED = re.compile(rf"`((?:{PATH})?:{SPAN}(?:,\s?:?{SPAN})*)`")
 # The labels of the plan / report shape (planner.PLAN_REPORT), as the model writes them: "**Goal:**", "Discarded:".
 SECTION = re.compile(r"^\*{0,2}(Goal|Prior art|Risks|Discarded):?\*{0,2}:?\s*")
 NUMBERED = re.compile(r"\d+\.\s")
-# One fixed icon per section, the same as in the jerabot plan: a reader with ADHD finds a section by its mark.
+# One fixed icon per section: a reader with ADHD finds a section by its mark.
 ICON = {"Goal": "🎯", "Prior art": "🔁", "Risks": "🚧", "Steps": "🪜", "Discarded": "✂️"}
 
 
@@ -81,9 +81,6 @@ def render_answer(episode: dict) -> str:
     # file (trace 03895bd5). ANSI colour never survived `nohup > log`.
     # Only the last finished step's evidence: printed one under the other as "## reproduce … ## verify", trace
     # 0d3684f7's answer opened with 47 unrelated suite errors and said the fix twice. The rest is the gate's.
-    if episode.get("family") == "skill":
-        # The skill engine's answer is jerabot's own, Evidence line and footer included: anything added is a difference.
-        return episode.get("answer") or ""
     done = [step for step in episode["steps"] if step.get("evidence") and step.get("status", "done") == "done"]
     if not done:
         return ""
@@ -129,7 +126,7 @@ def render_answer(episode: dict) -> str:
 
 
 def evidence_line(episode: dict) -> str:
-    """What the harness itself counted, above the model's text: jerabot's `Evidence:` line."""
+    """What the harness itself counted, above the model's text: the `Evidence:` line."""
     gates = episode.get("gates") or {}
     # Ranges too: run ef572e63 said 5 files read of the 10 its log shows.
     read = set(episode.get("files_read") or []) | set(episode.get("ranges_read") or []) or read_paths(episode)
@@ -139,7 +136,7 @@ def evidence_line(episode: dict) -> str:
 
 
 def summary_lines(episode: dict, evidence: str) -> list[str]:
-    """Five lines read alone before the plan or report they sum up (jerabot SKILL.md "How the plan is drawn")."""
+    """Five lines read alone before the plan or report they sum up."""
     goal = next((line.split("**Goal:**", 1)[1].strip() for line in evidence.splitlines() if "**Goal:**" in line), "")
     written = episode.get("written") or []
     # The items the report accounts for, so this line and **Items:** never disagree; a step that names no file is a check.

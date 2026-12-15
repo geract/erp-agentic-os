@@ -58,7 +58,7 @@ def test_cli_render_answer_prints_the_models_markdown_with_linked_cites():
                           "receipt.lines.create!  # api/app/models/x.rb:40\n"
                           "```"}]}
     # The notes are the gate's, not the reader's; the harness's own count sits above the text and the
-    # Files/Rollback/Verify/Unchecked lines below it (jerabot's shape; trace 0d3684f7 had neither).
+    # Files/Rollback/Verify/Unchecked lines below it (trace 0d3684f7 had neither).
     assert cli.render_answer(episode).splitlines() == [
         "Evidence: 0 files read · 0 written · graph calls 0 · gates: none run",
         "",
@@ -193,7 +193,6 @@ def test_the_cli_prints_the_answer_before_the_postmortem():
 
     real = (sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer, cli.preflight)
     kept = dict(os.environ)  # main() loads the harness's .env: put back with the rest
-    os.environ["AGENT_ENGINE"] = "steps"  # the step engine's deferred postmortem is what this test orders
     sys.argv, loop.Engine = ["agentic-os-harness", "why"], FakeEngine
     cli.print_answer = lambda episode: order.append("answer")
     cli.closing_lines = lambda episode: order.append("closing") or ""

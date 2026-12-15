@@ -50,7 +50,7 @@ MAP = SAID.get("map") or (
 # The goal is what the plan state shows every round. "Suite green, rubocop clean, self-check clean" stood
 # there for a change to frontend/.env, and verify ran the three Ruby gates and neither frontend one (trace b020f329).
 # The user reads two things of a run that writes: the plan, before anything is written, and the report after.
-# Both have jerabot's shape; the labels stay in English, the text is in the language of the instruction.
+# Both have the same shape; the labels stay in English, the text is in the language of the instruction.
 # What a plan says of tests. Experiment 31: "new tests, … so that every file … fails one when put back" was read as "always
 # a new test". Four bug plans added one beside a test already red for the bug (the judge: "which the fix did not need"; d15
 # spent four rounds fixing its own) and a refactor wrote two, read 30 files to learn how and cost $0.70 of the run's $3.02.

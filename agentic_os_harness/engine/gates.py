@@ -215,7 +215,7 @@ class FinishGates:
         """A bug's or an add's plan that writes nothing, or calls its cause unproven, while a file it rests on came only as
         an outline or was never read: refused once, and the harness reads those files whole for the model. Seven plans of
         the 2026-12-02 bench closed so (case 9 dismissed bin_stocks_controller.rb as "not read"; case 29 planned around
-        ExchangeRateForm.tsx from its outline), and jerabot found the cause in exactly those files."""
+        ExchangeRateForm.tsx from its outline), and the cause was in exactly those files."""
         step, tracker, family = finish.step, finish.tracker, finish.family
         # The plan's own words only: a confident no_change (case 14 of iteration 2, "the source is already fixed") was right,
         # and the refusal seeded 39,156 characters it did not need.
@@ -625,8 +625,8 @@ class FinishGates:
 
     @staticmethod
     def _report_shape(step, evidence, tracker, family, no_change):
-        """The plan step, and a step that ends the plan with no_change, print as the user's plan / report: jerabot's
-        shape, checked last so a red gate never asks for the report to be rewritten. Refused once; the second comes
+        """The plan step, and a step that ends the plan with no_change, print as the user's plan / report: their
+        shape is checked last so a red gate never asks for the report to be rewritten. Refused once; the second comes
         through. The report of a build is composed by the harness (Engine._run_report) and is not checked here."""
         if family not in WRITING_FAMILIES or not (no_change or step.name == planner.PLAN_STEP.get(family)):
             return True
