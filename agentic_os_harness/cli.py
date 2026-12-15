@@ -92,6 +92,16 @@ def wait_for_approval(trace_id: str) -> str | None:
     return None
 
 
+def engine_class(previous: dict | None):
+    """AGENT_ENGINE: `skill` (default) runs the jerabot skill itself (engine/skill.py); `steps` the step engine. A resume
+    stays on the engine that recorded the episode."""
+    from agentic_os_harness.engine.loop import Engine
+    from agentic_os_harness.engine.skill import SkillEngine
+    if previous is not None:
+        return SkillEngine if previous.get("family") == "skill" else Engine
+    return Engine if os.environ.get("AGENT_ENGINE", "skill") == "steps" else SkillEngine
+
+
 def main():
     load_env()
     interrupt_on_signals()
@@ -104,7 +114,6 @@ def main():
     parser.add_argument("--no-wait", action="store_true",
                         help="end the process after the plan instead of waiting for var/approvals/<trace> (--resume builds on)")
     args = parser.parse_args()
-    from agentic_os_harness.engine.loop import Engine
     if args.resume:
         from agentic_os_harness.memory import episodic
         previous = episodic.load(args.resume)
@@ -128,7 +137,7 @@ def main():
     printer("note", "preflight ok" + (f" ({len(warnings)} warning{'s' if len(warnings) > 1 else ''})" if warnings else ""))
     # The lesson is written for the next run, and the reader was waiting on it: 13.8 s of trace fcbf202c's
     # 146.4 s passed between the last step and the answer. Deferred, it runs while the answer is read.
-    engine = Engine(on_event=printer, defer_postmortem=True)
+    engine = engine_class(previous)(on_event=printer, defer_postmortem=True)
     shown: list[dict] = []
 
     def announce(episode: dict):

@@ -193,6 +193,7 @@ def test_the_cli_prints_the_answer_before_the_postmortem():
 
     real = (sys.argv, loop.Engine, cli.print_answer, cli.closing_lines, cli.printer, cli.preflight)
     kept = dict(os.environ)  # main() loads the harness's .env: put back with the rest
+    os.environ["AGENT_ENGINE"] = "steps"  # the step engine's deferred postmortem is what this test orders
     sys.argv, loop.Engine = ["agentic-os-harness", "why"], FakeEngine
     cli.print_answer = lambda episode: order.append("answer")
     cli.closing_lines = lambda episode: order.append("closing") or ""

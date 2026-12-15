@@ -81,6 +81,9 @@ def render_answer(episode: dict) -> str:
     # file (trace 03895bd5). ANSI colour never survived `nohup > log`.
     # Only the last finished step's evidence: printed one under the other as "## reproduce … ## verify", trace
     # 0d3684f7's answer opened with 47 unrelated suite errors and said the fix twice. The rest is the gate's.
+    if episode.get("family") == "skill":
+        # The skill engine's answer is jerabot's own, Evidence line and footer included: anything added is a difference.
+        return episode.get("answer") or ""
     done = [step for step in episode["steps"] if step.get("evidence") and step.get("status", "done") == "done"]
     if not done:
         return ""
@@ -89,10 +92,12 @@ def render_answer(episode: dict) -> str:
     # The plan / report shape (gates._report_shape's mark): run 6f26f9ac printed Goal, Prior art, five steps and
     # Discarded as one block. Each label becomes a heading with a blank line around it, the steps get one too.
     report = "**Goal:**" in evidence
+    # The build's report follows a plan the user already read with its summary block and Understood line: not again.
+    built = done[-1].get("name") == "report"
     out = [evidence_line(episode), ""]
-    if report:
+    if report and not built:
         out += summary_lines(episode, evidence) + [""]
-    if episode.get("understood"):
+    if episode.get("understood") and not built:
         # The harness's reading of the instruction, above the plan: a wrong reading is corrected on the first
         # plan, not the third (49125e2c → 8ed23ed6 → 3d14e304).
         from agentic_os_harness.engine import planner
