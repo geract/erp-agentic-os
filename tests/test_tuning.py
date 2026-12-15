@@ -1,6 +1,6 @@
-"""The 2026-12-02 bench against jerabot (30 ERP cases, ~/projects/erp-bench-tuning): what it found the harness doing
-differently, each pinned. Seven plans closed in round 5 with the cause unproven and no diff (cases 1, 9, 12, 13, 15, 22,
-29); bug runs could not write the migration or the KNOWN_BROKEN entry a fix had to change (2, 8, 26, 27)."""
+"""What the 2026-12-02 bench (30 ERP cases, ~/projects/erp-bench-tuning) found the harness doing wrong, each pinned.
+Seven plans closed in round 5 with the cause unproven and no diff (cases 1, 9, 12, 13, 15, 22, 29); bug runs could not
+write the migration or the KNOWN_BROKEN entry a fix had to change (2, 8, 26, 27)."""
 from helpers import fake_root, green_tracker, shaped
 
 from agentic_os_harness.engine import planner, replan

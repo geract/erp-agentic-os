@@ -37,7 +37,7 @@ def test_the_erp_reads_the_prompts_it_did(monkeypatch):
 
 
 def test_the_erp_plans_with_the_steps_it_did():
-    # 2026-12-02: PLAN_REPORT keeps every ask, a step per symptom and the KNOWN_BROKEN list (the bench against jerabot).
+    # 2026-12-02: PLAN_REPORT keeps every ask, a step per symptom and the KNOWN_BROKEN list (the bench).
     # 2026-12-02 later: an error the API answers is proven by a request test, not a mocked API (case 29).
     assert digest(planner.TEMPLATES) == "1891da3be0f2"
 

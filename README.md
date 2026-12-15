@@ -2,7 +2,7 @@
 
 An autonomous coding agent that develops a multi-tenant ERP from the outside. It fixes bugs, adds behaviour, deletes dead code, refactors, answers questions about the codebase and commits reviewed changes. The ERP is one git repository with two components: a **Ruby on Rails 8.1 API** (Minitest) in `api/` and a **React 19 + Vite + TypeScript frontend** (vitest) in `frontend/`.
 
-It is a harness, not a chat wrapper, and it has two engines. The default, `steps`, classifies each instruction into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step the model works on ends only when it calls `finish_step` and the harness accepts the evidence. A build is then judged mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. The other engine, `skill`, runs the jerabot skill on the instruction: it is the reference the step engine is tuned against, and runs only when asked for ([Engines](#engines)). With either engine, every run is traced to [Arize Phoenix](https://phoenix.arize.com/) and recorded as an episode.
+It is a harness, not a chat wrapper. It classifies each instruction into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step the model works on ends only when it calls `finish_step` and the harness accepts the evidence. A build is then judged mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. Every run is traced to [Arize Phoenix](https://phoenix.arize.com/) and recorded as an episode.
 
 ---
 
@@ -48,7 +48,7 @@ Question: how does TenantScoped restrict a model's queries to the current organi
 Commit: record the changes in the working tree.
 ```
 
-the step engine, the default, does this:
+the harness does this:
 
 1. **Classifies** the instruction into one of six families: `bug`, `add`, `delete`, `refactor`, `question`, `commit`.
 2. **Builds a plan** from the family's template, for example `reproduce → diagnose → fix → gates → report` for a bug.
@@ -66,8 +66,7 @@ The ERP itself is a multi-tenant system covering inventory/WMS, point of sale, C
 
 ```mermaid
 flowchart TD
-    CLI["cli.py<br/>one-shot · REPL · --resume"] -- "AGENT_ENGINE=skill" --> Skill["engine/skill.py: SkillEngine<br/>claude -p /jerabot"]
-    CLI -- "default, and the REPL" --> Engine
+    CLI["cli.py<br/>one-shot · REPL · --resume"] --> Engine
     CLI --> Render["render.py<br/>the printed answer"]
 
     subgraph Engine["engine/ — Engine (loop.py), one class made of mixins"]
@@ -97,11 +96,7 @@ flowchart TD
     Episode --> Episodic[("var/episodes/<br/>episodes.jsonl")]
     Open -. recall .-> Semantic
 
-    Skill --> Episodic
-    Skill --> ERP
-
     Engine -. spans .-> Phoenix[("Arize Phoenix<br/>traces · prompts · experiments")]
-    Skill -. spans .-> Phoenix
     Prompts["prompts.py"] -. fetch .-> Phoenix
 
     Files --> ERP[("ERP_ROOT<br/>api/ (Rails) · frontend/ (React)")]
@@ -120,7 +115,7 @@ Key design points:
 
 ### How the engine is put together
 
-The skill engine is one module, `engine/skill.py`. The rest of this section is about the step engine: `Engine` (`engine/loop.py`) is one class assembled from mixins, one per reason to change. `loop.py` itself only carries a run across its steps: `_open` (family, plan, what a resumed episode hands over, guidance), then `_advance` for each step and `_after_done` / `_after_failed` for what follows it.
+`Engine` (`engine/loop.py`) is one class assembled from mixins, one per reason to change. `loop.py` itself only carries a run across its steps: `_open` (family, plan, what a resumed episode hands over, guidance), then `_advance` for each step and `_after_done` / `_after_failed` for what follows it.
 
 | Part | Module | What changes there |
 |---|---|---|
@@ -165,8 +160,7 @@ agentic_os_harness/
   prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
   telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
   engine/
-    skill.py           SkillEngine: the tuning's reference (AGENT_ENGINE=skill), a run of the jerabot skill through `claude -p`
-    loop.py            Engine, the step engine: a run across its steps (open, advance, what follows a step that closed or failed)
+    loop.py            Engine: a run across its steps (open, advance, what follows a step that closed or failed)
     rounds.py          Rounds: one step's rounds (what the model is told, its calls, how each is answered)
     calls.py           the tool calls a model writes as text, read back as calls
     resume.py          how a run continues a recorded episode: the four --resume modes
@@ -246,7 +240,7 @@ scripts/
 tests/
   conftest.py          pins the ERP profile, turns tracing off, skips the machine-bound tests under CI
   helpers.py           what the tests share: fake roots, suites and engines, plans and outputs recorded from real runs
-  test_<area>.py       390 tests by area (backends, cli, engine runs, gates, graph, planner, tools, tracking, ...)
+  test_<area>.py       380 tests by area (backends, cli, engine runs, gates, graph, planner, tools, tracking, ...)
   test_layers.py       the direction the imports keep: nothing below the engine imports it
   test_core.py         the tools' tests; run as a script it still runs every check without pytest
 corpus/                (gitignored) Rails guides, Ruby docs, gem READMEs, books (PDF)
@@ -263,8 +257,8 @@ var/                   (gitignored) graph, records, community reports, episodes,
 | **Ruby with Prism** (`ruby -rprism` must load) | parse gates, graph extractors, `self_check`, `remove_method`. `ruby_bin()` looks on `PATH`, then `/usr/local/bin` and `/opt/homebrew/bin`, and skips macOS's system Ruby 2.6. |
 | **Node.js** with the frontend's `node_modules` installed | `ts_dump.mjs`, `ts_parse.cjs`, vitest, tsc, eslint. Without `frontend/node_modules/typescript`, the graph covers the API only and TS writes skip the parse gate. |
 | **PostgreSQL + pgvector** | the `chunks` table behind research and semantic memory |
-| **Arize Phoenix** server | traces, prompt storage and eval experiments. Required by both engines: the preflight stops the run when the server does not answer |
-| The **`claude` CLI** (Claude Code) | the step engine's `claude-cli` backend, and the skill engine. The preflight requires it in every one-shot run. The step engine can take its model from any **OpenAI-compatible** `/chat/completions` endpoint instead (`AGENT_BACKEND=api`) |
+| **Arize Phoenix** server | traces, prompt storage and eval experiments. Required: the preflight stops the run when the server does not answer |
+| The **`claude` CLI** (Claude Code) | the `claude-cli` backend. The preflight requires it in every one-shot run. The engine can take its model from any **OpenAI-compatible** `/chat/completions` endpoint instead (`AGENT_BACKEND=api`) |
 | The **ERP checkout**: `ERP_ROOT/api` (Rails, `bin/rails`, `bin/rubocop`) and `ERP_ROOT/frontend` | the code under work |
 | `git`, `grep`, `ps`, `pgrep`, `psql` | tools and eval preflight |
 
@@ -291,7 +285,7 @@ ERP_ROOT=/path/to/erp                      # contains api/ and frontend/
 AGENT_BACKEND=claude-cli                   # or "api" for an OpenAI-compatible endpoint
 AGENT_MODEL=opus                           # model alias passed to the backend
 AGENT_EFFORT=high                          # claude-cli only
-AGENT_MODEL_LIGHT=sonnet                   # the step engine's short calls; always at effort "low"
+AGENT_MODEL_LIGHT=sonnet                   # the engine's short calls; always at effort "low"
 PHOENIX_COLLECTOR_ENDPOINT=http://localhost:6006
 AGENT_VECTOR_DB=dbname=agentic_os_harness  # psycopg DSN
 AGENT_BASELINE_RUNS=54                     # Rails suite run count the gates must reach
@@ -311,7 +305,7 @@ uv run python seed_prompts.py                 # all prompts
 uv run python seed_prompts.py family-bug judge # only the named ones
 ```
 
-Each run creates a new version of `erp-<name>` and tags it `production`. **Without this step every run of the step engine fails in `classify`**, because the harness has no instructions. The prompts are: `classify`, `understand`, `system`, `build`, `family-{bug,add,delete,refactor,question,commit}`, `commit-groups`, `postmortem`, `judge`, `judge-answer`, `review`, `research-{plan,critic,write,check}`, `graph-report` and `graph-overview`.
+Each run creates a new version of `erp-<name>` and tags it `production`. **Without this step every run fails in `classify`**, because the harness has no instructions. The prompts are: `classify`, `understand`, `system`, `build`, `family-{bug,add,delete,refactor,question,commit}`, `commit-groups`, `postmortem`, `judge`, `judge-answer`, `review`, `research-{plan,critic,write,check}`, `graph-report` and `graph-overview`.
 
 ### 4. Create the vector database
 
@@ -394,7 +388,7 @@ This refreshes the graph whenever a `.rb`/`.ts`/`.tsx` file under `api/{app,lib,
 uv run agentic-os-harness "The test suite is failing. Find the bug and fix it at the root cause."
 ```
 
-Progress streams as `[kind] text` lines. With the step engine:
+Progress streams as `[kind] text` lines:
 
 ```text
 [plan] reproduce: Run the test suite and capture the failing output
@@ -413,19 +407,11 @@ result: success (completed) after 14 rounds, 212.4s, tokens 96233 new + 316000 c
 
 The exit code is `0` when the result is `success`, `planned` or `paused`, and `1` otherwise.
 
-**Declaring the family** (step engine). An instruction that starts with `<family>:`, such as `Question: ...`, `Refactor: ...` or `Commit: ...`, skips the classifier call, which saves about 3 s.
-
-### Engines
-
-`AGENT_ENGINE=steps`, the default, is the step engine: the rest of this document describes it. The evals and the REPL run on it whatever `AGENT_ENGINE` says.
-
-`AGENT_ENGINE=skill` runs the jerabot skill itself, as the reference to tune the step engine against. It makes the call the bench made for its jerabot arm (`claude -p "/jerabot <instruction>" --model $AGENT_MODEL --effort $AGENT_EFFORT --output-format stream-json --verbose --dangerously-skip-permissions`) from a clean login shell in `ERP_ROOT`. A plan, meaning a turn that wrote nothing and ends with a `Rollback:` line, waits for the user's word. `ok` sends `OK` to the same session (`--resume <session>`), and other words go to it as they are. The answer prints exactly as the skill wrote it.
-
-The episode records the files git sees changed by each turn, plus the tokens, cost and time of every turn. None of the step engine's machinery applies here: families, gates, review, graph seeding, lessons and the postmortem. How the two are compared is in [Tuning against jerabot](#tuning-against-jerabot).
+**Declaring the family.** An instruction that starts with `<family>:`, such as `Question: ...`, `Refactor: ...` or `Commit: ...`, skips the classifier call, which saves about 3 s.
 
 ### Approval
 
-With either engine, a run that reaches a plan prints it and waits for your word. The process stays alive and reads it from `var/approvals/<first 8 characters of the trace id>`:
+A run that reaches a plan prints it and waits for your word. The process stays alive and reads it from `var/approvals/<first 8 characters of the trace id>`:
 
 ```sh
 echo ok > var/approvals/4d2f9733
@@ -463,15 +449,13 @@ agentic-os-harness> /reset     # new Engine and a new Phoenix session
 agentic-os-harness> /quit
 ```
 
-The REPL always runs the step engine and never stops for approval. All episodes of one session share a Phoenix session id.
+The REPL never stops for approval. All episodes of one session share a Phoenix session id.
 
-> **Note:** both engines edit the ERP working tree in place. The skill engine runs Claude Code with `--dangerously-skip-permissions`, so only the skill's own rules hold it back. In the step engine, `commit` is the only family that runs `git commit`, and it stages only the files it names; its `publish` step is the only thing that pushes, and it pushes only the branch the harness created, never the one it came from.
+> **Note:** the engine edits the ERP working tree in place. `commit` is the only family that runs `git commit`, and it stages only the files it names; its `publish` step is the only thing that pushes, and it pushes only the branch the harness created, never the one it came from.
 
 ---
 
 ## How a run works
-
-From here to [Reflection](#reflection), everything describes the step engine (the default, the REPL and the evals).
 
 Steps 1 to 3 are `Engine._open` (`engine/loop.py`), 4 to 7 are `Engine._advance` and what it calls, 8 is `engine/episode.py`.
 
@@ -510,7 +494,7 @@ Interrupts (Ctrl+C, SIGHUP, SIGTERM) still record the episode, with stop reason 
 
 **The plan and the report.** In the four families that write, two texts are printed for the user: the plan and, after the build, the report.
 
-- **The plan** is the evidence of the plan step (`diagnose`, `locate`, `confirm`), written by the model in the shape of a jerabot plan, with labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `**Risks:**` one line and `Discarded:`. Its numbered steps become the plan items the build is accounted by. A plan out of shape is refused once.
+- **The plan** is the evidence of the plan step (`diagnose`, `locate`, `confirm`), written by the model in a fixed shape, with labels in English and text in the language of the instruction: `**Goal:**` one line, `**Prior art:**` one line, numbered steps (`file:line`, the change, the gate that proves it), `**Risks:**` one line and `Discarded:`. Its numbered steps become the plan items the build is accounted by. A plan out of shape is refused once.
 - **The report** is composed by the harness (`engine/report.py`): the plan's Goal, each item with the line the build wrote for it (or why it was deferred), the review's findings and the files no gate read.
 
 `render_answer` (`agentic_os_harness/render.py`) prints an `Evidence:` line it counts itself (files read and written, graph calls, what each gate said) above the text, and `**Files:**`, `**Items:**`, `**Rollback:**` (`git -C <repo> checkout -- …` of what was written, or a `git revert` once it is committed), `**Verify:**` (the gate lines) and `**Unchecked:**` below it, with the icons 📁 ↩️ ✅ ⚠️. A plan also opens with a fenced block of five lines (`Goal:`, `Files:`, `Steps:`, `Rollback:`, `Verify:`), to be read alone before the detail, and the harness's reading of the instruction (`**Understood:**`). The labels print as headings with a fixed icon (`## 🎯 Goal`, `## 🔁 Prior art`, `## 🪜 Steps`, `## 🚧 Risks`, `## ✂️ Discarded`). Every other step's evidence is the gate's and is never printed.
@@ -800,7 +784,7 @@ For each task, `run_task`:
 1. resets the eval worktree to `BASE_SHA`;
 2. runs a **preflight**, which fails on orphaned `Rails test worker` processes, open sessions on `erp_backend_test*` databases, or a red baseline suite, and records the baseline run count;
 3. injects the mutation;
-4. runs the step engine with memory off and the postmortem deferred;
+4. runs the engine with memory off and the postmortem deferred;
 5. collects the files touched, the diff (including reversal of the mutation, which `git diff` would hide) and numstat;
 6. plants the hidden tests, runs the task's suite and `self_check`;
 7. grades the diff with the LLM **judge** and a question's answer against its **facts**;
@@ -815,33 +799,6 @@ Results go to a Phoenix **experiment** named `<split>:<backend>:<model>:<effort>
 **Judge** (`evals/judge.py`): scores the diff on `root_cause` (40), `minimality` (25), `conventions` (20) and `tests` (15), each from 1 to 5. The flags `assertion_changed` and `stub_created` cap the score at 1; `behaviour_changed` caps it at 2. `facts()` labels each reference fact of a question. `evals/judge_cases/` holds 8 diffs and 6 answers labelled by hand; `python -m evals.judge` prints where the judge agrees with them.
 
 The process prints a per-task `n/k pass` summary, with `FLAKY` or `FAIL` where they apply, and exits non-zero unless every row passed.
-
-### Tuning against jerabot
-
-The goal is that the step engine gets the same result as the jerabot skill, or a better one, by itself. The bench that measures it is not in this repository: it is `~/projects/erp-bench-tuning` (`bench.sh`, `score.py` and the 30 ERP cases of `cases.tsv`). Each case runs on its own copy of the ERP, every arm gets the same two words (the case, then `OK`), and a blind judge compares the answers and the diffs.
-
-| Arm | What runs |
-|---|---|
-| `jerabot` | the skill, called directly: the reference |
-| `jerabot2` | the skill again: how far it drifts from itself |
-| `harness` | this harness with its default engine, `steps` |
-
-```sh
-cd ~/projects/erp-bench-tuning
-PASS=<dir> zsh bench.sh 8 14 15 18 29           # the three arms, into <dir>/case<N>/
-ITER=6 ARMS=harness zsh bench.sh 8 14 15 18 29  # only the harness, against the saved reference, into iter6/
-ITER=6 python3 score.py                         # tokens, time, cost and verdicts of that iteration
-```
-
-Without `PASS` or `ITER`, `bench.sh` deletes `case<N>/`, the saved reference, and runs it again.
-
-| Measured | Same result as the skill |
-|---|---|
-| Step engine, first pass | 7 of 30 |
-| Step engine after five tuning iterations, pilot cases 8, 14, 15, 18 and 29 only | 3 of 5 |
-| The skill against itself | 9 of 20 |
-
-The tuned step engine has not been measured on the 30 cases. The skill's arms run on `claude-opus-5-5`, pinned in `bench.sh`; the harness takes `AGENT_MODEL` from `.env`.
 
 ### Annotating hand-launched runs
 
@@ -927,17 +884,14 @@ a path is recognised by having a directory in it, so a file at the top of the re
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AGENT_ENGINE` | `steps` | `steps`: the step engine (`engine/loop.py`); `skill`: the run is the jerabot skill itself (`engine/skill.py`), the tuning's reference. A `--resume` stays on the engine that recorded the episode |
-| `AGENT_SKILL` | `jerabot` | The skill the `skill` engine runs as `/<name> <instruction>` |
-| `AGENT_SKILL_TIMEOUT` | `3600` | Seconds one `claude -p` turn of the `skill` engine may take |
 | `AGENT_APPROVAL_WAIT` | `3600` | Seconds a run waits at its plan for a word in `var/approvals/<trace>` |
 | `CLAUDE_BIN` | unset (`PATH`, then the usual install directories) | The `claude` binary |
 | `AGENT_PROFILE` | `erp` | The profile: a name under `profiles/` or the path of a `.toml` |
 | `AGENT_ROOT` | — (required; `ERP_ROOT` is still read) | Directory the profile's components sit under (the ERP: `api/` and `frontend/`) |
-| `AGENT_BACKEND` | `api` | The step engine's backend: `api` or `claude-cli` |
-| `AGENT_MODEL` | `opus` for the `skill` engine and claude-cli; required for api | Main model |
-| `AGENT_EFFORT` | `high` | Claude effort for the main model, in both engines |
-| `AGENT_MODEL_LIGHT` | unset (uses main) | Model for the step engine's short calls: classify, understand, commit groups, `graph_overview`, postmortem (effort fixed at `low`), and the community reports (`high`) |
+| `AGENT_BACKEND` | `api` | The engine's backend: `api` or `claude-cli` |
+| `AGENT_MODEL` | `opus` for claude-cli; required for api | Main model |
+| `AGENT_EFFORT` | `high` | Claude effort for the main model |
+| `AGENT_MODEL_LIGHT` | unset (uses main) | Model for the engine's short calls: classify, understand, commit groups, `graph_overview`, postmortem (effort fixed at `low`), and the community reports (`high`) |
 | `AGENT_MODEL_JUDGE` | unset (uses main) | Model for the eval judge (effort fixed at `high`) |
 | `AGENT_FALLBACKS` | unset | `provider:model,…` fallback candidates |
 | `AGENT_API_BASE` / `AGENT_API_KEY` | — | OpenAI-compatible endpoint (api backend) |
@@ -980,7 +934,7 @@ Delete `suite-cache.json` if the test database or environment changes without a 
 ## Development
 
 ```sh
-uv run pytest tests/ -q                   # 390 tests, 40 to 100 s
+uv run pytest tests/ -q                   # 380 tests, 40 to 100 s
 uv run pytest tests/test_gates.py -q      # one area: every file runs on its own
 uv run python tests/test_core.py          # every check without pytest (the ones that need a fixture are skipped)
 uv run ruff check .                       # E, F, W, B and C901 (McCabe ≤ 15 in the package); line length 130
@@ -1005,7 +959,7 @@ The tests build temporary fake roots and do not need the ERP, Phoenix or Postgre
 
 | Symptom | Likely cause |
 |---|---|
-| Every run of the step engine dies in `classify` | Prompts not seeded, or Phoenix unreachable at `PHOENIX_COLLECTOR_ENDPOINT` |
+| Every run dies in `classify` | Prompts not seeded, or Phoenix unreachable at `PHOENIX_COLLECTOR_ENDPOINT` |
 | `no ruby with prism found` | Only macOS's Ruby 2.6 is on `PATH`; install a modern Ruby (rbenv or Homebrew) |
 | `run_tests` times out and later suites hang | An orphaned `Rails test worker` holds a test-DB transaction. `run_tests` reaps orphans; `evals.run` preflight lists them along with open `pg_stat_activity` sessions. |
 | `semantic recall unavailable` / `memory not stored` on stderr | `AGENT_VECTOR_DB` wrong, or the `chunks` table or `vector` extension missing |

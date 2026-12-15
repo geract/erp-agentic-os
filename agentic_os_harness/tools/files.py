@@ -13,7 +13,7 @@ EXCERPT = 80  # characters shown on each side of a match when search_repo is giv
 SKIPPED_DIRS = {"node_modules", ".git"}
 # Shorter than this a file comes whole: read_file already sends up to 600 lines in one window, and of 90 outlines in the
 # 2026-12-02 bench 32 were asked again whole, a round each (case 29 planned around a form it had only outlined). Back at
-# 200 (iteration 3, with effort medium) the five pilot cases met jerabot in 3 of 5, against 5 of 5 here.
+# 200 (iteration 3, with effort medium) the bench's pilot cases met the bar in 3 of 5, against 5 of 5 here.
 OUTLINE_MIN_LINES = 600
 OUTLINE_MAX = 80  # declarations an outline lists; past this, only the top-level ones
 OUTLINE_LINE = re.compile(r"^\s{0,2}(?:export\s+|default\s+|async\s+|declare\s+)*"

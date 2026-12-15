@@ -22,7 +22,7 @@ PLAN_WINDOW = 60  # lines of a read from start_line while a plan is written, whe
 # Rounds of research before a bug's or an add's plan is written, unless the instruction says all/every. The plan's cost is
 # rounds times context: control run 66208fe5 and run fcde00df wrote the same plan after 12 rounds, and the files it
 # rests on were all read by round 6 (run fcde00df: $0.38, 372,220 cached). At 5, seven of the 30 cases of the 2026-12-02
-# bench against jerabot closed their plan in round 5 with the cause unproven and the file that held it unread.
+# bench closed their plan in round 5 with the cause unproven and the file that held it unread.
 PLAN_ROUNDS = 10
 
 
