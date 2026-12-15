@@ -25,8 +25,9 @@ class Report:
 
         def labelled(label: str) -> str:
             return next((line.strip() for line in plan_text.splitlines() if f"**{label}:**" in line), "")
-        lines = [labelled("Goal") or f"**Goal:** {plan.instruction}", labelled("Prior art") or "**Prior art:** none"]
-        lines += [labelled("Risks")] if labelled("Risks") else []
+        # The Goal only: Prior art, Risks, each step's planned text and Discarded are in the plan the user approved, and the
+        # report repeated them (case 29 of the 2026-12-02 pilot: 16,349 characters, retyped whole by the skill).
+        lines = [labelled("Goal") or f"**Goal:** {plan.instruction}"]
         counted = [i for i in plan.items if i.status != "gate"]
         written = tracker.written | tracker.written_before
         for item in counted:
@@ -39,7 +40,10 @@ class Report:
                            if p in item.targets + item.follows and p not in written and not layout.is_test(p)]
                 if claimed:
                     what += f" [not written: {', '.join(claimed)}]"
-            tail = {"done": f" - done: {what}" if what else " - done", "deferred": f" - deferred: {item.reason}",
+            if item.status == "done" and what:
+                lines.append(f"{item.n}. {what}")  # fix's line names the file:line and what changed there
+                continue
+            tail = {"done": " - done", "deferred": f" - deferred: {item.reason}",
                     "skipped": f" - skipped: {item.reason}"}.get(item.status, " - pending")
             lines.append(f"{item.n}. {item.text}{tail}")
         if not counted and build:
@@ -59,9 +63,6 @@ class Report:
             lines.append("Unchecked by the gates: " + ", ".join(unchecked))
         if tracker.gates_outcome:
             lines.append(f"Disputed by the build (notes `gates:`): {tracker.gates_outcome}")
-        discarded = next((k for k, line in enumerate(plan_text.splitlines()) if re.match(r"^\W*Discarded", line)), None)
-        if discarded is not None:
-            lines += [""] + plan_text.splitlines()[discarded:]
         step.status, step.evidence = "done", "\n".join(lines).rstrip()
         tracker.note_step_done()
         self.on_event("step", f"<- {step.name} done")

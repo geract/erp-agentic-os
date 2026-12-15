@@ -292,13 +292,16 @@ class Engine(FinishGates, Tracking, Seeding, Reproduce, GateStep, CommitSteps, R
     def _enter(self, run, step):
         """What changes the session before a step: a build in a session of its own, a rebase on the compacted transcript."""
         plan, tracker = run.plan, run.tracker
+        # AGENT_FRESH_BUILD=off keeps the build in the plan's session: what that session holds is read from the cache,
+        # which costs a tenth of a write and counts as no new token, where a fresh one writes the plan and its lines again.
         if step.name == "fix" and run.family in PROVEN_FAMILIES and tracker.rounds and not tracker.plan_trace \
-                and not run.prior and hasattr(self.llm, "restart") and planner.pending_items(plan):
+                and not run.prior and hasattr(self.llm, "restart") and planner.pending_items(plan) \
+                and os.environ.get("AGENT_FRESH_BUILD", "on") != "off":
             run.seeded = self._fresh_build(run.history, tracker, plan)
             run.system = prompts.get("build")
             run.guidance = ("The lines the plan cites are read below: do not read them again. There is no search here."
-                            + (" The existing tests are read-only for a bug; the only new file you may create is a test."
-                               if run.family == "bug" else ""))
+                            + (" A bug creates only the files the plan names and edits a test only where the fix makes it "
+                               "untrue, never to match broken code." if run.family == "bug" else ""))
         if step.name in REBASE_STEPS and hasattr(self.llm, "rebase"):
             # Run b7162acf's verify ran 7 chats at 108-117k tokens each on a session that held every file read
             # and every edit of the build; the report needs the gates' lines, which the plan state carries.

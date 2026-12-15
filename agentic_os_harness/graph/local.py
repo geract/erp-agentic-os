@@ -9,6 +9,7 @@ from agentic_os_harness.tools.format import ToolResult
 # are bigger than that (ProductVariant: 75 dependents). A question that says "all views" needs them all.
 _graph: nx.DiGraph | None = None
 DEF = re.compile(r"\s*def\s+(?:self\.)?(\w+[?!=]?)")
+SIMILAR = 40  # names a missed query suggests
 
 
 def graph() -> nx.DiGraph:
@@ -40,7 +41,10 @@ def graph_query(name: str) -> ToolResult:
     g = graph()
     if name not in g:
         matches = sorted(n for n in g if name.lower() in n.lower())
-        return ToolResult(False, error=f"{name} is not a node" + (f"; similar: {', '.join(matches)}" if matches else ""))
+        # The neighbours stay uncapped (above); the guesses do not: graph_query("frontend/src") answered 115,441
+        # characters of every node under it, twice in one run (case 8 of the 2026-12-02 bench).
+        shown = ", ".join(matches[:SIMILAR]) + (f", +{len(matches) - SIMILAR} more" if len(matches) > SIMILAR else "")
+        return ToolResult(False, error=f"{name} is not a node" + (f"; similar: {shown}" if matches else ""))
     data = g.nodes[name]
     lines = [f"{name} kind={data.get('kind')} file={located(g, name) or data.get('file', '') + ':'}"]
     # Each neighbour carries its own path:line: the engine surfaces those files the way it surfaces

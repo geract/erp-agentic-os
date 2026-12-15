@@ -134,7 +134,7 @@ def test_the_gates_run_side_by_side_and_report_in_order(monkeypatch):
 
 
 def test_a_file_of_many_lines_comes_as_an_outline_while_a_plan_is_written(root):
-    (root / "big.ts").write_text("export function a() {\n" + "  x()\n" * 300 + "}\nexport const b = 1\n")
+    (root / "big.ts").write_text("export function a() {\n" + "  x()\n" * 700 + "}\nexport const b = 1\n")
     (root / "small.ts").write_text("export const c = 1\n")
     tracker = BudgetTracker()
     eng = Engine.__new__(Engine)
@@ -143,7 +143,7 @@ def test_a_file_of_many_lines_comes_as_an_outline_while_a_plan_is_written(root):
     outline = eng._read_args("read_file", {"path": "big.ts"}, plan, step, tracker)
     assert outline["outline"] is True
     result = files.read_file(**outline)
-    assert "1: export function a() {" in result.content and "303: export const b = 1" in result.content
+    assert "1: export function a() {" in result.content and "703: export const b = 1" in result.content
     assert "x()" not in result.content
     assert "outline" not in eng._read_args("read_file", {"path": "small.ts"}, plan, step, tracker)
     assert "outline" not in eng._read_args("read_file", {"path": "big.ts", "end_line": 5}, plan, step, tracker)
@@ -309,9 +309,9 @@ def test_the_plan_research_has_a_number_of_rounds_unless_the_instruction_says_al
     eng, tracker = Engine.__new__(Engine), BudgetTracker()
     plan, step = planner.build_plan("bug"), planner.Step("diagnose", "")
     plan.instruction = "el precio debe ser el costo"
-    tracker.rounds = 5
+    tracker.rounds = 10
     assert eng._research_left(step, plan, tracker, 0) == 0
-    tracker.rounds = 6
+    tracker.rounds = 11
     assert eng._research_left(step, plan, tracker, 0) == -1
     plan.instruction = "corrige todas las pruebas"
     assert eng._research_left(step, plan, tracker, 0) > 0
@@ -363,7 +363,7 @@ def test_the_baseline_is_asked_only_of_a_file_the_gate_found_something_in(root, 
 
 
 def test_in_fix_a_long_file_comes_first_as_its_outline(root):
-    (root / "big.ts").write_text("x\n" * 400)
+    (root / "big.ts").write_text("x\n" * 700)
     tracker, eng = BudgetTracker(), Engine.__new__(Engine)
     plan, fix = planner.build_plan("bug"), planner.Step("fix", "")
     plan.instruction = "cambia el precio"
@@ -427,7 +427,7 @@ def test_a_reproduce_still_running_does_not_hold_the_plan_and_ends_before_the_ne
     assert ("run_tests", {}) in eng._stale_gates(tracker)
 
 
-def test_a_bug_fix_may_edit_the_test_it_wrote_but_no_other():
+def test_a_bug_fix_may_edit_the_test_it_wrote_and_an_existing_one():
     from agentic_os_harness.engine.gates import refused
     assert not refused("bug", "edit_file", {"path": "api/test/x_test.rb"}, created={"api/test/x_test.rb"})
-    assert refused("bug", "edit_file", {"path": "api/test/y_test.rb"}, created={"api/test/x_test.rb"})
+    assert not refused("bug", "edit_file", {"path": "api/test/y_test.rb"}, created={"api/test/x_test.rb"})

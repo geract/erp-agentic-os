@@ -32,11 +32,14 @@ def test_the_erp_reads_the_prompts_it_did(monkeypatch):
     monkeypatch.setattr(cli, "load_env", lambda: None)
     import seed_prompts
     assert len(seed_prompts.PROMPTS) == 21
-    assert digest(seed_prompts.PROMPTS) == "d80216a32af5"
+    # 2026-12-02: the bug family's fix line lets a bug create the files its plan names and edit a test the fix makes untrue.
+    assert digest(seed_prompts.PROMPTS) == "5feb954fec58"
 
 
 def test_the_erp_plans_with_the_steps_it_did():
-    assert digest(planner.TEMPLATES) == "bb94b28ce28c"
+    # 2026-12-02: PLAN_REPORT keeps every ask, a step per symptom and the KNOWN_BROKEN list (the bench against jerabot).
+    # 2026-12-02 later: an error the API answers is proven by a request test, not a mocked API (case 29).
+    assert digest(planner.TEMPLATES) == "1891da3be0f2"
 
 
 # A project the harness has no adapter for: its profile describes each check as a command.

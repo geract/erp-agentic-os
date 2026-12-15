@@ -396,8 +396,9 @@ def test_the_approved_plan_builds_on_in_the_same_run_and_session():
     # The write closes the item and its new test runs green: the harness closes fix, no round to restate the plan.
     assert episode["rounds"] == 3 and (root / "api/test/models/a_test.rb").exists()
     report = episode["steps"][-1]["evidence"]
-    assert report.startswith("**Goal:** one test") and "- done: api/test/models/a_test.rb - written" in report, report
-    assert "Review: 0 finding(s) sent back to fix; last pass 0 finding(s)" in report and report.endswith("Discarded: nothing")
+    # Since 2026-12-02 a done item is fix's own line, and the plan's Discarded stays in the plan (Delta 1).
+    assert report.startswith("**Goal:** one test") and "1. api/test/models/a_test.rb - written" in report, report
+    assert "Review: 0 finding(s) sent back to fix; last pass 0 finding(s)" in report and "Discarded" not in report
 
     class Declines(Fake):
         pass

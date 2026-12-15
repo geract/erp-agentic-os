@@ -48,6 +48,8 @@ class Reading:
         # listed, and the five read whole (38,222 tokens) were re-sent on all its seven later rounds.
         self.owes_listings = True
         self.outlined: set[str] = set()  # files that already answered with their outline: asked again, they come whole
+        # Files this session was shown whole, by the round: read again unchanged they answer with a note (Rounds._already_whole).
+        self.shown_whole: dict[str, int] = {}
 
 
 class Refusals:

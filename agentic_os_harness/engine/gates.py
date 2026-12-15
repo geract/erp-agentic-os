@@ -14,6 +14,7 @@ from agentic_os_harness.tools import files
 NUMBERED = re.compile(r"^\s*\d+\.")
 GATES_NOTE = re.compile(r"^\s*gates:\s*(.+)$", re.M)  # a replanned fix's notes: why nothing is written for the finding
 OWED_READS = 6  # files a coverage refusal reads for the model; more is a map the notes should settle
+CAUSE_READS = 3  # files an unproven plan names and gets read for it (FinishGates._cause_confirmed)
 # snake_case and camelCase identifiers the instruction names: what a file dismissed unread may carry.
 IDENTIFIER = re.compile(r"\b[a-z]+(?:_[a-z]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b")
 DEFAULT_EXPORT = re.compile(r"^export default (\w+)\s*;?\s*$", re.M)
@@ -47,6 +48,9 @@ def edited(evidence: str) -> list[str]:
 
 
 UNAVAILABLE = re.compile(r"could not run|not installed|No such file|command not found|exited 12[67]|env exited \d")
+# A runner that exits with no summary on a component where the run created a file: the file made it exit (case 5 of the
+# 2026-12-02 bench, a new vitest test), and fix can mend it; the run paused as if vitest were missing.
+ENV_EXIT = re.compile(r"env exited \d")
 
 
 def suite_of(summary: dict) -> str:
@@ -60,7 +64,9 @@ def unavailable_gates(tracker, owed: dict[str, list[str]]) -> list[str]:
     # A runner error already opens with the tool's name (tracking._track); a gate line does not.
     said = {**{name: f"{name}: {line}" for name, line in tracker.gates.items()}, **tracker.runner_errors}
     checks = [check for name in owed for check in layout.checks(name)]
-    down = [said[check.name] for check in checks if check.name in said and UNAVAILABLE.search(said[check.name])]
+    down = [said[check.name] for check in checks if check.name in said and UNAVAILABLE.search(said[check.name])
+            and not (UNAVAILABLE.search(ENV_EXIT.sub("", said[check.name])) is None
+                     and set(owed.get(check.component, ())) & tracker.created)]
     for check in checks:
         if (check.role == "test" and check.installed is not None and not check.installed() and check.name not in said
                 and any(layout.is_test(p) for p in owed[check.component])):
@@ -103,12 +109,9 @@ def refused(family: str, name: str, args: dict, forbidden=(), red=(), created=()
         default = DEFAULT_EXPORT.search(content)
         if default and default.group(1) in NAMED_EXPORT.findall(content):
             return f"{default.group(1)} is exported twice (named and default): export it once, as the instruction names it"
-    # Runs created stub files for classes they could not find, and rewrote assertions to match the bug. A new test
-    # file weakens no assertion, and the render gate asks for one: run dcc41ecc's fix could not write it and stopped.
-    if family == "bug" and name == "write_file" and not layout.is_test(path):
-        return "a bug fix changes existing files; the only new file is a test"
-    if family == "bug" and name == "edit_file" and layout.is_test(path) and path not in created:
-        return "the bug is in the code under test; the existing tests are read-only for this task"
+    # A bug may create files and edit existing tests: the 2026-12-02 bench had fixes that needed a migration (case 2) and
+    # a fixed route taken out of api_routes_sweep_test.rb's KNOWN_BROKEN (cases 8, 26, 27), and the runs paused red. A
+    # weakened assertion is the review's to block: it reads the diff of every file the run wrote.
     # The runs >= baseline floor in verify catches deleted tests, not weakened assertions.
     if family == "refactor" and name == "edit_file" and layout.is_test(path) and path not in created:
         return "a refactor preserves behaviour; the existing tests are read-only for this task"
@@ -124,9 +127,9 @@ def unchecked_writes(tracker) -> list[str]:
 READING_STEPS = ("locate", "diagnose")
 # What finish_step must pass, in this order: the first refusal is the one the model hears, so the order is behaviour.
 # A new gate is a method of FinishGates that takes the Finish and answers True or why not, and its name here.
-FINISH_GATES = ("_no_change_stands", "_review_read", "_commit_made", "_published", "_build_wrote", "_items_closed",
-                "_delete_clear", "_dismissals_hold", "_listed_read", "_edits_read", "_cites_code", "_cites_shown",
-                "_shaped", "_plan_covers")
+FINISH_GATES = ("_cause_confirmed", "_no_change_stands", "_review_read", "_commit_made", "_published", "_build_wrote",
+                "_items_closed", "_delete_clear", "_dismissals_hold", "_listed_read", "_edits_read", "_cites_code",
+                "_cites_shown", "_shaped", "_plan_covers")
 
 
 @dataclass
@@ -206,6 +209,35 @@ class FinishGates:
                                                  f"{targets[0]}: nothing is written; lift the restriction to build this plan")
                 tracker.seen_paths.add(targets[0])
         return no_change
+
+    @staticmethod
+    def _cause_confirmed(finish):
+        """A bug's or an add's plan that writes nothing, or calls its cause unproven, while a file it rests on came only as
+        an outline or was never read: refused once, and the harness reads those files whole for the model. Seven plans of
+        the 2026-12-02 bench closed so (case 9 dismissed bin_stocks_controller.rb as "not read"; case 29 planned around
+        ExchangeRateForm.tsx from its outline), and jerabot found the cause in exactly those files."""
+        step, tracker, family = finish.step, finish.tracker, finish.family
+        # The plan's own words only: a confident no_change (case 14 of iteration 2, "the source is already fixed") was right,
+        # and the refusal seeded 39,156 characters it did not need.
+        if (family not in ("bug", "add") or step.name != planner.PLAN_STEP.get(family)
+                or not planner.UNCONFIRMED.search(finish.evidence + "\n" + finish.no_change)
+                or "cause:" + step.name in tracker.coverage_nudged):
+            return True
+        # Only what the plan itself names (its evidence, notes or no_change, by path or file name): in the pilot, case 14's
+        # right answer was "nothing to change" and a refusal over every surfaced file cost a 69,000-character round.
+        said = "\n".join((finish.evidence, finish.args.get("notes") or "", finish.no_change))
+        unread = sorted(path for path in (tracker.outlined | tracker.surfaced) - tracker.files_read
+                        if (path in tracker.outlined or path not in tracker.ranges_read) and files.resolve(path) is not None
+                        and (path in said or path.rsplit("/", 1)[-1] in said))
+        if not unread:
+            return True
+        tracker.coverage_nudged.add("cause:" + step.name)
+        # The whole file, as one range from line 1 to its last: an owed read of a long file comes as its outline otherwise.
+        tracker.owed_reads = [{"path": p, "start_line": 1, "end_line": max(1, len(files.resolve(p).read_text(errors="replace")
+                                                                                   .splitlines()))} for p in unread[:CAUSE_READS]]
+        return ("the plan leaves its cause unproven while files it rests on came only as an outline or were never read: "
+                + ", ".join(unread) + f"; the first {len(tracker.owed_reads)} are read for you below, whole. Confirm the cause "
+                "in them (run_runner or a red test when it has to run) and write the whole plan again with finish_step")
 
     @staticmethod
     def _no_change_stands(finish):
@@ -483,8 +515,19 @@ class FinishGates:
         the bundle is collected first, so what it does to the tree (proof reverts files) never reaches the review."""
         read = tracker.files_read | tracker.ranges_read | tracker.read_before
         earlier = tracker.review if tracker.review_at >= 0 and tracker.review is not None else None
-        changed = sorted(tracker.changed_since_review) if earlier is not None else sorted(tracker.written)
-        bundle = review.collect(changed, read, earlier=earlier, written=sorted(tracker.written))
+        if earlier is not None:  # what was inherited never went back to fix: a delta review does not re-judge it
+            earlier = [f for f in earlier if not f.get("inherited")]
+        # A resumed build reviews what the run before it wrote too: with this run's writes alone, the resumed case 8 of
+        # the 2026-12-02 bench sent a bundle with no diff, and "no code could be reviewed" paused it twice.
+        written = sorted(tracker.written | tracker.written_before)
+        changed = sorted(tracker.changed_since_review) if earlier is not None else written
+        if not written:
+            if beside is not None:
+                beside()
+            tracker.review, tracker.review_at, tracker.review_error = [], tracker.writes, ""
+            self.on_event("note", "review: nothing written to review")
+            return
+        bundle = review.collect(changed, read, earlier=earlier, written=written)
         if asked and earlier is None:
             # First, so the BUNDLE_LIMIT cut never takes it. Not on a second pass, which holds only the files written
             # since the first: run 9efb9538's held one new test, and the asks read against it came back "not delivered".

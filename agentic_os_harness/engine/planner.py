@@ -26,7 +26,9 @@ HEAD = re.compile(r"\s[—–-]\s")
 # A step the plan itself calls a guess. The prompts tell the model to write the word (run_runner's description, family-bug);
 # run ad907ae9 wrote "Causa sin confirmar (no se leyó ListFilterBar.tsx)", the step was built like any other and its
 # client-side filter hid the rows the server had matched by barcode.
-UNCONFIRMED = re.compile(r"sin confirmar|no confirmad[ao]|unconfirmed|not confirmed", re.I)
+# "unproven" and its Spanish forms: the seven plans of the 2026-12-02 bench that closed without a cause said it that way.
+UNCONFIRMED = re.compile(r"sin confirmar|no confirmad[ao]|unconfirmed|not confirmed|unproven|no demostrad[ao]|sin probar|"
+                         r"no probad[ao]", re.I)
 UNCONFIRMED_REASON = "the plan calls its cause unconfirmed: not built until it is confirmed"
 CLOSING = re.compile(r"(?:cierre|closing|close|final\w*|verif\w*|check|corre\w*|ejecuta\w*|run|gates?|suite|run_\w+|"
                      r"rubocop|tsc|eslint|vitest|self_check)\b", re.I)
@@ -66,7 +68,11 @@ PLAN_REPORT = ("finish_step's evidence here is the plan the user approves before
                "ask unmet for some value (a price that still shows nothing at 0) is a step, not a risk; Discarded: one "
                "bullet per thing you will not touch, with why. Every area the Understood line names is a numbered step or a "
                "Discarded line. Every ask the Understood line numbers is answered: the step that answers it, or the "
-               "Discarded line that says why nothing changes for it, ends with (ask N)")
+               "Discarded line that says why nothing changes for it, ends with (ask N); an ask is Discarded only when "
+               "the code already satisfies it, citing the file:line that does, never for size or cost; a report of "
+               "several symptoms gets one numbered step per symptom; when the frontend and the API disagree, the side "
+               "that departs from what its sibling endpoints or screens do is the one that changes; a test that lists "
+               "known-broken routes or cases (KNOWN_BROKEN) is updated by the step whose fix makes its entry pass")
 # The fix's evidence is the report's body: run 80f36044 paid a verify step of the model (5 chats, $0.25, 63 s) to
 # re-run gates by hand and write a report the harness already had the parts of.
 FIX_EVIDENCE = ("finish_step's evidence: one line per plan item, `N. file:line - what changed`, in the language of the "

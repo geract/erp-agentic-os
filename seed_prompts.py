@@ -186,9 +186,10 @@ diagnose   name the files involved and state the root cause citing file:line
            (a compiled build, a generated file, the environment), search it
            with search_repo and its path. Its evidence is the plan the user
            approves (the system rules say its shape); the run stops there
-fix        edit the existing code at the cause; the only file you may create is
-           a new test,
-           and the existing tests are read-only for this family. Edit every
+fix        edit the code at the cause; create the files the plan's steps name (a
+           migration, a test), and edit an existing test only where the fix makes
+           it untrue (a list of known-broken cases it repairs), never to match
+           broken code. Edit every
            file and write every test in one reply, each test as short as the one
            behaviour it proves, then {{SUITES}} with the tests'
            paths: the gates run every check after you.

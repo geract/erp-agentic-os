@@ -58,6 +58,7 @@ class BudgetTracker(*PARTS):
             self.created.add(path)  # the report's Rollback line deletes these and checks out the rest
         self.writes += 1
         self.changed_since_review.add(path)
+        self.shown_whole.pop(path, None)  # what the session saw of it is no longer the file
         # A write invalidates the earlier green signals of its component: they described other code. A file of none
         # counts for all.
         side = self.side_of(path)

@@ -2,7 +2,8 @@ from agentic_os_harness import layout
 from agentic_os_harness.engine import planner
 from agentic_os_harness.engine.budget import ROUNDS_PER_ITEM
 
-MAX_REPLANS = 2  # master plan: at most two replans per step
+# Four: at two, a review finding or a red gate left over paused three runs of the 2026-12-02 bench (cases 2, 23, 30).
+MAX_REPLANS = 4
 
 
 def failing_item(plan, failure: str):

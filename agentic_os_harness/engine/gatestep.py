@@ -133,7 +133,9 @@ class GateStep:
                 # No reviewer read the diff: the gates are not green, whatever the suites said (147 of 154 recorded
                 # builds passed here with "Review: unavailable"). The run pauses; --resume asks again.
                 return f"review unavailable: {tracker.review_error}"
-            blocking = [f for f in tracker.review or [] if f["category"] in ("critical", "bug_risk")]
+            # An inherited finding (a defect the diff copied or left where it was) goes to the report, not back to fix:
+            # case 8 of the 2026-12-02 bench spent four replans and paused on an N+1 in a service the run never wrote.
+            blocking = [f for f in tracker.review or [] if f["category"] in ("critical", "bug_risk") and not f.get("inherited")]
             if blocking:
                 tracker.review_sent += blocking
                 return ("review findings: " + "; ".join(f"[{f['category']}] {f['file']}:{f['line']} - {f['description']}"

@@ -36,10 +36,11 @@ def test_locate_and_diagnose_need_a_read_file_outside_tests():
                               tracker) is True
 
 
-def test_bug_family_refuses_writes_under_test():
+def test_bug_family_writes_new_files_and_edits_tests():
     from agentic_os_harness.engine.loop import refused
-    assert refused("bug", "write_file", {"path": "api/app/models/product.rb"}), "new files in a bug fix"
-    assert refused("bug", "edit_file", {"path": "api/test/models/product_test.rb"})
+    # Since the 2026-12-02 bench: a fix may need a migration (case 2) or a KNOWN_BROKEN entry taken out (cases 8, 26, 27).
+    assert not refused("bug", "write_file", {"path": "api/app/models/product.rb"}), "new files in a bug fix"
+    assert not refused("bug", "edit_file", {"path": "api/test/models/product_test.rb"})
     # A new test file weakens no assertion: run dcc41ecc's render gate asked for one and this refusal forbade it.
     assert not refused("bug", "write_file", {"path": "api/test/x_test.rb"})
     assert not refused("bug", "write_file", {"path": "frontend/src/views/x/__tests__/X.test.tsx"})
@@ -50,7 +51,7 @@ def test_bug_family_refuses_writes_under_test():
     assert not refused("refactor", "edit_file", {"path": "api/app/models/product.rb"})
     assert not refused("add", "write_file", {"path": "api/test/models/new_test.rb"})
     # The frontend's tests sit next to the code (frontend/CLAUDE.md): src/**/__tests__/ and *.test.ts(x).
-    assert refused("bug", "edit_file", {"path": "frontend/src/utils/hooks/__tests__/useAuthority.test.ts"})
+    assert not refused("bug", "edit_file", {"path": "frontend/src/utils/hooks/__tests__/useAuthority.test.ts"})
     assert refused("refactor", "edit_file", {"path": "frontend/src/services/ApiService.test.ts"})
     assert not refused("bug", "edit_file", {"path": "frontend/src/utils/hooks/useAuthority.ts"})
 
@@ -62,7 +63,7 @@ def test_add_gates_need_more_runs_than_baseline():
     assert eng._gate_verdict(green_tracker(627), "bug") is True
 
 
-def test_replan_returns_to_fix_twice_then_stops():
+def test_replan_returns_to_fix_four_times_then_stops():
     from agentic_os_harness.engine import replan
     plan = planner.build_plan("bug")
     gates = plan.steps[3]
@@ -79,7 +80,8 @@ def test_replan_returns_to_fix_twice_then_stops():
     assert eng._accept_finish(fix, {"evidence": "app/models/x.rb"}, tracker) is not True, "fix must write again"
     tracker.note_write("app/models/x.rb")
     assert eng._accept_finish(fix, {"evidence": "app/models/x.rb"}, tracker) is True
-    assert replan.replan(plan, gates, tracker, "gates red") == "fix"
+    for _ in range(replan.MAX_REPLANS - 1):
+        assert replan.replan(plan, gates, tracker, "gates red") == "fix"
     assert replan.replan(plan, gates, tracker, "gates red") is None
     assert replan.replan(plan, plan.steps[1], tracker, "no new evidence") is None
 

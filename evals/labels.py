@@ -28,6 +28,7 @@ GATES = (
     ("run the test suite first", "suite_not_run"),
     ("no file has been written yet", "no_write"),
     ("every item of this plan writes a file the instruction forbids", "plan_forbidden"),  # the wording until 2026-11-07
+    ("the plan leaves its cause unproven", "cause_unproven"),  # since 2026-12-02: before no_change, which it may name
     ("no_change", "no_change_refused"),
     ("call git_status first", "status_not_run"),
     ("git_diff or read_file", "diff_not_read"),

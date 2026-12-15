@@ -21,8 +21,9 @@ from agentic_os_harness.tools import files, registry
 PLAN_WINDOW = 60  # lines of a read from start_line while a plan is written, when it names no end_line
 # Rounds of research before a bug's or an add's plan is written, unless the instruction says all/every. The plan's cost is
 # rounds times context: control run 66208fe5 and run fcde00df wrote the same plan after 12 rounds, and the files it
-# rests on were all read by round 6 (run fcde00df: $0.38, 372,220 cached).
-PLAN_ROUNDS = 5
+# rests on were all read by round 6 (run fcde00df: $0.38, 372,220 cached). At 5, seven of the 30 cases of the 2026-12-02
+# bench against jerabot closed their plan in round 5 with the cause unproven and the file that held it unread.
+PLAN_ROUNDS = 10
 
 
 @dataclass
@@ -132,9 +133,12 @@ class Rounds:
         elif args is None:
             content = "ERROR: the arguments were not valid JSON"
         elif research_over:
-            content = "ERROR: research is over: write the plan with finish_step, and name what you did not read in Discarded"
+            content = ("ERROR: research is over: write the plan with finish_step from what you read; name what you did "
+                       "not read in notes, not in Discarded")
         elif why := refused(plan.family, name, args, plan.forbidden, red_suites(tracker), tracker.created):
             content = f"ERROR: {why}"
+        elif name == "read_file" and (seen := self._already_whole(args, tracker)):
+            content = seen
         elif name == "edit_file" and args.get("path") not in tracker.files_read | tracker.ranges_read:
             # The finish gates check reads after the fact; this stops the blind edit itself. A range read
             # counts: edit_file matches `old` exactly once or refuses, and run dcc41ecc read jsonApi.ts
@@ -211,6 +215,17 @@ class Rounds:
         # and exploration is indistinguishable from a stuck loop (run 20260920-203815).
         self.on_event("tool", self._tool_line(name, args, result, tracker))
         return content, args
+
+    @staticmethod
+    def _already_whole(args: dict, tracker) -> str:
+        """A whole read of a file this session was already shown whole and that nothing wrote since: a note, not the file.
+        8-15% of what the pilot's plans read was such a repeat (service_order.rb, 14,502 characters, twice in 8a644ecb).
+        A range still reads, so a backend whose transcript was compacted can always have the lines back."""
+        path = args.get("path", "")
+        if args.get("end_line") or int(args.get("start_line") or 1) > 1 or args.get("outline") or path not in tracker.shown_whole:
+            return ""
+        return (f"{path} is already in this session, whole and unchanged since round {tracker.shown_whole[path]}: use what "
+                "was shown; read_file with start_line and end_line reads part of it again")
 
     @staticmethod
     def _research_left(step, plan, tracker, began: int) -> int:

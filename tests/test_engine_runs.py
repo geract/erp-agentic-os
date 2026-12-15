@@ -772,14 +772,14 @@ def test_the_gates_step_runs_every_gate_of_the_written_code_bases_itself():
         planner.refresh_items(plan, tracker)
         assert eng._run_auto(plan.steps[3], history, tracker, plan) == "done"
         report = plan.steps[3].evidence
-        assert report.startswith("**Goal:** buscar en todos\n**Prior art:** none\n"), report
-        assert "1. api/config/routes.rb — ruta - done: api/config/routes.rb:131 - GET /v1/stocks" in report, report
+        assert report.startswith("**Goal:** buscar en todos\n1. "), report
+        assert "1. api/config/routes.rb:131 - GET /v1/stocks" in report, report
         assert "Review: 0 finding(s) sent back to fix; last pass 1 finding(s); [typo] x:1 - d" in report, report
-        assert report.endswith("Discarded: nada más"), report
+        assert "Discarded" not in report, report
         from agentic_os_harness import cli
         rendered = cli.render_answer({"steps": [{"name": "report", "status": "done", "evidence": report}], "trace": [],
                                       "written": sorted(tracker.written), "files_read": [], "gates": {}, "items": []})
-        assert "## 🎯 Goal" in rendered and "## 🪜 Steps" in rendered and "## ✂️ Discarded" in rendered, rendered
+        assert "## 🎯 Goal" in rendered and "## 🪜 Steps" in rendered and "## ✂️ Discarded" not in rendered, rendered
         # A red suite: the step fails as "gates red" and replan sends the run back to fix.
         red = BudgetTracker()
         red.note_write("api/app/models/p.rb")
@@ -1006,7 +1006,7 @@ def test_the_report_marks_a_done_line_that_claims_a_file_the_run_never_wrote():
         assert eng._run_report(plan.steps[-1], plan, tracker) == "done"
     finally:
         del os.environ["AGENT_REVIEW"]
-    assert ("- done: api/app/models/x.rb:3 - guard added; api/app/models/y.rb:8 - the twin guarded too "
+    assert ("1. api/app/models/x.rb:3 - guard added; api/app/models/y.rb:8 - the twin guarded too "
             "[not written: api/app/models/y.rb]") in plan.steps[-1].evidence, plan.steps[-1].evidence
 
 

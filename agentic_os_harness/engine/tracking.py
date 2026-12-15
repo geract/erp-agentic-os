@@ -90,6 +90,8 @@ class Tracking:
         partial = args.get("outline") or (args.get("end_line") and not (
             shown and shown.group(1) == "1" and shown.group(2) == shown.group(3)))
         (tracker.note_range if partial else tracker.note_read)(args.get("path", ""))
+        if not partial:
+            tracker.shown_whole[args.get("path", "")] = tracker.rounds
         owed_imports = layout.hook(args.get("path", ""), "owed_imports")
         if owed_imports:
             # What a file hands to a module the graph has no edge for is owed with it (the adapter says which).

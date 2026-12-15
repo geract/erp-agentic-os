@@ -61,6 +61,7 @@ class Seeding:
         tracker.plan_trace = list(history)
         del history[1:]
         tracker.outlined.clear()  # the session that saw those outlines is gone
+        tracker.shown_whole.clear()  # and the files it was shown
         self.llm.restart()
         self.on_event("note", "build in a session of its own")
         return self._seed(history, tracker, [("read_file", args) for args in planner.cited_windows(plan)[:PLAN_SEEDS]],
