@@ -151,11 +151,10 @@ def test_the_engine_is_chosen_by_agent_engine_and_a_resume_keeps_the_episodes_en
     from agentic_os_harness import cli
     from agentic_os_harness.engine import loop
     monkeypatch.delenv("AGENT_ENGINE", raising=False)
-    assert cli.engine_class(None) is skill.SkillEngine
-    monkeypatch.setenv("AGENT_ENGINE", "steps")
-    assert cli.engine_class(None) is loop.Engine
+    assert cli.engine_class(None) is loop.Engine, "jerabot is the tuning's reference, not what a run uses unasked"
     assert cli.engine_class({"family": "skill"}) is skill.SkillEngine
-    monkeypatch.delenv("AGENT_ENGINE")
+    monkeypatch.setenv("AGENT_ENGINE", "skill")
+    assert cli.engine_class(None) is skill.SkillEngine
     assert cli.engine_class({"family": "bug"}) is loop.Engine
 
 

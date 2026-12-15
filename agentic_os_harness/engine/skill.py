@@ -2,8 +2,8 @@
 (~/projects/erp-bench-tuning/bench.sh: `claude -p "/jerabot <case>"`, then `OK` on the same session). Same model, same
 Claude Code tools, same SKILL.md: what is left between the two is the model's own run-to-run variance.
 
-Why not the step engine (engine/loop.py): it ran sonnet with its own text tools, prompts and gates, and matched the
-skill on 7 of 30 cases; five rounds of tuning left cases 8 and 29 different in every pass. AGENT_ENGINE=steps keeps it."""
+Only with AGENT_ENGINE=skill, or to resume an episode it recorded: it is the reference the step engine (engine/loop.py,
+the default) is tuned against, not a replacement for it. On that bench the step engine matched the skill on 7 of 30 cases."""
 import hashlib
 import json
 import os

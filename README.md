@@ -2,7 +2,7 @@
 
 An autonomous coding agent that develops a multi-tenant ERP from the outside. It fixes bugs, adds behaviour, deletes dead code, refactors, answers questions about the codebase and commits reviewed changes. It works across two sibling repositories: a **Ruby on Rails 8.1 API** (Minitest) and a **React 19 + Vite + TypeScript frontend** (vitest).
 
-It is a harness, not a chat wrapper, and it has two engines. The default, `skill`, runs the jerabot skill on the instruction and records what it did ([Engines](#engines)). The other, `steps`, classifies each instruction into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step the model works on ends only when it calls `finish_step` and the harness accepts the evidence. A build is then judged mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. With either engine, every run is traced to [Arize Phoenix](https://phoenix.arize.com/) and recorded as an episode.
+It is a harness, not a chat wrapper, and it has two engines. The default, `steps`, classifies each instruction into a *task family*. The family selects a fixed plan of steps, and each step offers only the tools that fit it. A step the model works on ends only when it calls `finish_step` and the harness accepts the evidence. A build is then judged mechanically: test summaries, linters, rule checks, a dependency graph and an independent LLM review of the diff. The model's own claim that it is done is not enough. The other engine, `skill`, runs the jerabot skill on the instruction: it is the reference the step engine is tuned against, and runs only when asked for ([Engines](#engines)). With either engine, every run is traced to [Arize Phoenix](https://phoenix.arize.com/) and recorded as an episode.
 
 ---
 
@@ -48,7 +48,7 @@ Question: how does TenantScoped restrict a model's queries to the current organi
 Commit: record the changes in the working tree.
 ```
 
-the default engine hands the instruction to the jerabot skill and records the outcome. The step engine (`AGENT_ENGINE=steps`) does this:
+the step engine, the default, does this:
 
 1. **Classifies** the instruction into one of six families: `bug`, `add`, `delete`, `refactor`, `question`, `commit`.
 2. **Builds a plan** from the family's template, for example `reproduce → diagnose → fix → gates → report` for a bug.
@@ -66,8 +66,8 @@ The ERP itself is a multi-tenant system covering inventory/WMS, point of sale, C
 
 ```mermaid
 flowchart TD
-    CLI["cli.py<br/>one-shot · REPL · --resume"] -- "default" --> Skill["engine/skill.py: SkillEngine<br/>claude -p /jerabot"]
-    CLI -- "AGENT_ENGINE=steps, and the REPL" --> Engine
+    CLI["cli.py<br/>one-shot · REPL · --resume"] -- "AGENT_ENGINE=skill" --> Skill["engine/skill.py: SkillEngine<br/>claude -p /jerabot"]
+    CLI -- "default, and the REPL" --> Engine
     CLI --> Render["render.py<br/>the printed answer"]
 
     subgraph Engine["engine/ — Engine (loop.py), one class made of mixins"]
@@ -165,7 +165,7 @@ agentic_os_harness/
   prompts.py           fetches erp-<name> prompts tagged "production" from Phoenix
   telemetry.py         Phoenix OTel tracer (http/protobuf) and Phoenix client, project "erp-agentic-os"
   engine/
-    skill.py           SkillEngine: the default engine, a run of the jerabot skill through `claude -p`
+    skill.py           SkillEngine: the tuning's reference (AGENT_ENGINE=skill), a run of the jerabot skill through `claude -p`
     loop.py            Engine, the step engine: a run across its steps (open, advance, what follows a step that closed or failed)
     rounds.py          Rounds: one step's rounds (what the model is told, its calls, how each is answered)
     calls.py           the tool calls a model writes as text, read back as calls
@@ -264,7 +264,7 @@ var/                   (gitignored) graph, records, community reports, episodes,
 | **Node.js** with the frontend's `node_modules` installed | `ts_dump.mjs`, `ts_parse.cjs`, vitest, tsc, eslint. Without `frontend/node_modules/typescript`, the graph covers the API only and TS writes skip the parse gate. |
 | **PostgreSQL + pgvector** | the `chunks` table behind research and semantic memory |
 | **Arize Phoenix** server | traces, prompt storage and eval experiments. Required by both engines: the preflight stops the run when the server does not answer |
-| The **`claude` CLI** (Claude Code) | the default engine, and the step engine's `claude-cli` backend. The preflight requires it in every one-shot run. The step engine can take its model from any **OpenAI-compatible** `/chat/completions` endpoint instead (`AGENT_BACKEND=api`) |
+| The **`claude` CLI** (Claude Code) | the step engine's `claude-cli` backend, and the skill engine. The preflight requires it in every one-shot run. The step engine can take its model from any **OpenAI-compatible** `/chat/completions` endpoint instead (`AGENT_BACKEND=api`) |
 | The **ERP checkout**: `ERP_ROOT/api` (Rails, `bin/rails`, `bin/rubocop`) and `ERP_ROOT/frontend` | the code under work |
 | `git`, `grep`, `ps`, `pgrep`, `psql` | tools and eval preflight |
 
@@ -417,9 +417,11 @@ The exit code is `0` when the result is `success`, `planned` or `paused`, and `1
 
 ### Engines
 
-`AGENT_ENGINE=skill`, the default since 2026-12-02, runs the jerabot skill itself. It makes the call the bench made for its jerabot arm (`claude -p "/jerabot <instruction>" --model $AGENT_MODEL --effort $AGENT_EFFORT --output-format stream-json --verbose --dangerously-skip-permissions`) from a clean login shell in `ERP_ROOT`. A plan, meaning a turn that wrote nothing and ends with a `Rollback:` line, waits for the user's word. `ok` sends `OK` to the same session (`--resume <session>`), and other words go to it as they are. The answer prints exactly as the skill wrote it.
+`AGENT_ENGINE=steps`, the default, is the step engine: the rest of this document describes it. The evals and the REPL run on it whatever `AGENT_ENGINE` says.
 
-The episode records the files git sees changed by each turn, plus the tokens, cost and time of every turn. None of the step engine's machinery applies here: families, gates, review, graph seeding, lessons and the postmortem. The step engine matched the skill on 7 of 30 bench cases. `AGENT_ENGINE=steps` keeps it, and the evals still run on it. So does the REPL, whatever `AGENT_ENGINE` says.
+`AGENT_ENGINE=skill` runs the jerabot skill itself, as the reference to tune the step engine against. It makes the call the bench made for its jerabot arm (`claude -p "/jerabot <instruction>" --model $AGENT_MODEL --effort $AGENT_EFFORT --output-format stream-json --verbose --dangerously-skip-permissions`) from a clean login shell in `ERP_ROOT`. A plan, meaning a turn that wrote nothing and ends with a `Rollback:` line, waits for the user's word. `ok` sends `OK` to the same session (`--resume <session>`), and other words go to it as they are. The answer prints exactly as the skill wrote it.
+
+The episode records the files git sees changed by each turn, plus the tokens, cost and time of every turn. None of the step engine's machinery applies here: families, gates, review, graph seeding, lessons and the postmortem. The step engine matched the skill on 7 of the 30 cases of the 2026-12-02 bench.
 
 ### Approval
 
@@ -469,7 +471,7 @@ The REPL always runs the step engine and never stops for approval. All episodes 
 
 ## How a run works
 
-From here to [Reflection](#reflection), everything describes the step engine (`AGENT_ENGINE=steps`, the REPL and the evals).
+From here to [Reflection](#reflection), everything describes the step engine (the default, the REPL and the evals).
 
 Steps 1 to 3 are `Engine._open` (`engine/loop.py`), 4 to 7 are `Engine._advance` and what it calls, 8 is `engine/episode.py`.
 
@@ -898,7 +900,7 @@ a path is recognised by having a directory in it, so a file at the top of the re
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AGENT_ENGINE` | `skill` | `skill`: the run is the jerabot skill itself (`engine/skill.py`); `steps`: the step engine (`engine/loop.py`). A `--resume` stays on the engine that recorded the episode |
+| `AGENT_ENGINE` | `steps` | `steps`: the step engine (`engine/loop.py`); `skill`: the run is the jerabot skill itself (`engine/skill.py`), the tuning's reference. A `--resume` stays on the engine that recorded the episode |
 | `AGENT_SKILL` | `jerabot` | The skill the `skill` engine runs as `/<name> <instruction>` |
 | `AGENT_SKILL_TIMEOUT` | `3600` | Seconds one `claude -p` turn of the `skill` engine may take |
 | `AGENT_APPROVAL_WAIT` | `3600` | Seconds a run waits at its plan for a word in `var/approvals/<trace>` |

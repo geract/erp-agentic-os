@@ -93,13 +93,13 @@ def wait_for_approval(trace_id: str) -> str | None:
 
 
 def engine_class(previous: dict | None):
-    """AGENT_ENGINE: `skill` (default) runs the jerabot skill itself (engine/skill.py); `steps` the step engine. A resume
-    stays on the engine that recorded the episode."""
+    """AGENT_ENGINE: `steps` (default) is the step engine; `skill` runs the jerabot skill itself (engine/skill.py), the
+    reference the step engine is tuned against. A resume stays on the engine that recorded the episode."""
     from agentic_os_harness.engine.loop import Engine
     from agentic_os_harness.engine.skill import SkillEngine
     if previous is not None:
         return SkillEngine if previous.get("family") == "skill" else Engine
-    return Engine if os.environ.get("AGENT_ENGINE", "skill") == "steps" else SkillEngine
+    return SkillEngine if os.environ.get("AGENT_ENGINE", "steps") == "skill" else Engine
 
 
 def main():
